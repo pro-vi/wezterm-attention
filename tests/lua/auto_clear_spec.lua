@@ -7693,6 +7693,35 @@ test("on_view_change stays silent on unchanged polls and delivers when activity 
   drain_errors()
 end)
 
+test("request_tab_bar_redraw prefers window:redraw_tab_bar() over ActivateTabRelative(0)", function()
+  write_activity(8898, "thinking")
+  local fresh = dofile(repo_root .. "/plugin/init.lua")
+  fresh.apply_to_config({}, { auto_poll = false, dir = test_dir, review_key = false,
+    settled_title_fallback = false, request_redraw = true })
+
+  local redraws = 0
+  local w = window_double({ window_id = 8896, tabs = { { 8897, 8898 } }, focused = true, active_pane_id = 8897 })
+  w.redraw_tab_bar = function(self)
+    assert(self == w, "redraw_tab_bar must receive window as self")
+    redraws = redraws + 1
+  end
+
+  fresh.poll(w, { now_ms = 9000, now_unix_ns = fixture_now })
+  assert(redraws == 1, "expected 1 redraw_tab_bar call, got " .. tostring(redraws))
+  assert(#w.actions == 0, "must not fall back to ActivateTabRelative(0) when redraw_tab_bar exists")
+
+  -- An error disables further redraw calls on that window and logs once.
+  w.redraw_tab_bar = function() error("boom") end
+  write_activity(8898, "notify")
+  fresh.poll(w, { now_ms = 10000, now_unix_ns = fixture_now })
+  assert(#w.actions == 0, "erroring redraw_tab_bar must not fall through to ActivateTabRelative")
+  local errs = drain_errors()
+  assert(#errs == 1 and errs[1]:find("tab bar redraw failed", 1, true), "expected one error log")
+  write_activity(8898, "stop")
+  fresh.poll(w, { now_ms = 11000, now_unix_ns = fixture_now })
+  assert(#drain_errors() == 0, "disabled window must stay quiet on later changes")
+end)
+
 os.execute("rm -rf " .. shell_quote(test_dir))
 
 io.write(string.format("%d passed, %d failed\n", passed, failed))

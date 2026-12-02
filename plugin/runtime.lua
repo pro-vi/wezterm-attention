@@ -179,12 +179,12 @@ return function()
     --- Ask WezTerm to rebuild every tab title without changing tab selection or
     --- user-owned title and status values.
     ---
-    --- ActivateTabRelative(0) re-activates the tab that is already active. WezTerm
-    --- answers by recomputing the tab bar, which is the whole point; the active
-    --- tab, active pane, status strings, mux window title, and user-owned title
-    --- values remain intact while attention decoration updates. This is not a
-    --- dedicated invalidation API, so it lives behind this one function: if
-    --- WezTerm ever ships a real "redraw the tab bar" call, only this body changes.
+    --- When the window exposes a dedicated `redraw_tab_bar()` method, prefer it:
+    --- it coalesces a post-status tab-bar rebuild without firing `update-status`
+    --- again or emitting terminal focus events. Otherwise fall back to
+    --- `ActivateTabRelative(0)`, which re-activates the already-active tab so
+    --- stock WezTerm recomputes tab titles without touching status strings or
+    --- titles.
     ---
     --- The caller must have established that the window is focused. Performing a
     --- key action against a background window can emit terminal focus events, so
@@ -195,10 +195,22 @@ return function()
     --- action costs.
     local function request_tab_bar_redraw(window, pane)
       if M._active_request_redraw == false then return false end
-      if not pane then return false end
 
       local window_key = redraw_window_key(window)
       if redraw_disabled[window_key] then return false end
+
+      local ok_fn, redraw_fn = pcall(function() return window.redraw_tab_bar end)
+      if ok_fn and type(redraw_fn) == "function" then
+        local ok, err = pcall(redraw_fn, window)
+        if not ok then
+          redraw_disabled[window_key] = true
+          wezterm.log_error("wezterm-attention: tab bar redraw failed: " .. tostring(err))
+          return false
+        end
+        return true
+      end
+
+      if not pane then return false end
 
       local ok, err = pcall(
         window.perform_action, window, wezterm.action.ActivateTabRelative(0), pane)
