@@ -1030,7 +1030,8 @@ return function(context)
   end
 
   local function glob_paths(pattern, opts)
-    local glob = (opts and opts.glob) or wezterm.glob
+    local custom_glob = opts and opts.glob or nil
+    local glob = custom_glob or wezterm.glob
     local tree, relative, root = mounted_tree(pattern)
     if tree then
       -- A mounted tree lists the one pattern the reader asks for: every .json
@@ -1042,6 +1043,28 @@ return function(context)
         local paths = {}
         for index, name in ipairs(names) do paths[index] = root .. "/" .. directory .. "/" .. name end
         return paths
+      end
+    elseif not custom_glob and type(wezterm.read_dir) == "function" then
+      local directory = pattern:match("^(.*)/%*%.json$")
+      if directory then
+        local ok, entries = pcall(wezterm.read_dir, directory)
+        if ok and type(entries) == "table" then
+          local paths = {}
+          for _, entry in ipairs(entries) do
+            if type(entry) == "string" and entry:match("%.json$") then
+              paths[#paths + 1] = entry
+            end
+          end
+          table.sort(paths)
+          return paths
+        end
+        local message = tostring(entries or "")
+        if message:find("No such file", 1, true) or message:find("no such file", 1, true) then
+          return {}
+        end
+        return nil, diagnostic("probe_unavailable", "record enumeration failed", {
+          pattern = pattern,
+        })
       end
     end
     if type(glob) ~= "function" then

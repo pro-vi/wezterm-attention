@@ -7637,6 +7637,62 @@ test("a pane that answers only with its id decides nothing about its old name", 
   drain_errors()
 end)
 
+test("a poll reads realm.json and incarnation.json once across panes in the same incarnation", function()
+  local p1, p2, p3 = 8891, 8892, 8893
+  write_activity(p1, "stop")
+  write_activity(p2, "thinking")
+  write_activity(p3, "notify")
+
+  local fresh = dofile(repo_root .. "/plugin/init.lua")
+  fresh.apply_to_config({}, { auto_poll = false, dir = test_dir, review_key = false,
+    settled_title_fallback = false, request_redraw = false })
+
+  local realm_opens, inc_opens = 0, 0
+  local orig_open = io.open
+  io.open = function(path, mode)
+    if type(path) == "string" then
+      if path:match("/realm%.json$") then realm_opens = realm_opens + 1 end
+      if path:match("/incarnation%.json$") then inc_opens = inc_opens + 1 end
+    end
+    return orig_open(path, mode)
+  end
+  local ok, err = pcall(function()
+    fresh.poll(window_double({ window_id = 8890, focused = false, tabs = {
+      { tab_id = 1, panes = { { id = 8891, attention = seeded_wire(p1) } } },
+      { tab_id = 2, panes = { { id = 8892, attention = seeded_wire(p2) } } },
+      { tab_id = 3, panes = { { id = 8893, attention = seeded_wire(p3) } } },
+    } }))
+  end)
+  io.open = orig_open
+  assert(ok, tostring(err))
+  assert(realm_opens == 1, "expected 1 realm.json read per poll, got " .. tostring(realm_opens))
+  assert(inc_opens == 1, "expected 1 incarnation.json read per poll, got " .. tostring(inc_opens))
+  assert(fresh.get_attention(p1) == "stop" and fresh.get_attention(p2) == "thinking" and fresh.get_attention(p3) == "notify")
+  drain_errors()
+end)
+
+test("on_view_change stays silent on unchanged polls and delivers when activity clears on a reused lifecycle", function()
+  local p = 8895
+  write_activity(p, "stop")
+  local messages = {}
+  local fresh = dofile(repo_root .. "/plugin/init.lua")
+  fresh.apply_to_config({}, { auto_poll = false, dir = test_dir, review_key = false,
+    settled_title_fallback = false, request_redraw = false,
+    on_view_change = function(msg) messages[#messages + 1] = msg end })
+  local win = window_double({ window_id = 8894, focused = false, tabs = {
+    { tab_id = 1, panes = { { id = 8895, attention = seeded_wire(p) } } },
+  } })
+  fresh.poll(win)
+  assert(#messages == 1 and messages[1].kind == "initial", "first poll delivers initial")
+  fresh.poll(win)
+  assert(#messages == 1, "unchanged poll delivers nothing")
+  write_activity(p, "notify")
+  fresh.poll(win)
+  assert(#messages == 2 and messages[2].kind == "updated" and messages[2].view.type == "notify",
+    "changed activity still delivers updated view")
+  drain_errors()
+end)
+
 os.execute("rm -rf " .. shell_quote(test_dir))
 
 io.write(string.format("%d passed, %d failed\n", passed, failed))

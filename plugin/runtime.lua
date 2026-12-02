@@ -995,6 +995,36 @@ return function()
     --- pane moved between windows is therefore scope_lost in one and initial in
     --- the other, in whichever order the two windows happen to poll; nothing
     --- orders messages across windows.
+    local function same_scope_target(a, b)
+      if a == b then return true end
+      if type(a) ~= "table" or type(b) ~= "table" then return false end
+      return a.kind == b.kind and a.binding_id == b.binding_id
+    end
+
+    local function same_delivered_view(old, cached, read, target)
+      if not old or not old.scope or not old.view then return false end
+      if old.scope.launch_id ~= read.launch_id then return false end
+      if not protocol_api.same_address(old.scope.address, read.address) then return false end
+      if not same_scope_target(old.scope.target, target) then return false end
+      for _, field in ipairs(view_fields) do
+        if field.public and not field.animated then
+          local value = field_value(cached, field)
+          if field.name == "address" then
+            if not protocol_api.same_address(value, old.view.address) then return false end
+          elseif field.name == "lifecycle" then
+            if value ~= old.source_lifecycle then return false end
+            local ack = type(value) == "table" and value.badge_acknowledgement or nil
+            if not protocol_api.deep_equal(old.source_badge_ack, ack) then return false end
+          elseif field.nested then
+            if not protocol_api.deep_equal(old.view[field.name], value) then return false end
+          elseif value ~= old.view[field.name] then
+            return false
+          end
+        end
+      end
+      return true
+    end
+
     local function deliver_window_views(window, entries, opts, unsettled)
       local callback = M._on_view_change
       if not callback then return end
@@ -1009,17 +1039,33 @@ return function()
         local old = previous[key]
         if cached and cached.launch_id == read.launch_id then
           local target = cached._records and cached._records.selection_target
-          local scope = target and { address = protocol_api.deep_copy(read.address), launch_id = read.launch_id, target = protocol_api.deep_copy(target) }
-          if not scope and old and old.scope.launch_id == read.launch_id then scope = old.scope end
-          if scope then
-            local view = copy_public_view(cached, true)
-            local replaced = old and not protocol_api.deep_equal(old.scope, scope)
-            if replaced then lost(old, window:window_id()) end
-            if not old or replaced or not protocol_api.deep_equal(old.view, view) then
-              messages[#messages + 1] = { kind = (not old or replaced) and "initial" or "updated",
-                window_id = window:window_id(), scope = protocol_api.deep_copy(scope), view = protocol_api.deep_copy(view) }
+          if not target and old and old.scope.launch_id == read.launch_id then
+            target = old.scope.target
+          end
+          if target then
+            if same_delivered_view(old, cached, read, target) then
+              next_views[key] = old
+            else
+              local scope = {
+                address = protocol_api.deep_copy(read.address),
+                launch_id = read.launch_id,
+                target = protocol_api.deep_copy(target),
+              }
+              local view = copy_public_view(cached, true)
+              local replaced = old and not protocol_api.deep_equal(old.scope, scope)
+              if replaced then lost(old, window:window_id()) end
+              if not old or replaced or not protocol_api.deep_equal(old.view, view) then
+                messages[#messages + 1] = { kind = (not old or replaced) and "initial" or "updated",
+                  window_id = window:window_id(), scope = protocol_api.deep_copy(scope), view = protocol_api.deep_copy(view) }
+              end
+              local ack = type(cached.lifecycle) == "table" and cached.lifecycle.badge_acknowledgement or nil
+              next_views[key] = {
+                scope = protocol_api.deep_copy(scope),
+                view = view,
+                source_lifecycle = cached.lifecycle,
+                source_badge_ack = ack and protocol_api.deep_copy(ack) or nil,
+              }
             end
-            next_views[key] = { scope = protocol_api.deep_copy(scope), view = view }
           end
         end
       end
@@ -1134,6 +1180,7 @@ return function()
       local poll_utc_error
       local saw_claimed = false
       local earliest_wakeup_unix_ns
+      local poll_cache = {}
 
       --- The time now, for a read that saw a write time ahead of this poll's
       --- sample. Nil when the caller fixed the poll's time.
@@ -1234,6 +1281,7 @@ return function()
               previous_view = before[key],
               resample_utc = resample_utc,
               now_ms = now,
+              poll_cache = poll_cache,
             }
             local view
             if read.remote_domain then

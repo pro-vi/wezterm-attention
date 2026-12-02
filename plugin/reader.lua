@@ -540,14 +540,35 @@ return function(context)
       .. "/incarnations/" .. address.incarnation_id .. "/incarnation.json"
     local claim_path = pane_root .. "/claim.json"
 
-    local realm, realm_diagnostic = read_expected_record_cached(
-      realm_path, "realm", { realm_id = address.realm_id }, true, previous_records.realm)
+    local poll_cache = opts and opts.poll_cache or nil
+    local realm, realm_diagnostic
+    local realm_entry = poll_cache and poll_cache[realm_path]
+    if realm_entry then
+      realm, realm_diagnostic = realm_entry.record, realm_entry.diagnostic
+    else
+      local realm_status
+      realm, realm_diagnostic, realm_status = read_expected_record_cached(
+        realm_path, "realm", { realm_id = address.realm_id }, true, previous_records.realm)
+      if poll_cache and realm_status ~= "unavailable" then
+        poll_cache[realm_path] = { record = realm, diagnostic = realm_diagnostic }
+      end
+    end
     records.realm = realm
     collect_diagnostic(diagnostics, realm_diagnostic)
-    local incarnation, incarnation_diagnostic = read_expected_record_cached(
-      incarnation_path, "incarnation", {
-        realm_id = address.realm_id, incarnation_id = address.incarnation_id,
-      }, true, previous_records.incarnation)
+    local incarnation, incarnation_diagnostic
+    local inc_entry = poll_cache and poll_cache[incarnation_path]
+    if inc_entry then
+      incarnation, incarnation_diagnostic = inc_entry.record, inc_entry.diagnostic
+    else
+      local inc_status
+      incarnation, incarnation_diagnostic, inc_status = read_expected_record_cached(
+        incarnation_path, "incarnation", {
+          realm_id = address.realm_id, incarnation_id = address.incarnation_id,
+        }, true, previous_records.incarnation)
+      if poll_cache and inc_status ~= "unavailable" then
+        poll_cache[incarnation_path] = { record = incarnation, diagnostic = incarnation_diagnostic }
+      end
+    end
     records.incarnation = incarnation
     collect_diagnostic(diagnostics, incarnation_diagnostic)
     local claim, claim_diagnostic = read_expected_record_cached(claim_path, "claim", {
