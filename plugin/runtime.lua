@@ -199,21 +199,16 @@ return function()
       local window_key = redraw_window_key(window)
       if redraw_disabled[window_key] then return false end
 
+      local ok, err
       local ok_fn, redraw_fn = pcall(function() return window.redraw_tab_bar end)
       if ok_fn and type(redraw_fn) == "function" then
-        local ok, err = pcall(redraw_fn, window)
-        if not ok then
-          redraw_disabled[window_key] = true
-          wezterm.log_error("wezterm-attention: tab bar redraw failed: " .. tostring(err))
-          return false
-        end
-        return true
+        ok, err = pcall(redraw_fn, window)
+      else
+        if not pane then return false end
+        ok, err = pcall(
+          window.perform_action, window, wezterm.action.ActivateTabRelative(0), pane)
       end
 
-      if not pane then return false end
-
-      local ok, err = pcall(
-        window.perform_action, window, wezterm.action.ActivateTabRelative(0), pane)
       if not ok then
         redraw_disabled[window_key] = true
         wezterm.log_error("wezterm-attention: tab bar redraw failed: " .. tostring(err))
@@ -1072,7 +1067,7 @@ return function()
               end
               local ack = type(cached.lifecycle) == "table" and cached.lifecycle.badge_acknowledgement or nil
               next_views[key] = {
-                scope = protocol_api.deep_copy(scope),
+                scope = scope,
                 view = view,
                 source_lifecycle = cached.lifecycle,
                 source_badge_ack = ack and protocol_api.deep_copy(ack) or nil,

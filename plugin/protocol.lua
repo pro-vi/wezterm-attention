@@ -961,6 +961,12 @@ return function(context)
   local record_source_text = setmetatable({}, { __mode = "k" })
   local record_source_kind = setmetatable({}, { __mode = "k" })
 
+  local function is_missing_file_error(err)
+    local message = tostring(err or "")
+    return message:find("No such file", 1, true) ~= nil
+      or message:find("no such file", 1, true) ~= nil
+  end
+
   local function read_record_file(path, expected_kind, previous)
     local limits = protocol and protocol.limits
     if not limits then return nil, diagnostic("probe_unavailable", "protocol limits unavailable"), "unavailable" end
@@ -968,12 +974,11 @@ return function(context)
     local content, read_err, read_status = read_all(path, maximum)
     if not content then
       if read_status == "invalid" then return nil, invalid("record exceeds its bound"), "invalid" end
-      local message = tostring(read_err or "")
-      if message:find("No such file", 1, true) or message:find("no such file", 1, true) then
+      if is_missing_file_error(read_err) then
         return nil, nil, "missing"
       end
       return nil, diagnostic("probe_unavailable", "record could not be read", {
-        path = path, detail = message,
+        path = path, detail = tostring(read_err or ""),
       }), "unavailable"
     end
     if previous and record_source_text[previous] == content
@@ -1058,8 +1063,7 @@ return function(context)
           table.sort(paths)
           return paths
         end
-        local message = tostring(entries or "")
-        if message:find("No such file", 1, true) or message:find("no such file", 1, true) then
+        if is_missing_file_error(entries) then
           return {}
         end
         return nil, diagnostic("probe_unavailable", "record enumeration failed", {
