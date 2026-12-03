@@ -11,7 +11,7 @@
     )
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
@@ -318,7 +318,7 @@ impl BindingField {
 
 fn bindings_help() -> String {
     format!(
-        "Example: attention bindings --fields address,provider,current\nFields: {}\ncurrent is true for the binding the pane's claim and current-binding record name, also after it ended or its pane is gone; for live agents also require binding_phase=active and pane_presence=present.\nEvery matching row is returned unless --limit caps them.\ncomplete is false when --limit truncated the rows or a state directory could not be read, and with --socket on any diagnostic but state_root_missing: a probe that did not answer, a selected record that could not be read, a binding_conflict. Exit 0 when complete, 1 when not, 2 for a usage error.\nresult.timing_ms says where the call's time went: pane_list (wezterm cli list), process_list (the process probe), records (the file walk).\nIf truncated, narrow with --provider, or raise or drop --limit.\n--socket queries prevent WezTerm auto-start; --realm selects a recorded realm ID.",
+        "Example: attention bindings --fields address,provider,current\nFields: {}\ncurrent is true for the binding the pane's claim and current-binding record name, also after it ended or its pane is gone; for live agents also require binding_phase=active and pane_presence=present.\nEvery matching row is returned unless --limit caps them.\ncomplete is false when --limit truncated the rows or a state directory could not be read, and with --socket on any diagnostic but state_root_missing: a probe that did not answer, a selected record that could not be read, a binding_conflict. Exit 0 when complete, 1 when not, 2 for a usage error.\nresult.timing_ms says where the call's time went: pane_list (wezterm cli list), process_list (the process probe), records (the file walk).\nIf truncated, narrow with --provider, or raise or drop --limit.\n--socket queries prevent WezTerm auto-start; --realm selects a recorded realm ID.\n--pane 3,7 with --socket reads only those panes' records, so once the session index is complete the call costs what those panes hold, not what every pane the server ever had holds; diagnostics and complete then cover their rows, and a binding_conflict with another pane still shows.",
         BindingField::value_variants()
             .iter()
             .map(|field| field.name())
@@ -356,6 +356,20 @@ fn supported_provider(value: &str) -> Result<String, String> {
     }
 }
 
+/// A `--pane` value: comma-separated pane IDs as a pane address writes them.
+fn pane_ids(value: &str) -> Result<BTreeSet<String>, String> {
+    value
+        .split(',')
+        .map(|id| {
+            wezterm_attention::identity::canonical_pane_id(id).map_err(|_| {
+                format!(
+                    "--pane takes comma-separated pane IDs, decimal with no leading zero; got {id:?}"
+                )
+            })
+        })
+        .collect()
+}
+
 fn parse_binding_fields(value: &str) -> Result<Vec<String>, AttentionError> {
     let mut fields = Vec::new();
     for name in value
@@ -388,6 +402,9 @@ struct BindingsArgs {
     /// Restrict discovery to this existing socket's exact incarnation.
     #[arg(long, conflicts_with = "realm")]
     socket: Option<String>,
+    /// With --socket, read only these comma-separated pane IDs' bindings.
+    #[arg(long, requires = "socket", value_parser = pane_ids)]
+    pane: Option<BTreeSet<String>>,
     /// Filter by a supported provider; see hooks event --help.
     #[arg(long, value_parser = supported_provider)]
     provider: Option<String>,
@@ -1181,19 +1198,20 @@ fn run_bindings(
     // and any diagnostic already makes it incomplete.
     let mut walked_every_directory = true;
     let (scope, mut rows, mut diagnostics, timing) = if let Some(socket) = &args.socket {
-        let (scope, mut rows, diagnostics, timing) =
-            match wezterm_attention::query::read_bindings_for_socket_timed(
-                &root,
-                socket,
-                Some(&WeztermPaneLister),
-                Some(&SystemProcessProbe),
-                Some(&SystemProcessInspector),
-            ) {
-                Ok(result) => result,
-                Err(error) => {
-                    return Ok(emit_error(&error, args.json, name));
-                }
-            };
+        let read = wezterm_attention::query::read_bindings_for_socket_timed(
+            &root,
+            socket,
+            args.pane.as_ref(),
+            Some(&WeztermPaneLister),
+            Some(&SystemProcessProbe),
+            Some(&SystemProcessInspector),
+        );
+        let (scope, mut rows, diagnostics, timing) = match read {
+            Ok(result) => result,
+            Err(error) => {
+                return Ok(emit_error(&error, args.json, name));
+            }
+        };
         // After the answer, not in its filter: a row filtered out
         // sends its diagnostics to the ignored ones, which would
         // change what makes this answer incomplete.
@@ -1206,8 +1224,8 @@ fn run_bindings(
         // provider left out costs no pane listing.
         let filter = wezterm_attention::query::BindingFilter {
             realm_id: args.realm.clone(),
-            incarnation_id: None,
             provider: args.provider.clone(),
+            ..Default::default()
         };
         let answer = read_bindings_timed(
             &root,

@@ -166,10 +166,13 @@ Live Claude/Codex/Agy registration, shell setup, activation of any application t
 
 ```sh
 attention bindings --socket /absolute/path/to/mux.sock --json
+attention bindings --socket /absolute/path/to/mux.sock --pane 3,7 --json
 attention hooks publish --socket /absolute/path/to/mux.sock --json
 ```
 
 Socket-selected discovery resolves the socket before enumerating its exact realm and incarnation, then checks the original path again after reading. Stable responses add `result.scope` with exactly `realm_id` and `incarnation_id`, including when `rows` is empty. Existing `rows`, `scanned`, `returned`, `truncated`, `--provider`, `--limit` and `--all` retain their meanings. `--socket` conflicts with `--realm`. The rows are that server's, but a rival binding of the same provider session is looked for across the whole store, as `inspect` does, so a row's `binding_health` reads the same in both; records outside the selected server that cannot be read are not reported. Both find those rivals through the session index described in the [record contract](record-contract.md#identity-and-paths), so their cost does not grow with the bindings of other sessions once the index is complete.
+
+`--pane`, new after 1.18.0 and only with `--socket`, takes comma-separated pane IDs and reads the bindings of those panes of the server, walking no other pane's records. A whole-server read walks every pane the server has had, so its cost grows for as long as the server runs; once the session index is complete, a `--pane` read costs what the named panes hold. The rows are the ones the whole-server read returns for those panes, `binding_health` included, since a rival binding of the same session is still looked for in every other pane and server. A pane with no records answers no rows. `diagnostics`, and so `complete`, then cover the selected panes' rows only: a record in another pane that cannot be read is not reported, while a `binding_conflict` between a selected row and another pane still is. A symlink at `panes` or at a named pane's directory is reported and not followed, as the whole-server walk does. A pane ID is decimal with no leading zero, as in a pane address; anything else, or `--pane` without `--socket`, is a usage error.
 
 Selected-record or directory failures, detected identity rotation, socket resolution or required mux/process probe failures, and a `binding_conflict` on a returned row make the answer incomplete; see [Exit codes and envelopes](#exit-codes-and-envelopes). Identity failure or rotation supplies no usable scope or rows. Empty bindings do not prove that no agents exist.
 

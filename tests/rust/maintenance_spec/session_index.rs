@@ -5,7 +5,9 @@
 
 use super::pane_retention::{actions, end_long_ago, setup_pane_dir};
 use super::*;
-use wezterm_attention::query::read_bindings_for_socket_with_ports;
+use wezterm_attention::query::{
+    read_bindings_for_socket_timed, read_bindings_for_socket_with_ports,
+};
 use wezterm_attention::records::{session_entry_path, session_index_path};
 
 fn entry_of(setup: &Setup, pane_id: &str, session: &str, launch_id: &str) -> PathBuf {
@@ -148,6 +150,174 @@ fn the_indexed_answer_is_the_walked_answer_on_a_mixed_store() {
         .exists()
     );
     assert_eq!(answers(&setup), walked);
+}
+
+/// For each selection of panes, the rows a read of only those panes returns,
+/// set against the whole server's rows for them, and the codes of its
+/// diagnostics.
+fn assert_pane_reads_agree(setup: &Setup, cases: &[(&[&str], &[&str])]) {
+    let socket = &setup.env["WEZTERM_UNIX_SOCKET"];
+    let (_, all_rows, _) = read_bindings_for_socket_with_ports(
+        &setup.root(),
+        socket,
+        Some(&setup.panes),
+        Some(&setup.processes),
+    )
+    .expect("whole read");
+    for (selected, codes) in cases {
+        let ids = selected.iter().map(|id| (*id).to_owned()).collect();
+        let (_, rows, diagnostics, _) = read_bindings_for_socket_timed(
+            &setup.root(),
+            socket,
+            Some(&ids),
+            Some(&setup.panes),
+            Some(&setup.processes),
+            None,
+        )
+        .expect("pane read");
+        let expected: Vec<_> = all_rows
+            .iter()
+            .filter(|row| ids.contains(&row.address.pane_id))
+            .collect();
+        assert_eq!(json!(rows), json!(expected), "{selected:?}");
+        let found: Vec<Value> = diagnostics
+            .iter()
+            .map(|diagnostic| json!(diagnostic)["code"].clone())
+            .collect();
+        assert_eq!(
+            found,
+            json!(codes).as_array().unwrap().clone(),
+            "{selected:?}: {diagnostics:?}"
+        );
+    }
+}
+
+/// A read of some of a server's panes returns their rows as the whole
+/// server's read does, a conflict with another pane of the server included,
+/// whether that rival is found by walking the store or from a complete
+/// index. It walks no other pane: the walk reports a symlinked record
+/// wherever it finds one, and the one in pane 97 is not part of its answer.
+/// Like the whole walk, it does not follow a symlinked pane directory.
+#[test]
+fn a_pane_selected_read_answers_for_its_panes_as_the_whole_read_does() {
+    let setup = Setup::new();
+    setup.claim_and_bind();
+    fs::remove_file(session_index_path(&setup.root())).expect("unmark the index");
+    write_bare_binding(
+        &setup,
+        "99",
+        "00000000-0000-4000-8000-000000000702",
+        "session-a",
+    );
+    write_bare_binding(
+        &setup,
+        "98",
+        "00000000-0000-4000-8000-000000000703",
+        "session-b",
+    );
+    let pane_of = |pane_id: &str, launch_id: &str| {
+        let (mut address, _) = pane_address(&setup.env).expect("address");
+        address.pane_id = pane_id.to_owned();
+        launch_dir(&setup.root(), &address, launch_id)
+    };
+    let linked_record = pane_of("97", "00000000-0000-4000-8000-000000000704")
+        .join("bindings")
+        .join("f".repeat(64))
+        .join("binding.json");
+    fs::create_dir_all(linked_record.parent().unwrap()).expect("linked binding directory");
+    symlink(setup.binding_dir().join("binding.json"), &linked_record).expect("linked binding");
+    let launch = "00000000-0000-4000-8000-000000000705";
+    write_bare_binding(&setup, "96", launch, "session-c");
+    let linked_pane = pane_of("96", launch)
+        .parent()
+        .and_then(Path::parent)
+        .expect("pane directory")
+        .to_path_buf();
+    let moved_pane = setup._scratch.0.join("pane-96");
+    fs::rename(&linked_pane, &moved_pane).expect("move pane 96");
+    symlink(&moved_pane, &linked_pane).expect("linked pane directory");
+    list_panes(&setup, &["42", "96", "98", "99"]);
+    let conflict: &[&str] = &["binding_conflict"];
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["42"], conflict),
+        (&["98"], &[]),
+        (&["42", "98"], conflict),
+        (&["5"], &[]),
+        (&["96"], &["record_invalid"]),
+    ];
+    assert_pane_reads_agree(&setup, cases);
+
+    // The links would leave the index unmarked; without them a sweep marks it
+    // complete, and pane 99's rival comes from its entry.
+    fs::remove_file(&linked_record).expect("unlink the record");
+    fs::remove_file(&linked_pane).expect("unlink the pane");
+    let (_, diagnostics) = setup.run_sweep(true);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(session_index_path(&setup.root()).exists());
+    assert!(
+        entry_of(
+            &setup,
+            "99",
+            "session-a",
+            "00000000-0000-4000-8000-000000000702"
+        )
+        .exists()
+    );
+    assert_pane_reads_agree(&setup, &cases[..4]);
+}
+
+/// A bindings read takes what an earlier pane taught it about the pane's
+/// server, but still reads the socket after each pane's look: here the look
+/// at pane 99, which the mux does not list, asks the process probe, and a
+/// server takes the socket while it does. Pane 99 then reads as the old
+/// server's kept history, not as present on the new one.
+#[test]
+fn a_server_replaced_during_a_later_panes_look_does_not_answer_for_it() {
+    struct ReplacingProbe {
+        socket: PathBuf,
+        replacement: Mutex<Option<UnixListener>>,
+    }
+    impl ProcessProbe for ReplacingProbe {
+        fn available(&self) -> bool {
+            true
+        }
+        fn presence(&self, _: &str, _: &str) -> Presence {
+            let mut replacement = self.replacement.lock().expect("replacement");
+            if replacement.is_none() {
+                fs::remove_file(&self.socket).expect("remove the socket");
+                *replacement = Some(UnixListener::bind(&self.socket).expect("replace the server"));
+            }
+            Presence::Present
+        }
+    }
+    let setup = Setup::new();
+    setup.claim_and_bind();
+    write_bare_binding(
+        &setup,
+        "99",
+        "00000000-0000-4000-8000-000000000702",
+        "session-b",
+    );
+    list_panes(&setup, &["42"]);
+    let probe = ReplacingProbe {
+        socket: PathBuf::from(&setup.env["WEZTERM_UNIX_SOCKET"]),
+        replacement: Mutex::new(None),
+    };
+    let (rows, diagnostics) =
+        read_bindings_with_ports(&setup.root(), Some(&setup.panes), Some(&probe)).expect("read");
+    let presence = |pane: &str| {
+        rows.iter()
+            .find(|row| row.address.pane_id == pane)
+            .map(|row| row.pane_presence)
+    };
+    assert_eq!(presence("42"), Some(PanePresence::Present));
+    assert_eq!(presence("99"), Some(PanePresence::Unavailable), "{rows:?}");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == DiagnosticCode::IncarnationChanged),
+        "{diagnostics:?}"
+    );
 }
 
 /// Once the index is marked complete, the lookup reads it and nothing else:

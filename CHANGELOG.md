@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`attention bindings --socket <PATH> --pane <IDS>` reads only those panes' bindings.** A whole-server read walks the records of every pane the server has had, so its cost grows for as long as the server runs. Measured on 2026-12-02 against one server that had run for weeks (1,042 panes' records, 1,284 bindings, 140 panes listed), 8 runs each at a load average of 17 to 20: the whole-server read spent a median 376 ms in `records` (316 to 477); with `--pane` and the 140 listed pane IDs, 67 ms (64 to 95); with one pane ID, under 1 ms. The rows are those the whole-server read returns for the same panes, a conflict with a binding in another pane included; `diagnostics` and `complete` cover the selected panes' rows only. See "Discover bindings for an existing socket" in `docs/consumer-guide.md`.
+
+### Changed
+
+- **`bindings` reads each server's records once per query.** The realm and incarnation records were read again for every row and every pane, the socket identity for every row and twice for every pane, and whether the session index is complete for every session. Now the two records and the completeness are read once, and the socket identity once per server and once after each pane's look. In the same runs as above, the whole-server read's median `records` time was 482 ms (415 to 955) on 1.18.0 and 376 ms on this build, with identical rows.
+
 ## 1.18.0 — 2026-11-27
 
 ### Added

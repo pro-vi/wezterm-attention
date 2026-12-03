@@ -846,12 +846,29 @@ pub(crate) fn session_binding_files(
     provider: &str,
     session: &str,
 ) -> Option<Vec<PathBuf>> {
+    if !session_index_complete(root) {
+        return None;
+    }
+    indexed_session_binding_files(root, provider, session)
+}
+
+/// Whether the session index is marked complete, so that its entries name
+/// every binding of a session.
+pub(crate) fn session_index_complete(root: &Path) -> bool {
     read_record(
         &session_index_path(root),
         Some("session_index"),
         &RecordIdentity::unscoped(),
     )
-    .ok()??;
+    .is_ok_and(|marker| marker.is_some())
+}
+
+/// [`session_binding_files`] once the caller has found the index complete.
+pub(crate) fn indexed_session_binding_files(
+    root: &Path,
+    provider: &str,
+    session: &str,
+) -> Option<Vec<PathBuf>> {
     let dir = session_dir(root, provider, session);
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,

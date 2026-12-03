@@ -367,6 +367,10 @@ fn socket_selector_conflicts_are_usage_errors_and_resolution_is_incomplete() {
     for args in [
         vec!["bindings", "--socket", "/missing", "--realm", "bad"],
         vec!["bindings", "--socket", "relative"],
+        vec!["bindings", "--pane", "3"],
+        vec!["bindings", "--socket", "/missing", "--pane", "03"],
+        vec!["bindings", "--socket", "/missing", "--pane", "3,"],
+        vec!["bindings", "--socket", "/missing", "--pane", "3,x"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_attention"))
             .env_clear()
@@ -892,13 +896,13 @@ fn the_process_probe_is_timed_only_when_it_runs() {
     let socket = &setup.env["WEZTERM_UNIX_SOCKET"];
     let slow = SlowListingProcesses;
     let (_, _, _, timing) =
-        read_bindings_for_socket_timed(&root, socket, Some(&setup.panes), Some(&slow), None)
+        read_bindings_for_socket_timed(&root, socket, None, Some(&setup.panes), Some(&slow), None)
             .unwrap();
     assert_eq!(timing.process_list, std::time::Duration::ZERO, "{timing:?}");
 
     setup.panes.0.lock().unwrap().clear();
     let (_, rows, _, timing) =
-        read_bindings_for_socket_timed(&root, socket, Some(&setup.panes), Some(&slow), None)
+        read_bindings_for_socket_timed(&root, socket, None, Some(&setup.panes), Some(&slow), None)
             .unwrap();
     assert_eq!(rows[0].pane_presence, PanePresence::VerifiedAbsent);
     assert!(

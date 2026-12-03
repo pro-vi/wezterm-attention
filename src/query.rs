@@ -13,7 +13,7 @@ use crate::launch::owner_proven_gone;
 use crate::observations::{LeadPrompts, LifecycleAvailability, LifecycleSnapshot, LifecycleView};
 use crate::presence::{
     AssemblyListings, PaneEvidence, RecordedServer, ServerState, SocketChange, SpawnSpend,
-    presence_at_socket, reader_presence, realm_socket, recorded_server, server_state,
+    presence_at_socket, reader_presence, recorded_server, server_state,
 };
 // `presence` owns it, since the absence rule reads it too; re-exported here
 // because a row is where a reader looks for it.
@@ -24,9 +24,10 @@ use crate::protocol::{
 };
 use crate::records::{
     BINDING_FILE, BindingState, FileRecords, RecordIdentity, RecordRead, RecordReader,
-    binding_ended, collect_binding_files, ends_binding, incarnation_dir, name_address, name_path,
-    naming_record, read_record, read_record_typed, read_record_typed_at, record_address,
-    reviews_dir, session_binding_files, unreadable_state,
+    binding_ended, collect_binding_files, ends_binding, incarnation_dir,
+    indexed_session_binding_files, name_address, name_path, naming_record, read_record,
+    read_record_typed, read_record_typed_at, record_address, reviews_dir, session_index_complete,
+    unreadable_state,
 };
 use crate::wezterm::{Clock, GuiWindowLister, PaneLister, ProcessInspector, ProcessProbe};
 
@@ -1274,14 +1275,18 @@ pub fn read_bindings_for_socket_with_ports(
     processes: Option<&dyn ProcessProbe>,
 ) -> Result<(BindingQueryScope, Vec<BindingRow>, Vec<Diagnostic>)> {
     let (scope, rows, diagnostics, _) =
-        read_bindings_for_socket_timed(root, socket, panes, processes, None)?;
+        read_bindings_for_socket_timed(root, socket, None, panes, processes, None)?;
     Ok((scope, rows, diagnostics))
 }
 
 /// The socket-scoped query with where its time went. See [`read_bindings_timed`].
+/// With `pane_ids`, the rows are those of these panes of the server only, and
+/// so are the diagnostics; their rivals are looked for as before, in the
+/// server's other panes too.
 pub fn read_bindings_for_socket_timed(
     root: &Path,
     socket: &str,
+    pane_ids: Option<&BTreeSet<String>>,
     panes: Option<&dyn PaneLister>,
     processes: Option<&dyn ProcessProbe>,
     inspector: Option<&dyn ProcessInspector>,
@@ -1298,24 +1303,61 @@ pub fn read_bindings_for_socket_timed(
         realm_id,
         incarnation_id,
     };
-    let selected = incarnation_dir(root, &scope.realm_id, &scope.incarnation_id);
+    let server = incarnation_dir(root, &scope.realm_id, &scope.incarnation_id);
     let mut files = Vec::new();
     let mut diagnostics = Vec::new();
-    collect_selected_binding_files(root, &selected, &mut files, &mut diagnostics, true);
+    // Only the selected panes' directories are walked: a server that has run
+    // for weeks holds a thousand closed panes, and walking them costs the
+    // query most of its time. The whole-server walk follows no symlink below
+    // the server's directory, so neither does this one at `panes` or at a
+    // pane's directory.
+    match pane_ids {
+        None => collect_selected_binding_files(root, &server, &mut files, &mut diagnostics, true),
+        Some(ids) => {
+            let panes_dir = server.join("panes");
+            if panes_dir.is_symlink() {
+                diagnostics.push(untraversed_symlink(root, &panes_dir));
+            } else {
+                for id in ids {
+                    let pane_dir = panes_dir.join(id);
+                    if pane_dir.is_symlink() {
+                        diagnostics.push(untraversed_symlink(root, &pane_dir));
+                    } else {
+                        collect_selected_binding_files(
+                            root,
+                            &pane_dir,
+                            &mut files,
+                            &mut diagnostics,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+    }
     let filter = BindingFilter {
         realm_id: Some(scope.realm_id.clone()),
         incarnation_id: Some(scope.incarnation_id.clone()),
+        pane_ids: pane_ids.cloned(),
         provider: None,
     };
     // Whether a row's provider session is live at another pane address is a
     // fact about the row, and the other address may be under any server, as
     // inspect finds it. Those rivals are looked up by session: what cannot be
-    // read there is not part of this server's answer.
+    // read there is not part of this server's answer. A record the walk above
+    // already found is not a rival.
     let rivals = |sessions: &Sessions| {
         let mut elsewhere = session_candidates(root, sessions);
         elsewhere.retain(|path| {
-            !path.starts_with(&selected)
-                && RecordIdentity::from_state_path(root, path, "binding").is_ok()
+            RecordIdentity::from_state_path(root, path, "binding").is_ok_and(|identity| {
+                identity.address().is_none_or(|address| {
+                    !filter.admits_path(
+                        &address.realm_id,
+                        &address.incarnation_id,
+                        &address.pane_id,
+                    )
+                })
+            })
         });
         elsewhere
     };
@@ -1366,6 +1408,16 @@ fn selected_socket_identity(
     })
 }
 
+/// A symlink below a selected server that its walk did not follow.
+fn untraversed_symlink(root: &Path, path: &Path) -> Diagnostic {
+    let mut item = Diagnostic::new(
+        DiagnosticCode::RecordInvalid,
+        "selected binding directory contains a symlink that was not traversed",
+    );
+    name_path(&mut item, root, path);
+    item
+}
+
 /// The binding records below one server's incarnation. A directory or entry
 /// that cannot be read is reported as the realm-wide walk reports it.
 fn collect_selected_binding_files(
@@ -1410,10 +1462,9 @@ fn collect_selected_binding_files(
             Ok(kind) if kind.is_dir() => {
                 collect_selected_binding_files(root, &entry.path(), output, diagnostics, false)
             }
-            Ok(kind) if kind.is_symlink() => diagnostics.push(symlink(
-                "selected binding directory contains a symlink that was not traversed",
-                &entry.path(),
-            )),
+            Ok(kind) if kind.is_symlink() => {
+                diagnostics.push(untraversed_symlink(root, &entry.path()))
+            }
             Err(_) => diagnostics.push(unreadable_state(root, &entry.path())),
             _ => {}
         }
@@ -1422,17 +1473,25 @@ fn collect_selected_binding_files(
 
 /// The binding records that may hold one of these provider sessions: the
 /// session index's entries for them, or every binding in the store where
-/// the index cannot answer for one of them.
+/// the index cannot answer for one of them. Whether the index is complete is
+/// read once for all of them.
 fn session_candidates(root: &Path, sessions: &Sessions) -> Vec<PathBuf> {
+    let every = || {
+        let mut every = Vec::new();
+        collect_binding_files(root, &mut every, &mut Vec::new());
+        every
+    };
+    if sessions.is_empty() {
+        return Vec::new();
+    }
+    if !session_index_complete(root) {
+        return every();
+    }
     let mut files = Vec::new();
     for (provider, session) in sessions {
-        match session_binding_files(root, provider, session) {
+        match indexed_session_binding_files(root, provider, session) {
             Some(indexed) => files.extend(indexed),
-            None => {
-                let mut every = Vec::new();
-                collect_binding_files(root, &mut every, &mut Vec::new());
-                return every;
-            }
+            None => return every(),
         }
     }
     files
@@ -1604,18 +1663,20 @@ pub fn read_bindings_timed(
 
 /// Which rows a bindings query returns. Applied before any socket is asked,
 /// so a realm ruled out costs no `wezterm cli list`. `incarnation_id` is set
-/// by the socket-scoped query, which returns one server's rows.
+/// by the socket-scoped query, which returns one server's rows, and
+/// `pane_ids` by one that asks for some of that server's panes.
 #[derive(Clone, Debug, Default)]
 pub struct BindingFilter {
     pub realm_id: Option<String>,
     pub incarnation_id: Option<String>,
+    pub pane_ids: Option<BTreeSet<String>>,
     pub provider: Option<String>,
 }
 
 impl BindingFilter {
-    /// Whether a binding at this realm and incarnation can be returned,
-    /// whatever its provider.
-    fn admits_path(&self, realm_id: &str, incarnation_id: &str) -> bool {
+    /// Whether a binding at this pane address can be returned, whatever its
+    /// provider.
+    fn admits_path(&self, realm_id: &str, incarnation_id: &str, pane_id: &str) -> bool {
         self.realm_id
             .as_deref()
             .is_none_or(|realm| realm == realm_id)
@@ -1623,6 +1684,10 @@ impl BindingFilter {
                 .incarnation_id
                 .as_deref()
                 .is_none_or(|incarnation| incarnation == incarnation_id)
+            && self
+                .pane_ids
+                .as_ref()
+                .is_none_or(|panes| panes.contains(pane_id))
     }
 
     fn admits(&self, binding: &Value) -> bool {
@@ -1633,7 +1698,7 @@ impl BindingFilter {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
         };
-        self.admits_path(field("realm_id"), field("incarnation_id"))
+        self.admits_path(field("realm_id"), field("incarnation_id"), field("pane_id"))
             && self.provider.as_deref().is_none_or(|provider| {
                 binding.get("provider").and_then(Value::as_str) == Some(provider)
             })
@@ -1661,7 +1726,6 @@ fn assemble_bindings(
     typed: bool,
 ) -> Result<(Vec<BindingRow>, Vec<Diagnostic>, SpawnSpend)> {
     let listings = AssemblyListings::new(panes, processes);
-    let (panes, processes) = (listings.panes(), listings.processes());
     // A read as this answer reports it: named by the file it is about, and
     // in the socket-scoped answer an I/O failure is said to be one.
     let settle = |read: RecordRead, path: &Path| {
@@ -1702,7 +1766,7 @@ fn assemble_bindings(
                 continue;
             };
             let ruled_out = identity.address().is_none_or(|address| {
-                !filter.admits_path(&address.realm_id, &address.incarnation_id)
+                !filter.admits_path(&address.realm_id, &address.incarnation_id, &address.pane_id)
             });
             match settle(read_record_typed(&path, Some("binding"), &identity), &path) {
                 Ok(Some(binding)) => read.push((path, binding)),
@@ -1741,15 +1805,14 @@ fn assemble_bindings(
                 .then_some((path, binding, admitted))
         })
         .collect();
-    if panes.is_some() {
-        listings.list_together(
-            assessed
-                .iter()
-                .filter_map(|(_, binding, _)| record_address(binding))
-                .filter_map(|address| realm_socket(root, &address))
-                .collect(),
-        );
-    }
+    listings.list_together(
+        root,
+        assessed
+            .iter()
+            .filter_map(|(_, binding, _)| record_address(binding))
+            .map(|address| (address.realm_id, address.incarnation_id))
+            .collect(),
+    );
     let mut admitted_rows = Vec::new();
     let mut kept_histories = Vec::new();
     let mut ignored = Vec::new();
@@ -1819,7 +1882,7 @@ fn assemble_bindings(
             *cached
         } else {
             let before_presence = diagnostics.len();
-            let observed = reader_presence(root, &address, panes, processes, diagnostics);
+            let observed = listings.reader_presence(root, &address, diagnostics);
             if typed
                 && observed.0 == PanePresence::Unavailable
                 && diagnostics.len() == before_presence

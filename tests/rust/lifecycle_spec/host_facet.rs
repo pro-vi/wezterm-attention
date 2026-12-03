@@ -630,6 +630,7 @@ fn a_binding_whose_agent_is_gone_yields_its_session_to_another_pane() {
         let (_, socket_rows, socket_diagnostics, _) = read_bindings_for_socket_timed(
             &root,
             &setup.env["WEZTERM_UNIX_SOCKET"],
+            None,
             Some(&setup.panes),
             None,
             Some(&setup.processes),

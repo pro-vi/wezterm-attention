@@ -5,6 +5,7 @@
 //! presence. It lives apart from both so that they read one rule, and so do
 //! the listings each of them takes at most once.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -169,7 +170,14 @@ pub(crate) fn reader_presence(
     processes: Option<&dyn ProcessProbe>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> (PanePresence, bool) {
-    match pane_evidence(root, address, panes, processes, diagnostics) {
+    reported(
+        pane_evidence(root, address, panes, processes, diagnostics),
+        diagnostics,
+    )
+}
+
+fn reported(evidence: PaneEvidence, diagnostics: &mut Vec<Diagnostic>) -> (PanePresence, bool) {
+    match evidence {
         PaneEvidence::Observed(presence) => (presence, false),
         PaneEvidence::KeptHistory { diagnostic } => {
             diagnostics.push(diagnostic);
@@ -185,11 +193,35 @@ pub(crate) fn pane_evidence(
     processes: Option<&dyn ProcessProbe>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> PaneEvidence {
+    pane_evidence_within(
+        root,
+        address,
+        panes,
+        processes,
+        &KnownServers::default(),
+        diagnostics,
+    )
+}
+
+/// [`pane_evidence`], taking from `known` what an earlier pane of the same
+/// assembly read about its server: the recorded socket, and that the socket
+/// carried the incarnation after a look, so this pane's look needs no read
+/// before it. The read after it is never skipped: a look can take a listing
+/// the earlier pane did not, the process listing among them.
+fn pane_evidence_within(
+    root: &Path,
+    address: &PaneAddress,
+    panes: Option<&dyn PaneLister>,
+    processes: Option<&dyn ProcessProbe>,
+    known: &KnownServers,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> PaneEvidence {
     let unavailable = || PaneEvidence::Observed(PanePresence::Unavailable);
     let Some(panes) = panes else {
         return unavailable();
     };
-    let socket_path = match recorded_socket(root, &address.realm_id, &address.incarnation_id) {
+    let socket_path = match known.recorded_socket(root, &address.realm_id, &address.incarnation_id)
+    {
         Ok(Some(socket_path)) => socket_path,
         Ok(None) => return unavailable(),
         Err(error) => {
@@ -198,7 +230,10 @@ pub(crate) fn pane_evidence(
         }
     };
     let socket_path = socket_path.as_str();
-    if let Some(evidence) = evidence_unless_current(socket_path, address, processes, diagnostics) {
+    if !known.confirmed(address)
+        && let Some(evidence) =
+            evidence_unless_current(socket_path, address, processes, diagnostics)
+    {
         return evidence;
     }
     let before = diagnostics.len();
@@ -208,12 +243,71 @@ pub(crate) fn pane_evidence(
     // and what the look reported goes with it.
     let mut found = Vec::new();
     match evidence_unless_current(socket_path, address, processes, &mut found) {
-        None => evidence,
+        None => {
+            known.confirm(address);
+            evidence
+        }
         Some(state) => {
             diagnostics.truncate(before);
             diagnostics.extend(found);
             state
         }
+    }
+}
+
+/// What one assembly has read about the servers its panes were on: each
+/// realm's recorded socket, and which incarnations that socket still carried
+/// after a look. A store of a thousand closed panes on one server would
+/// otherwise read the same two records and the socket identity before each
+/// pane's look.
+#[derive(Default)]
+pub(crate) struct KnownServers {
+    sockets: RefCell<BTreeMap<(String, String), Option<String>>>,
+    confirmed: RefCell<BTreeSet<(String, String)>>,
+}
+
+impl KnownServers {
+    /// [`recorded_socket`], read once per realm and incarnation. A read that
+    /// failed is not kept: each pane reports it, as before.
+    fn recorded_socket(
+        &self,
+        root: &Path,
+        realm_id: &str,
+        incarnation_id: &str,
+    ) -> Result<Option<String>> {
+        let key = (realm_id.to_owned(), incarnation_id.to_owned());
+        if let Some(socket) = self.sockets.borrow().get(&key) {
+            return Ok(socket.clone());
+        }
+        let socket = recorded_socket(root, realm_id, incarnation_id)?;
+        self.sockets.borrow_mut().insert(key, socket.clone());
+        Ok(socket)
+    }
+
+    fn confirmed(&self, address: &PaneAddress) -> bool {
+        self.confirmed
+            .borrow()
+            .contains(&(address.realm_id.clone(), address.incarnation_id.clone()))
+    }
+
+    fn confirm(&self, address: &PaneAddress) {
+        self.confirmed
+            .borrow_mut()
+            .insert((address.realm_id.clone(), address.incarnation_id.clone()));
+    }
+
+    /// The socket a pane of this realm and incarnation would be listed at:
+    /// the recorded one, when it still carries the incarnation. None when the
+    /// pane would be answered without a listing.
+    fn realm_socket(&self, root: &Path, realm_id: &str, incarnation_id: &str) -> Option<String> {
+        let socket = self
+            .recorded_socket(root, realm_id, incarnation_id)
+            .ok()??;
+        matches!(
+            recorded_server(&socket, realm_id, incarnation_id),
+            RecordedServer::Current
+        )
+        .then_some(socket)
     }
 }
 
@@ -254,18 +348,6 @@ pub(crate) fn recorded_socket(
         &RecordIdentity::incarnation(realm_id, incarnation_id),
     )?;
     Ok(incarnation.and(realm["socket_path"].as_str().map(str::to_owned)))
-}
-
-/// The socket `pane_evidence` would list for this address: the realm's
-/// recorded socket, when it still carries this incarnation. None when it would
-/// answer without listing.
-pub(crate) fn realm_socket(root: &Path, address: &PaneAddress) -> Option<String> {
-    let socket = recorded_socket(root, &address.realm_id, &address.incarnation_id).ok()??;
-    matches!(
-        recorded_server(&socket, &address.realm_id, &address.incarnation_id),
-        RecordedServer::Current
-    )
-    .then_some(socket)
 }
 
 /// A pane's presence under a socket that carried its incarnation when last
@@ -587,6 +669,7 @@ impl PaneLister for FailedListingOncePerSocket<'_> {
 pub(crate) struct AssemblyListings<'a> {
     panes: Option<ListOncePerSocket<'a>>,
     processes: Option<ProbeOncePerAssembly<'a>>,
+    servers: KnownServers,
 }
 
 impl<'a> AssemblyListings<'a> {
@@ -597,6 +680,7 @@ impl<'a> AssemblyListings<'a> {
         Self {
             panes: panes.map(ListOncePerSocket::new),
             processes: processes.map(ProbeOncePerAssembly::new),
+            servers: KnownServers::default(),
         }
     }
 
@@ -610,11 +694,38 @@ impl<'a> AssemblyListings<'a> {
             .map(|probe| probe as &dyn ProcessProbe)
     }
 
-    /// See [`ListOncePerSocket::list_together`].
-    pub(crate) fn list_together(&self, sockets: BTreeSet<String>) {
+    /// Lists together, as [`ListOncePerSocket::list_together`] does, the
+    /// socket of each realm and incarnation whose socket still carries it.
+    pub(crate) fn list_together(&self, root: &Path, servers: BTreeSet<(String, String)>) {
         if let Some(panes) = &self.panes {
-            panes.list_together(sockets);
+            panes.list_together(
+                servers
+                    .iter()
+                    .filter_map(|(realm, incarnation)| {
+                        self.servers.realm_socket(root, realm, incarnation)
+                    })
+                    .collect(),
+            );
         }
+    }
+
+    /// [`reader_presence`] from this assembly's listings, reading what the
+    /// assembly already read about the pane's server once.
+    pub(crate) fn reader_presence(
+        &self,
+        root: &Path,
+        address: &PaneAddress,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> (PanePresence, bool) {
+        let evidence = pane_evidence_within(
+            root,
+            address,
+            self.panes(),
+            self.processes(),
+            &self.servers,
+            diagnostics,
+        );
+        reported(evidence, diagnostics)
     }
 
     pub(crate) fn spent(&self) -> SpawnSpend {
