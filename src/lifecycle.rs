@@ -1688,8 +1688,10 @@ fn append_observation(
             .flatten();
         let matches_current_turn = if ends_turn && provider == Provider::Agy {
             prompt_read.as_ref().is_some_and(|read| {
-                agy_stop_ownership(draft, Some(&snapshot), snapshot_was_lost, read)
-                    == AgyStopOwnership::Current
+                matches!(
+                    agy_stop_ownership(draft, Some(&snapshot), snapshot_was_lost, read),
+                    AgyStopOwnership::Current | AgyStopOwnership::Anonymous
+                )
             })
         } else {
             false
@@ -4740,7 +4742,9 @@ enum AgyStopOwnership {
     Current,
     /// Genuine no-ID turn with intact history (or a fresh binding before any
     /// prompt with no conflicting execution): may transition activity, run Stop
-    /// checks, and retire the follower, but never reads transcript fallback.
+    /// checks, retire the follower, and fall back to the transcript tail for
+    /// `--include-reply` when freshly recorded (`agy` 1.5.16 and 1.5.25 omit
+    /// `executionId` and `finalModelOutput`).
     Anonymous,
     /// Proven to belong to an older or different execution than the current turn.
     Stale,

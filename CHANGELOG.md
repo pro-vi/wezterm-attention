@@ -10,6 +10,10 @@
 
 - **`bindings` reads each server's records once per query.** The realm and incarnation records were read again for every row and every pane, the socket identity for every row and twice for every pane, and whether the session index is complete for every session. Now the two records and the completeness are read once, and the socket identity once per server and once after each pane's look. In the same runs as above, the whole-server read's median `records` time was 482 ms (415 to 955) on 1.18.0 and 376 ms on this build, with identical rows.
 
+### Fixed
+
+- **`agy` `Stop --include-reply` now reads `transcript_full.jsonl` for turns without `executionId`.** `agy` 1.5.16 and 1.5.25 define `executionId` and `finalModelOutput` in their protobuf schema but omit both on stdin. Since 1.18.0 gated transcript fallback on `AgyStopOwnership::Current` (requiring a matching `executionId` on both `PreInvocation` and `Stop`), every real `agy` turn classified as `Anonymous` and delivered `reply.availability = "absent"`. Freshly recorded `Anonymous` turn ends (no `executionId` on either prompt or `Stop`, intact `lifecycle.json`, no conflicting identified observation) now allow transcript fallback, including after general-pool eviction on long turns. Replayed, superseded, stale, mismatched-ID, and history-lost `Stop` callbacks still report `absent`.
+
 ## 1.18.0 — 2026-11-27
 
 ### Added

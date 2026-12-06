@@ -3955,3 +3955,283 @@ fn agy_unclaimed_prompt_holds_unseen_stop_until_first_tool_and_malformed_executi
         "thinking"
     );
 }
+
+#[test]
+fn agy_anonymous_stop_reads_transcript_reply_and_keeps_guards() {
+    let setup = Setup::new();
+    setup.claim();
+    let (artifact, tx) = agy_brain_dir(&setup, LEAD);
+    let tx_str = tx.to_string_lossy().into_owned();
+    let artifact_str = artifact.to_string_lossy().into_owned();
+
+    let start_payload = json!({
+        "hookEventName": "SessionStart",
+        "conversationId": LEAD,
+        "transcriptPath": tx_str,
+        "artifactDirectoryPath": artifact_str,
+        "cwd": "/tmp/project",
+        "modelName": "gemini-4-neon-xhigh",
+        "lastUserInput": "Turn 1"
+    });
+    assert!(
+        agy_hook_cli(&setup, "SessionStart", &start_payload, &["--strict"])
+            .status
+            .success()
+    );
+
+    let stop_sink = setup._scratch.0.join("anon-stop-delivery.json");
+    let stop_consumer = make_executable(
+        &setup,
+        "anon-stop-consumer",
+        &format!("/bin/cat > '{}'", stop_sink.display()),
+    );
+    let stop_flags = [
+        "--consumer",
+        stop_consumer.to_str().unwrap(),
+        "--consumer-timeout-ms",
+        "5000",
+        "--include-reply",
+        "--strict",
+    ];
+
+    // 1. Short turn without executionId or finalModelOutput (as agy 1.5.16 and 1.5.25 emit).
+    write_jsonl(
+        &tx,
+        &[json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Turn 1"})],
+    );
+    let pre_turn1 = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": LEAD,
+        "transcriptPath": tx_str,
+        "artifactDirectoryPath": artifact_str,
+        "cwd": "/tmp/project",
+        "modelName": "gemini-4-neon-xhigh",
+        "lastUserInput": "Turn 1",
+        "invocationNum": 0,
+        "initialNumSteps": 1
+    });
+    assert!(
+        agy_hook_cli(&setup, "PreInvocation", &pre_turn1, &["--strict"])
+            .status
+            .success()
+    );
+    write_jsonl(
+        &tx,
+        &[
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Turn 1"}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Anonymous turn 1 reply."}),
+        ],
+    );
+    let stop_turn1 = json!({
+        "hookEventName": "Stop",
+        "conversationId": LEAD,
+        "transcriptPath": tx_str,
+        "artifactDirectoryPath": artifact_str,
+        "cwd": "/tmp/project",
+        "modelName": "gemini-4-neon-xhigh",
+        "lastUserInput": "Turn 1",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "continuationActive": false,
+        "executionNum": 0
+    });
+    let out = agy_hook_cli(&setup, "Stop", &stop_turn1, &stop_flags);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let delivery: Value = serde_json::from_slice(&fs::read(&stop_sink).unwrap()).unwrap();
+    assert_eq!(delivery["turn_end"]["status"], "recorded");
+    assert_eq!(
+        delivery["reply"],
+        json!({"availability": "available", "text": "Anonymous turn 1 reply."})
+    );
+
+    // 2. Stop-hook continuation without executionId reads the continuation reply.
+    let mut pre_cont = pre_turn1.clone();
+    pre_cont["invocationNum"] = json!(1);
+    pre_cont["initialNumSteps"] = json!(2);
+    assert!(
+        agy_hook_cli(&setup, "PreInvocation", &pre_cont, &["--strict"])
+            .status
+            .success()
+    );
+    write_jsonl(
+        &tx,
+        &[
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Turn 1"}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Anonymous turn 1 reply."}),
+            json!({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Anonymous continuation reply."}),
+        ],
+    );
+    let mut stop_cont = stop_turn1.clone();
+    stop_cont["executionNum"] = json!(1);
+    let _ = fs::remove_file(&stop_sink);
+    let cont_out = agy_hook_cli(&setup, "Stop", &stop_cont, &stop_flags);
+    assert!(
+        cont_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cont_out.stderr)
+    );
+    let cont_delivery: Value = serde_json::from_slice(&fs::read(&stop_sink).unwrap()).unwrap();
+    assert_eq!(
+        cont_delivery["reply"],
+        json!({"availability": "available", "text": "Anonymous continuation reply."})
+    );
+
+    // 3. Long anonymous turn evicting prompt_submitted from the 64-entry general pool.
+    write_jsonl(
+        &tx,
+        &[json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Turn 2"})],
+    );
+    let mut pre_turn2 = pre_turn1.clone();
+    pre_turn2["lastUserInput"] = json!("Turn 2");
+    assert!(
+        agy_hook_cli(&setup, "PreInvocation", &pre_turn2, &["--strict"])
+            .status
+            .success()
+    );
+    let before_evict: LifecycleSnapshot = serde_json::from_slice(
+        &fs::read(setup.binding_dir("agy", LEAD).join("lifecycle.json")).unwrap(),
+    )
+    .unwrap();
+    let base_mono: u128 = before_evict
+        .pools
+        .general
+        .observations
+        .iter()
+        .map(|item| item.observed_mono_ns.parse::<u128>().unwrap())
+        .max()
+        .unwrap();
+    for step in 0..33u128 {
+        let call_id = format!("anon-evict-{step}");
+        for (ev_name, offset) in [("PreToolUse", step * 2 + 1), ("PostToolUse", step * 2 + 2)] {
+            let tool_ev = parse_provider_event(
+                "agy",
+                ev_name,
+                &json!({
+                    "hookEventName": ev_name,
+                    "conversationId": LEAD,
+                    "transcriptPath": tx_str,
+                    "cwd": "/tmp/project",
+                    "lastUserInput": "Turn 2",
+                    "toolCall": {"name": "run_command", "id": call_id},
+                    "error": ""
+                }),
+                &setup.env,
+            );
+            apply_as(
+                &setup,
+                &setup.env,
+                &tool_ev,
+                &format!("{:020}", base_mono + offset),
+            );
+        }
+    }
+    let after_evict: LifecycleSnapshot = serde_json::from_slice(
+        &fs::read(setup.binding_dir("agy", LEAD).join("lifecycle.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(after_evict.pools.general.retention_floor_mono_ns.is_some());
+    write_jsonl(
+        &tx,
+        &[
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Turn 2"}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Anonymous long turn reply."}),
+        ],
+    );
+    let mut stop_turn2 = stop_turn1.clone();
+    stop_turn2["lastUserInput"] = json!("Turn 2");
+    let _ = fs::remove_file(&stop_sink);
+    let long_out = agy_hook_cli(&setup, "Stop", &stop_turn2, &stop_flags);
+    assert!(
+        long_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&long_out.stderr)
+    );
+    let long_delivery: Value = serde_json::from_slice(&fs::read(&stop_sink).unwrap()).unwrap();
+    assert_eq!(
+        long_delivery["reply"],
+        json!({"availability": "available", "text": "Anonymous long turn reply."})
+    );
+
+    // 4. Corrupt USER_INPUT boundary after an active anonymous prompt still fails closed.
+    write_jsonl(
+        &tx,
+        &[json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Turn 3"})],
+    );
+    let mut pre_turn3 = pre_turn1.clone();
+    pre_turn3["lastUserInput"] = json!("Turn 3");
+    assert!(
+        agy_hook_cli(&setup, "PreInvocation", &pre_turn3, &["--strict"])
+            .status
+            .success()
+    );
+    fs::write(
+        &tx,
+        format!(
+            "{}\n{}\n{{\"step_index\":2,\"type\":\"USER_INPUT\",CORRUPT\n{}\n",
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Turn 2"}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "PRIOR_REPLY"}),
+            json!({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": ""})
+        ),
+    )
+    .unwrap();
+    let mut stop_turn3 = stop_turn1.clone();
+    stop_turn3["lastUserInput"] = json!("Turn 3");
+    let _ = fs::remove_file(&stop_sink);
+    let corrupt_out = agy_hook_cli(&setup, "Stop", &stop_turn3, &stop_flags);
+    assert!(
+        corrupt_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&corrupt_out.stderr)
+    );
+    let corrupt_delivery: Value = serde_json::from_slice(&fs::read(&stop_sink).unwrap()).unwrap();
+    assert_eq!(corrupt_delivery["reply"], json!({"availability": "absent"}));
+
+    // 5. Delayed anonymous Stop observed before a newer turn's PreInvocation is superseded
+    //    and does not fall back to the newer turn's transcript tail.
+    write_jsonl(
+        &tx,
+        &[json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Turn 4"})],
+    );
+    let mut pre_turn4 = pre_turn1.clone();
+    pre_turn4["lastUserInput"] = json!("Turn 4");
+    assert!(
+        agy_hook_cli(&setup, "PreInvocation", &pre_turn4, &["--strict"])
+            .status
+            .success()
+    );
+    write_jsonl(
+        &tx,
+        &[
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Turn 4"}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Turn 4 reply."}),
+        ],
+    );
+    let delayed_ev = parse_provider_event("agy", "Stop", &stop_turn1, &setup.env);
+    let delayed_outcome = apply_provider_event_with_outcome(
+        &delayed_ev,
+        &setup.env,
+        &format!("{:020}", base_mono),
+        &setup.ports(),
+    );
+    assert!(!delayed_outcome.reply_transcript_attributable);
+    assert!(matches!(
+        wezterm_attention::providers::reply_content_for_outcome(
+            &delayed_ev,
+            &stop_turn1,
+            true,
+            &delayed_outcome,
+        ),
+        HookContent::Absent
+    ));
+
+    // 6. Lost lifecycle.json stays fail-closed (Unknown ownership, no reply fallback).
+    fs::remove_file(setup.binding_dir("agy", LEAD).join("lifecycle.json")).unwrap();
+    let _ = fs::remove_file(&stop_sink);
+    let lost_out = agy_hook_cli(&setup, "Stop", &stop_turn1, &stop_flags);
+    assert!(!lost_out.status.success());
+    assert!(!stop_sink.exists());
+}
