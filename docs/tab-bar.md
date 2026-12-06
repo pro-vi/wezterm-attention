@@ -79,10 +79,12 @@ repaints the tab bar on the next poll like any other.
 record owned by `user`, which the plugin writes through the `attention` command
 under the same locks as every other review writer. A press on a tab that carries
 your flag on any of its panes clears it from all of them; a press on a tab that
-does not flags the focused pane. The pane needs a launch claim, which an agent or
-a claiming shell makes when a command starts there (see
-[Recording attention from your own tools](building-on-attention.md#recording-attention-from-your-own-tools));
-a pane no launch has claimed cannot be flagged.
+does not flags the focused pane. A pane on a local domain or local unix domain
+whose mux server identity is known can be flagged even before any launch claims
+it (for example a plain shell, or an agent session before its first prompt), and
+the flag stays when a launch later claims that pane. A pane whose mux server
+identity is unavailable cannot be flagged, and `Alt+M` still requires at least
+one claimed pane in the tab.
 
 The flag is a record of its own, so it coexists with whatever the pane's agent
 records:

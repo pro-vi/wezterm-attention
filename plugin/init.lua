@@ -125,6 +125,7 @@ local reader = load_plugin_module("reader")({
   protocol_api = protocol_api,
   remote = remote,
   own_mux_identity = function() return runtime.own_mux_identity() end,
+  domain_mux_identity = function(domain) return runtime.domain_mux_identity(domain, false) end,
 })
 local titles = load_plugin_module("titles")({
   M = M, protocol_api = protocol_api, overlays = overlays, runtime_state = runtime_state,
@@ -584,8 +585,9 @@ function M.apply_to_config(config, opts)
   -- Whatever the renderer: a local pane's published identity is checked
   -- against this answer as well as the bar publishing under it.
   -- This callback may yield; pane-state polling has already finished in its own callback.
-  wezterm.on("update-status", function()
+  wezterm.on("update-status", function(_window, pane)
     settle_tab_source(os.getenv("WEZTERM_UNIX_SOCKET"))
+    runtime.settle_domain_sources(pane)
   end)
 
   if renderer == "tab" then
@@ -642,8 +644,16 @@ function M.apply_to_config(config, opts)
   --- published who it is, so its tab cannot be found. Panes not in any tab
   --- (GUI overlays) stand for themselves.
   local function focused_tab_reads(win, pane, what)
+    local allow_unclaimed = what == "review"
     local mux_win = win:mux_window()
     local target_read = reader.resolve_pane_read(pane)
+    if allow_unclaimed and target_read.kind == "unclaimed"
+        and not target_read.address and not target_read.remote_domain then
+      local domain = reader.pane_method(pane, "get_domain_name")
+      if domain ~= nil and runtime.domain_mux_identity(domain, true) then
+        target_read = reader.resolve_pane_read(pane)
+      end
+    end
     -- Its records are on its own machine, and this GUI only reads them.
     if target_read.remote_domain then
       report_error_once(what .. "-remote-pane:" .. target_read.remote_domain, "cannot toggle " .. what
@@ -670,8 +680,17 @@ function M.apply_to_config(config, opts)
     local reads = {}
     for _, observed_pane in ipairs(panes) do
       local read = reader.resolve_pane_read(observed_pane)
+      if allow_unclaimed and read.kind == "unclaimed" and not read.address and not read.remote_domain then
+        local obs_domain = reader.pane_method(observed_pane, "get_domain_name")
+        if obs_domain ~= nil and runtime.domain_mux_identity(obs_domain, true) then
+          read = reader.resolve_pane_read(observed_pane)
+        end
+      end
       runtime.observe_pane(win, observed_pane, read)
-      if read.kind == "claimed" and not read.remote_domain then reads[#reads + 1] = read end
+      if not read.remote_domain
+          and (read.kind == "claimed" or (allow_unclaimed and read.kind == "unclaimed" and read.address ~= nil)) then
+        reads[#reads + 1] = read
+      end
     end
     return target_read, reads
   end
@@ -720,11 +739,11 @@ function M.apply_to_config(config, opts)
               written[#written + 1] = read
             end
           end
-        elseif target_read.kind ~= "claimed" then
-          -- Nothing has claimed the pane, so no reader would show a flag
-          -- written for it. A flagged tab is still cleared from here, above.
-          report_error_once("review-unclaimed-pane",
-            "cannot toggle review: this pane has published no agent launch")
+        elseif not target_read.address then
+          -- Without a verified realm and incarnation, no reader can locate a
+          -- review written for this pane. A flagged tab is still cleared above.
+          report_error_once("review-unaddressed-pane",
+            "cannot toggle review: this pane's mux server identity is unavailable")
         elseif runtime.run_plugin_write("set-review", target_read, dir) then
           written[1] = target_read
         end
@@ -773,6 +792,7 @@ M._internal = {
   tab_source = runtime.tab_source,
   reset_tab_source = runtime.reset_tab_source,
   acquire_tab_source = settle_tab_source,
+  settle_domain_sources = runtime.settle_domain_sources,
   parse_tab_source_response = runtime.parse_tab_source_response,
   lifecycle_facet = reader.lifecycle_facet,
   children_facet = reader.children_facet,

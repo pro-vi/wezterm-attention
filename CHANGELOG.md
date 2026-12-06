@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`Alt+B` can now flag and clear unclaimed panes on local and local unix domains.** Before, a pane with no launch claim — such as a plain shell, or a fresh/resumed `agy` pane before its first prompt (checked on `agy` 1.5.16 and 1.5.25, which fire no hook on startup) — refused `Alt+B` with `cannot toggle review: this pane has published no agent launch`. `attention plugin set-review` and `clear-review` now accept an optional `--launch-id`; when omitted, `set-review` creates `reviews/` under the pane's address (and seeds the session-index completeness marker on a fresh `v2/` store) without creating a claim, and the flag stays intact if an agent later claims that pane. The plugin resolves local unix-domain mux identities via `tab-source` outside `poll()`, reads only `reviews/<user_key>.json` for addressed unclaimed panes, keeps `on_view_change` and `Alt+M` claimed-only, and still refuses `remote_domains` panes and panes whose mux identity is unavailable (`cannot toggle review: this pane's mux server identity is unavailable`). `attention sweep` still discovers pane trees through their bindings, so an unclaimed-only review directory that never receives a claim stays until claimed or removed.
+
 ## 1.19.0 — 2026-12-06
 
 ### Added

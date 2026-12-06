@@ -8,6 +8,7 @@ return function(context)
   local parse_wire_json = protocol_api.parse_wire_json
   local address_cache_key = protocol_api.address_cache_key
   local same_address = protocol_api.same_address
+  local user_review_owner_key = protocol_api.sha256("user")
   local diagnostic = protocol_api.diagnostic
   local invalid = protocol_api.invalid
   local diagnostics_have_unavailable_io = protocol_api.diagnostics_have_unavailable_io
@@ -337,6 +338,27 @@ return function(context)
     return "other"
   end
 
+  local function unclaimed_read(id, domain)
+    if domain ~= nil and context.remote and type(context.remote.entry) == "function"
+        and context.remote.entry(domain) ~= nil then
+      return { kind = "unclaimed", marker_id = id, cache_key = id, remote_domain = domain }
+    end
+    local realm_id, incarnation_id
+    if domain ~= nil and type(context.domain_mux_identity) == "function" then
+      realm_id, incarnation_id = context.domain_mux_identity(domain)
+    end
+    if realm_id and incarnation_id then
+      local address = { realm_id = realm_id, incarnation_id = incarnation_id, pane_id = id }
+      return {
+        kind = "unclaimed",
+        address = address,
+        marker_id = id,
+        cache_key = address_cache_key(address),
+      }
+    end
+    return { kind = "unclaimed", marker_id = id, cache_key = id }
+  end
+
   local function resolve_pane_read(pane)
     if not pane then
       return { kind = "invalid", diagnostic = invalid("pane is unavailable") }
@@ -399,11 +421,9 @@ return function(context)
     end
 
     -- Known, and with nothing to read: no launch has claimed the pane.
-    if local_id then return { kind = "unclaimed", marker_id = local_id, cache_key = local_id } end
+    if local_id then return unclaimed_read(local_id, domain) end
     local published = type(vars) == "table" and canonical_pane_id(vars.WEZTERM_PANE) or nil
-    if published then
-      return { kind = "unclaimed", marker_id = published, cache_key = published }
-    end
+    if published then return unclaimed_read(published, domain) end
     return { kind = "unpublished", domain = domain or "?" }
   end
 
@@ -528,6 +548,47 @@ return function(context)
   end
 
   local function read_view_at(read, now_unix_ns, opts)
+    if read.kind == "unclaimed" then
+      if not protocol or not read.address then return nil end
+      local diagnostics = {}
+      local dir = (opts and opts.dir) or M._active_dir or defaults.dir
+      local address = read.address
+      local previous = opts and opts.previous_view or nil
+      local previous_review = nil
+      if previous and previous.launch_id == nil and same_address(previous.address, address) then
+        previous_review = previous._records and previous._records.user_review or nil
+      end
+      local record, review_diagnostic = read_expected_record_cached(
+        v2_pane_root(dir, address) .. "/reviews/" .. user_review_owner_key .. ".json",
+        "review", { address = address }, false, previous_review)
+      collect_diagnostic(diagnostics, review_diagnostic)
+      if not record or record.owner_key ~= user_review_owner_key then
+        if #diagnostics > 0 then return empty_view(read, diagnostics, { reviews = {} }) end
+        return nil
+      end
+      return {
+        address = address,
+        launch_id = nil,
+        marker_id = read.marker_id,
+        cache_key = read.cache_key,
+        type = "review",
+        activity_type = nil,
+        frame = nil,
+        label = nil,
+        source = nil,
+        provider = nil,
+        subagents = 0,
+        subagents_uncertain = false,
+        review = true,
+        muted = false,
+        binding_phase = nil,
+        pane_presence = "present",
+        reader_confidence = "confirmed",
+        binding_health = health_from_diagnostics(diagnostics),
+        diagnostics = diagnostics,
+        _records = { reviews = { [user_review_owner_key] = record }, user_review = record },
+      }
+    end
     local diagnostics = {}
     local previous = opts and opts.previous_view or nil
     local previous_records = {}
@@ -881,6 +942,7 @@ return function(context)
   --- the pane is read again as of that time.
   local function read_attention_view(read, now_unix_ns, opts)
     local view = read_view_at(read, now_unix_ns, opts)
+    if not view then return nil end
     local resample = opts and opts.resample_utc
     if not resample or not now_unix_ns or not saw_clock_skew(view) then return view end
     local later = resample()
@@ -903,6 +965,7 @@ return function(context)
     lifecycle_facet = lifecycle_facet,
     ends_binding = ends_binding,
     children_facet = children_facet,
+    is_local_domain = is_local_domain,
     unix_domain_socket = unix_domain_socket,
     refresh_domain_facts = refresh_domain_facts,
     pane_method = pane_method,

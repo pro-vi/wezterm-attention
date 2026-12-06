@@ -434,15 +434,27 @@ struct TabsArgs {
 #[derive(Debug, Subcommand)]
 enum PluginCommand {
     /// Set the user's review flag.
-    SetReview(PluginPaneArgs),
+    SetReview(PluginReviewArgs),
     /// Withdraw the user's review flag; other owners' reviews stay.
-    ClearReview(PluginPaneArgs),
+    ClearReview(PluginReviewArgs),
     /// Mute the pane: its tab shows its agent only while it waits for the user.
     SetMute(PluginPaneArgs),
     /// Unmute the pane.
     ClearMute(PluginPaneArgs),
     /// Acknowledge the activity the user saw, if it is still the one shown.
     Acknowledge(ActivityEventArgs),
+}
+
+#[derive(Clone, Debug, Args)]
+struct PluginReviewArgs {
+    #[arg(long)]
+    realm_id: String,
+    #[arg(long)]
+    incarnation_id: String,
+    #[arg(long)]
+    pane_id: String,
+    #[arg(long)]
+    launch_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -473,6 +485,33 @@ impl PluginCommand {
             Self::SetMute(_) => "plugin set-mute",
             Self::ClearMute(_) => "plugin clear-mute",
             Self::Acknowledge(_) => "plugin acknowledge",
+        }
+    }
+}
+
+impl PluginReviewArgs {
+    fn resolve(
+        &self,
+    ) -> Result<(wezterm_attention::identity::PaneAddress, Option<String>), AttentionError> {
+        let address = wezterm_attention::identity::PaneAddress {
+            realm_id: self.realm_id.clone(),
+            incarnation_id: self.incarnation_id.clone(),
+            pane_id: self.pane_id.clone(),
+        };
+        match &self.launch_id {
+            Some(launch_id) => {
+                let scope =
+                    wezterm_attention::query::PaneScope::new(address, launch_id.clone(), None)?;
+                Ok((scope.address().clone(), Some(scope.launch_id().to_owned())))
+            }
+            None => {
+                let scope = wezterm_attention::query::PaneScope::new(
+                    address,
+                    "00000000-0000-4000-8000-000000000000".to_owned(),
+                    None,
+                )?;
+                Ok((scope.address().clone(), None))
+            }
         }
     }
 }
@@ -1327,29 +1366,31 @@ fn run_plugin(
     name: &str,
     environment: &BTreeMap<String, String>,
 ) -> Result<ExitCode, AttentionError> {
-    let pane = match command {
-        PluginCommand::SetReview(pane)
-        | PluginCommand::ClearReview(pane)
-        | PluginCommand::SetMute(pane)
-        | PluginCommand::ClearMute(pane) => pane,
-        PluginCommand::Acknowledge(args) => &args.pane,
-    };
-    let scope = pane.scope()?;
     let root = wezterm_attention::records::state_root(environment)?;
     let result = match command {
-        PluginCommand::SetReview(_) => {
-            wezterm_attention::lifecycle::set_user_review(&root, scope.address(), scope.launch_id())
+        PluginCommand::SetReview(args) => {
+            let (address, launch_id) = args.resolve()?;
+            match launch_id.as_deref() {
+                Some(launch_id) => {
+                    wezterm_attention::lifecycle::set_user_review(&root, &address, launch_id)
+                }
+                None => wezterm_attention::lifecycle::set_unclaimed_user_review(&root, &address),
+            }
         }
-        PluginCommand::ClearReview(_) => {
-            wezterm_attention::lifecycle::clear_user_review(&root, scope.address())
+        PluginCommand::ClearReview(args) => {
+            let (address, _) = args.resolve()?;
+            wezterm_attention::lifecycle::clear_user_review(&root, &address)
         }
-        PluginCommand::SetMute(_) => {
+        PluginCommand::SetMute(pane) => {
+            let scope = pane.scope()?;
             wezterm_attention::lifecycle::set_user_mute(&root, scope.address(), scope.launch_id())
         }
-        PluginCommand::ClearMute(_) => {
+        PluginCommand::ClearMute(pane) => {
+            let scope = pane.scope()?;
             wezterm_attention::lifecycle::clear_user_mute(&root, scope.address())
         }
         PluginCommand::Acknowledge(args) => {
+            let scope = args.pane.scope()?;
             let activity_event_id = wezterm_attention::identity::canonical_uuid(
                 Some(&args.activity_event_id),
                 "--activity-event-id",

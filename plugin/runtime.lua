@@ -69,7 +69,7 @@ return function()
     end
 
     local function observe_pane(window, pane, read)
-      if read.kind ~= "claimed" then return end
+      if read.kind ~= "claimed" and not (read.kind == "unclaimed" and read.address) then return end
       local window_key = tostring(window:window_id())
       local local_id = tostring(pane_method(pane, "pane_id"))
       local observations = seen_marker_ids_by_window[window_key] or {}
@@ -222,9 +222,13 @@ return function()
     local publish_domains_by_window = {}
     local publish_backoff_seconds = { 2, 5, 10, 30 }
     local tab_source_state = { retry_index = 1, retry_at = 0 }
+    local domain_source_by_socket = {}
+    local observed_unix_sockets = {}
 
     local function reset_tab_source()
       tab_source_state = { retry_index = 1, retry_at = 0 }
+      domain_source_by_socket = {}
+      observed_unix_sockets = {}
     end
 
     --- The wait before retry number `index`; the last wait repeats.
@@ -336,6 +340,86 @@ return function()
           report_error_once("tab-source-used-up:" .. socket,
             "no tab-source answer through the whole backoff; publishing tab orders without source identity")
         end
+      end
+    end
+
+    local function acquire_domain_source(socket)
+      local root = M._active_integration_root
+      if not can_acquire_tab_source(socket) then return nil end
+      if socket == own_socket() then
+        acquire_tab_source(socket)
+        local _, source = tab_source_status()
+        return source
+      end
+      local state = domain_source_by_socket[socket]
+      if not state then
+        state = { retry_index = 1, retry_at = 0 }
+        domain_source_by_socket[socket] = state
+      end
+      if state.source then return state.source end
+      if state.pending or now_ms() < state.retry_at then return nil end
+      local token = {}
+      state.pending = token
+      local ok, success, stdout = pcall(wezterm.run_child_process,
+        { root .. "/bin/attention", "tab-source", "--socket", socket })
+      if domain_source_by_socket[socket] ~= state or state.pending ~= token then return nil end
+      state.pending = nil
+      local source = ok and success and parse_tab_source_response(stdout) or nil
+      if source then
+        state.source = source
+      else
+        state.retry_at = now_ms() + backoff_delay(state.retry_index) * 1000
+        state.retry_index = state.retry_index + 1
+      end
+      return state.source
+    end
+
+    --- The verified realm and incarnation of a local or local-unix domain,
+    --- or nil when unknown (or when the domain is remote / proxied). With
+    --- `allow_spawn` false or omitted this is a pure table lookup.
+    local function domain_mux_identity(domain, allow_spawn)
+      if type(domain) ~= "string" or remote.entry(domain) ~= nil then return nil end
+      if reader.is_local_domain(domain) then
+        local _, source = tab_source_status()
+        if not source and allow_spawn then
+          acquire_tab_source(own_socket())
+          _, source = tab_source_status()
+        end
+        if source then return source.realm_id, source.incarnation_id end
+        return nil
+      end
+      local socket = reader.unix_domain_socket(domain)
+      if not socket then return nil end
+      if socket == own_socket() then
+        local _, source = tab_source_status()
+        if not source and allow_spawn then
+          acquire_tab_source(socket)
+          _, source = tab_source_status()
+        end
+        if source then return source.realm_id, source.incarnation_id end
+        return nil
+      end
+      local state = domain_source_by_socket[socket]
+      local source = state and state.source or nil
+      if not source and allow_spawn then source = acquire_domain_source(socket) end
+      if source then return source.realm_id, source.incarnation_id end
+      return nil
+    end
+
+    --- Acquire cached mux identities for any attached local unix domains whose
+    --- panes were seen unclaimed during poll (or the active pane's domain).
+    --- Runs from its own update-status callback so polling never yields mid-walk.
+    local function settle_domain_sources(pane)
+      local sockets = {}
+      for socket in pairs(observed_unix_sockets) do sockets[socket] = true end
+      local domain = pane and pane_method(pane, "get_domain_name") or nil
+      if type(domain) == "string" and remote.entry(domain) == nil then
+        local socket = reader.unix_domain_socket(domain)
+        if socket then sockets[socket] = true end
+      end
+      for socket in pairs(sockets) do
+        local state = domain_source_by_socket[socket]
+        if not (state and state.source) then acquire_domain_source(socket) end
       end
     end
 
@@ -459,8 +543,11 @@ return function()
           "--realm-id", read.address.realm_id,
           "--incarnation-id", read.address.incarnation_id,
           "--pane-id", read.address.pane_id,
-          "--launch-id", read.launch_id,
         }
+        if read.launch_id ~= nil then
+          arguments[#arguments + 1] = "--launch-id"
+          arguments[#arguments + 1] = read.launch_id
+        end
         for _, argument in ipairs(extra or {}) do arguments[#arguments + 1] = argument end
         local ok, success, stdout = pcall(wezterm.run_child_process,
           attention_argv(root, dir, arguments))
@@ -675,6 +762,20 @@ return function()
         if schedule.domain == domain and schedule.window_observations[window_key] then
           schedule.window_observations[window_key] = nil
           retain_publish_schedule(schedule)
+        end
+      end
+      local socket = reader.unix_domain_socket(domain)
+      if socket and domain_source_by_socket[socket] then
+        local still_observed = false
+        for other_window, domains in pairs(publish_domains_by_window) do
+          if other_window ~= window_key and domains[domain] then
+            still_observed = true
+            break
+          end
+        end
+        if not still_observed then
+          domain_source_by_socket[socket] = nil
+          observed_unix_sockets[socket] = nil
         end
       end
     end
@@ -969,7 +1070,7 @@ return function()
       local read = resolve_pane_read(pane)
       local cached = read.cache_key and attention_cache[read.cache_key] or nil
       if not cached then return nil end
-      if read.kind == "claimed" and cached.launch_id ~= read.launch_id then return nil end
+      if cached.launch_id ~= read.launch_id then return nil end
       return copy_public_view(cached)
     end
 
@@ -1327,8 +1428,13 @@ return function()
               end
             end
           elseif read.kind == "unclaimed" then
-            -- Published, and with nothing to show: no launch has claimed the
-            -- pane. Its key still carries its settled title.
+            -- Published, with no launch claim. If this pane is on a local unix
+            -- domain whose identity is not cached yet, note its socket for
+            -- settle_domain_sources rather than yielding inside poll().
+            if not read.address and not on_remote then
+              local socket = reader.unix_domain_socket(domain)
+              if socket then observed_unix_sockets[socket] = true end
+            end
             seen[key] = { domain = domain, kind = "unclaimed", marker_id = read.marker_id,
               local_id = local_id }
             evidence.panes[key] = { kind = "unclaimed", domain = domain,
@@ -1336,7 +1442,17 @@ return function()
             evidence.identified_by_local[local_id] = key
             pane_ids[#pane_ids + 1] = key
             before[key] = attention_cache[key]
-            attention_cache[key] = nil
+            local view
+            if read.address and not on_remote then
+              view = read_attention_view(read, nil, { dir = dir, previous_view = before[key] })
+              if view then
+                for _, item in ipairs(view.diagnostics or {}) do
+                  report_error_once("v2:" .. key .. ":" .. item.code .. ":" .. item.message,
+                    item.code .. ": " .. item.message)
+                end
+              end
+            end
+            attention_cache[key] = view
           elseif read.kind == "unpublished" then
             -- Positively unpublished: work to schedule, and a reason nothing on
             -- this domain can be declared absent.
@@ -1488,6 +1604,8 @@ return function()
       tab_source = function() return tab_source_state.source end,
       tab_source_status = tab_source_status,
       own_mux_identity = own_mux_identity,
+      domain_mux_identity = domain_mux_identity,
+      settle_domain_sources = settle_domain_sources,
       reset_tab_source = reset_tab_source,
       acquire_tab_source = acquire_tab_source,
       parse_tab_source_response = parse_tab_source_response,

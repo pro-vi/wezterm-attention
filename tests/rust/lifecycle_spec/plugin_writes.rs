@@ -566,3 +566,85 @@ fn the_plugin_never_writes_over_a_record_it_cannot_read() {
     assert_eq!(response["diagnostics"][0]["code"], "future_schema");
     assert_eq!(fs::read(&ack).unwrap(), ack_bytes);
 }
+
+#[test]
+fn the_plugin_sets_and_clears_review_without_launch_id_and_preserves_it_across_claim() {
+    let setup = Setup::new();
+    let (address, _) = pane_address(&setup.env).expect("address");
+    let root = state_root(&setup.env).expect("root");
+    let run_unclaimed = |action: &str, realm: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+            .env_clear()
+            .env("HOME", &setup.env["HOME"])
+            .env("WEZTERM_ATTENTION_DIR", &setup.env["WEZTERM_ATTENTION_DIR"])
+            .args(["plugin", action])
+            .args(["--realm-id", realm])
+            .args(["--incarnation-id", &address.incarnation_id])
+            .args(["--pane-id", &address.pane_id])
+            .output()
+            .expect("run unclaimed plugin command");
+        let response: Value = serde_json::from_slice(&output.stdout).expect("envelope");
+        (output.status.code().unwrap_or(-1), response)
+    };
+
+    // Invalid address without --launch-id still fails as bad usage.
+    let (bad_code, bad_response) = run_unclaimed("set-review", "not-hex");
+    assert_eq!(bad_code, 2, "{bad_response}");
+    assert!(!root.join("v2").exists());
+
+    // Clearing an unclaimed pane with no directory skips and creates nothing.
+    let (code, response) = run_unclaimed("clear-review", &address.realm_id);
+    assert_eq!(code, 0, "{response}");
+    assert_eq!(response["result"]["disposition"], "skipped");
+    assert!(!root.join("v2").exists());
+
+    // Setting without --launch-id writes the review and seeds session-index completeness.
+    let (code, response) = run_unclaimed("set-review", &address.realm_id);
+    assert_eq!(code, 0, "{response}");
+    assert_eq!(response["result"]["disposition"], "applied");
+    let saved = read_json(&review_path(&setup, "user"));
+    assert_eq!(saved["owner_id"], "user");
+    assert_eq!(saved["event_id"], response["result"]["event_id"]);
+    assert!(
+        wezterm_attention::records::session_index_path(&root).is_file(),
+        "starting a fresh v2 store must keep the session index marked complete"
+    );
+
+    // Clearing without --launch-id removes the flag.
+    let (code, response) = run_unclaimed("clear-review", &address.realm_id);
+    assert_eq!(code, 0, "{response}");
+    assert_eq!(response["result"]["disposition"], "applied");
+    assert!(!review_path(&setup, "user").exists());
+
+    // Flagging before an agent claims preserves the flag once the pane is claimed and bound.
+    let (code, set_resp) = run_unclaimed("set-review", &address.realm_id);
+    assert_eq!(code, 0, "{set_resp}");
+    let kept_event_id = set_resp["result"]["event_id"].as_str().unwrap().to_owned();
+    setup.claim();
+    setup.apply(
+        &event("agy", "SessionStart", "agy-1", json!({})),
+        "00000000000000000200",
+    );
+    let after_claim = read_json(&review_path(&setup, "user"));
+    assert_eq!(after_claim["event_id"], kept_event_id);
+
+    // Setting without --launch-id still works if a claim arrived after the plugin read unclaimed.
+    let (code, raced) = run_unclaimed("set-review", &address.realm_id);
+    assert_eq!(code, 0, "{raced}");
+    assert_eq!(raced["result"]["disposition"], "applied");
+    assert_ne!(raced["result"]["event_id"], kept_event_id);
+
+    // Future-schema review is still never overwritten without --launch-id.
+    let review = review_path(&setup, "user");
+    let future_bytes = serde_json::to_vec(&json!({
+        "kind": "review", "schema": 999, "address": address, "owner_id": "user",
+        "owner_key": wezterm_attention::protocol::sha256_hex(b"user"),
+        "event_id": "00000000-0000-4000-8000-000000000599",
+    }))
+    .unwrap();
+    fs::write(&review, &future_bytes).unwrap();
+    let (code, response) = run_unclaimed("set-review", &address.realm_id);
+    assert_eq!(code, 1, "{response}");
+    assert_eq!(response["diagnostics"][0]["code"], "future_schema");
+    assert_eq!(fs::read(&review).unwrap(), future_bytes);
+}

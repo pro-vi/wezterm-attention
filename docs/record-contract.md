@@ -478,7 +478,7 @@ review flag and the pane's other public facts. Controller ownership is not an At
 The plugin's writes go through a hidden command, `attention plugin`, which is not a public
 interface. Binding registration can also carry the `user` review under the resume rule below. The plugin is not a process in the pane, so every
 call names the pane by `--realm-id`, `--incarnation-id` and `--pane-id`, and the launch the pane
-published by `--launch-id`. Each write but a withdrawal refuses with `claim_stale` unless the
+published by `--launch-id` (optional on `set-review` and `clear-review` for unclaimed panes). When `--launch-id` is supplied on a write other than a withdrawal, the write refuses with `claim_stale` unless the
 pane's claim names that launch, whichever kind of claim it is, and none replaces or removes a
 record it cannot read. The
 answer is the ordinary JSON envelope, with `result.disposition` and `result.event_id`.
@@ -487,7 +487,12 @@ answer is the ordinary JSON envelope, with `result.disposition` and `result.even
   owned by `user`, under the pane's claim lock and then that owner's review lock, as every other
   review writer. The review key sets it on the focused pane of a tab that carries no `user`
   review, and clears it from every pane of a tab that does. A review of any other owner is that
-  owner's to withdraw and is left alone. A withdrawal does not look at the claim: it lights
+  owner's to withdraw and is left alone. Without `--launch-id`, `set-review` writes the `user`
+  review for an unclaimed local or local unix-domain pane whose mux identity is known, creating
+  `reviews/` (and seeding the session-index completeness marker when creating a fresh `v2/` store)
+  without writing a claim; a later claim keeps the review intact. `attention sweep` discovers pane
+  trees through their bindings, so an unclaimed-only review directory that never receives a claim
+  is not pruned by `sweep`. A withdrawal does not look at the claim: it lights
   nothing, and the key has to be able to take back any flag it finds. `mark --source` refuses the
   `user` owner, so no producer can forge or clear it.
 - `attention plugin set-mute` and `attention plugin clear-mute` set and withdraw the pane's

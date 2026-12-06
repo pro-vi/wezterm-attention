@@ -3973,7 +3973,7 @@ test("Alt+B flags a pane with an activity, and one press clears the user's flags
       .. tostring(review.get_attention(7621)))
 end)
 
-test("Alt+B on an unclaimed pane clears the user's flag from its tab, and flags nothing", function()
+test("Alt+B on an unaddressed unclaimed pane clears its tab and logs once why it cannot flag", function()
   local review = dofile(repo_root .. "/plugin/init.lua")
   local config = {}
   review.apply_to_config(config, { auto_poll = false, dir = test_dir, integration_root = writer_root })
@@ -3981,7 +3981,7 @@ test("Alt+B on an unclaimed pane clears the user's flag from its tab, and flags 
     "review key action was not registered")
 
   -- 7640 is an agent pane carrying the user's flag; 7641 is a plain shell
-  -- split no launch has claimed.
+  -- split whose mux identity cannot be queried (no tab-source answer).
   write_activity(7640, "review")
   local tabs = { { 7640, 7641 } }
   local w = window_double({ tabs = tabs, focused = true, active_pane_id = 7641 })
@@ -3993,10 +3993,144 @@ test("Alt+B on an unclaimed pane clears the user's flag from its tab, and flags 
   assert(w.action_calls == 1, "a clear redraws once, got " .. w.action_calls)
 
   spawned = with_plugin_command(flag_answer, function() toggle(w, pane_from_entry(7641)) end)
-  assert(#spawned == 0, "an unclaimed pane cannot be flagged")
+  assert(#spawned == 0, "an unaddressed pane cannot be flagged")
   local errors = drain_errors()
-  assert(#errors == 1 and errors[1]:find("has published no agent launch", 1, true),
+  assert(#errors == 1 and errors[1]:find("mux server identity is unavailable", 1, true),
     "the refusal says why once, got " .. #errors)
+end)
+
+test("Alt+B flags and clears an unclaimed unix-domain pane and keeps the flag after claim", function()
+  local unix_socket = test_dir .. "/human-main.sock"
+  local unix_realm = internal.sha256(unix_socket)
+  local unix_incarnation = string.rep("c", 64)
+  local owner_key = internal.sha256("user")
+  local review_file = test_dir .. "/v2/realms/" .. unix_realm .. "/incarnations/"
+    .. unix_incarnation .. "/panes/2373/reviews/" .. owner_key .. ".json"
+  os.remove(review_file)
+
+  local review = dofile(repo_root .. "/plugin/init.lua")
+  local config = { unix_domains = { { name = "human-main", socket_path = unix_socket } } }
+  review.apply_to_config(config, { auto_poll = false, dir = test_dir, integration_root = writer_root })
+  local toggle = assert(key_entry(config, "b").action)
+
+  local function answer(argv)
+    local args = plugin_arguments(argv)
+    if args and args:match("^tab%-source %-%-socket ") then
+      return true, tab_source_response(unix_socket, "c")
+    end
+    return flag_answer(argv)
+  end
+
+  local unclaimed = { id = 71, domain = "human-main", published = "2373" }
+  local w = window_double({ tabs = { { unclaimed } }, focused = true, active_pane_id = unclaimed })
+
+  -- First press resolves tab-source once and sets the review without --launch-id.
+  local spawned = with_plugin_command(answer, function() toggle(w, pane_from_entry(unclaimed)) end)
+  assert(#spawned == 2, "expected tab-source + set-review, got " .. #spawned)
+  local set_args = plugin_arguments(spawned[2])
+  assert(set_args:match("^plugin set%-review") and not set_args:find("--launch-id", 1, true),
+    "unclaimed set-review must omit --launch-id: " .. tostring(set_args))
+  assert(path_exists(review_file), "review file written for unclaimed pane")
+  assert(w.action_calls == 1, "setting review redraws once")
+  local view = review.get_attention_view(pane_from_entry(unclaimed))
+  assert(view and view.type == "review" and view.review == true and view.launch_id == nil
+    and view.provider == nil, "cached unclaimed view carries review with no launch or provider")
+  assert(review.get_attention("2373") == "review", "scalar lookup sees unclaimed review")
+
+  -- Poll keeps the unclaimed review visible without spawning tab-source again.
+  spawned = with_plugin_command(answer, function()
+    review.poll(w, { now_unix_ns = fixture_now })
+  end)
+  assert(#spawned == 0, "cached domain source requires no spawn on poll")
+  view = review.get_attention_view(pane_from_entry(unclaimed))
+  assert(view and view.review == true and view.type == "review", "poll preserves unclaimed review")
+
+  -- A fresh plugin reload discovers the existing unclaimed review after settle_domain_sources.
+  local reloaded = dofile(repo_root .. "/plugin/init.lua")
+  local rcfg = { unix_domains = { { name = "human-main", socket_path = unix_socket } } }
+  reloaded.apply_to_config(rcfg, { auto_poll = false, dir = test_dir, integration_root = writer_root })
+  reloaded.poll(w, { now_unix_ns = fixture_now })
+  assert(reloaded.get_attention_view(pane_from_entry(unclaimed)) == nil,
+    "before settle_domain_sources, poll does not spawn or fabricate an address")
+  spawned = with_plugin_command(answer, function()
+    reloaded._internal.settle_domain_sources(pane_from_entry(unclaimed))
+  end)
+  assert(#spawned == 1 and plugin_arguments(spawned[1]):match("^tab%-source"),
+    "settle_domain_sources queries tab-source once")
+  reloaded.poll(w, { now_unix_ns = fixture_now })
+  local rview = reloaded.get_attention_view(pane_from_entry(unclaimed))
+  assert(rview and rview.review == true and rview.type == "review",
+    "reloaded plugin displays existing unclaimed review")
+
+  -- Second press clears the unclaimed review without --launch-id.
+  spawned = with_plugin_command(answer, function() toggle(w, pane_from_entry(unclaimed)) end)
+  assert(#spawned == 1, "tab-source stays cached on clear")
+  local clear_args = plugin_arguments(spawned[1])
+  assert(clear_args:match("^plugin clear%-review") and not clear_args:find("--launch-id", 1, true),
+    "unclaimed clear-review must omit --launch-id: " .. tostring(clear_args))
+  assert(not path_exists(review_file), "review file removed")
+  assert(review.get_attention_view(pane_from_entry(unclaimed)) == nil, "cleared unclaimed view is nil")
+
+  -- Flag again while unclaimed, then claim the pane: the review stays visible after claim,
+  -- and exiting back to unclaimed does not leak the stale claimed view before the next poll.
+  spawned = with_plugin_command(answer, function() toggle(w, pane_from_entry(unclaimed)) end)
+  assert(#spawned == 1 and plugin_arguments(spawned[1]):match("^plugin set%-review"))
+  assert(path_exists(review_file), "review file re-created before claim")
+  local wire = copy_json(protocol_fixture.wire_sample)
+  wire.address = { realm_id = unix_realm, incarnation_id = unix_incarnation, pane_id = "2373" }
+  local pane_root = test_dir .. "/v2/realms/" .. unix_realm .. "/incarnations/" .. unix_incarnation .. "/panes/2373"
+  write_json_path(test_dir .. "/v2/realms/" .. unix_realm .. "/realm.json", record_at(wire.address, "realm"))
+  write_json_path(test_dir .. "/v2/realms/" .. unix_realm .. "/incarnations/" .. unix_incarnation .. "/incarnation.json",
+    record_at(wire.address, "incarnation"))
+  local claim = record_at(wire.address, "claim")
+  claim.launch_id = wire.launch_id
+  write_json_path(pane_root .. "/claim.json", claim)
+  local claimed = { id = 71, domain = "human-main", attention = wire }
+  local cw = window_double({ tabs = { { claimed } }, focused = false })
+  review.poll(cw, { now_unix_ns = fixture_now })
+  local cview = review.get_attention_view(pane_from_entry(claimed))
+  assert(cview and cview.type == "review" and cview.review == true and cview.launch_id == wire.launch_id,
+    "claimed pane keeps the user review set while unclaimed")
+  assert(review.get_attention_view(pane_from_entry(unclaimed)) == nil,
+    "unclaimed pane must not read a stale claimed view before the next poll")
+  -- Split tab: pressing Alt+B on a claimed unflagged sibling clears an unclaimed flagged sibling.
+  os.remove(review_file)
+  local sibling_unclaimed = { id = 72, domain = "human-main", published = "2374" }
+  local sibling_review = test_dir .. "/v2/realms/" .. unix_realm .. "/incarnations/"
+    .. unix_incarnation .. "/panes/2374/reviews/" .. owner_key .. ".json"
+  os.remove(sibling_review)
+  local sw = window_double({ tabs = { { claimed, sibling_unclaimed } }, focused = true, active_pane_id = sibling_unclaimed })
+  spawned = with_plugin_command(answer, function() toggle(sw, pane_from_entry(sibling_unclaimed)) end)
+  assert(#spawned == 1 and path_exists(sibling_review), "flagged unclaimed sibling")
+  sw = window_double({ tabs = { { claimed, sibling_unclaimed } }, focused = true, active_pane_id = claimed })
+  spawned = with_plugin_command(answer, function() toggle(sw, pane_from_entry(claimed)) end)
+  assert(#spawned == 1 and plugin_arguments(spawned[1]):match("^plugin clear%-review")
+    and not plugin_arguments(spawned[1]):find("--launch-id", 1, true),
+    "pressing Alt+B on claimed sibling clears unclaimed sibling without --launch-id")
+  assert(not path_exists(sibling_review), "unclaimed sibling review file removed")
+end)
+
+test("Alt+B refuses an unclaimed pane on a configured remote domain", function()
+  local review = dofile(repo_root .. "/plugin/init.lua")
+  local config = {}
+  review.apply_to_config(config, {
+    auto_poll = false, dir = test_dir, integration_root = writer_root,
+    remote_domains = { ["pc-box"] = {
+      command = { "/bin/sh", "-c" },
+      socket = test_dir .. "/remote.sock",
+      dir = test_dir .. "/remote-state",
+      attention = test_dir .. "/bin/attention",
+    } },
+  })
+  assert(#drain_errors() == 0, "valid remote_domains option logs no error")
+  local toggle = assert(key_entry(config, "b").action)
+  local remote_unclaimed = { id = 81, domain = "pc-box", published = "9" }
+  local w = window_double({ tabs = { { remote_unclaimed } }, focused = true, active_pane_id = remote_unclaimed })
+  local spawned = with_plugin_command(flag_answer, function() toggle(w, pane_from_entry(remote_unclaimed)) end)
+  assert(#spawned == 0, "remote unclaimed pane spawns nothing")
+  local errors = drain_errors()
+  assert(#errors == 1 and errors[1]:find("runs on the machine behind domain pc-box", 1, true),
+    "expected remote refusal, got: " .. tostring(errors[1]))
 end)
 
 test("flagging a pane whose stop is already shown requests a redraw", function()

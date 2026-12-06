@@ -34,8 +34,9 @@ use crate::records::{
     RecordIdentity, RecordRead, Replacement, atomic_replace, claim_lock, collect_binding_files,
     commit, commit_waiting, ends_binding, launch_lock, pane_dir, read_claim, read_record,
     read_record_at, read_record_typed, read_record_typed_at, removal_confined, remove_file_durable,
-    review_lock, session_binding_files, session_entry, session_entry_path,
-    session_registration_lock, state_root, turn_follower_lock, with_lock, within_read_bound,
+    review_lock, reviews_dir, session_binding_files, session_entry, session_entry_path,
+    session_index_marker, session_index_path, session_registration_lock, state_root,
+    turn_follower_lock, with_lock, within_read_bound,
 };
 use crate::turn_follower::{
     AgyTurn, ClaudeTurn, CodexTurn, FOLLOWER_SOURCES, FollowRequest, FollowedTurn,
@@ -3088,6 +3089,36 @@ pub fn set_user_review(
     commit_user_review(root, address, FlagChange::Set, |claim| {
         require_plugin_claim(claim, address, launch_id)
     })
+}
+
+/// Sets the user's review on an unclaimed pane at `address` (or one whose
+/// claim arrived after the plugin read it as unclaimed). Unlike
+/// [`set_user_review`], it creates the pane's `reviews/` directory when the
+/// pane has no records yet, and seeds the session-index completeness marker
+/// when starting a fresh `v2/` store so a subsequent claim keeps it complete.
+pub fn set_unclaimed_user_review(root: &Path, address: &PaneAddress) -> Result<LifecycleResult> {
+    let review = review_slot(root, address, USER_REVIEW_OWNER)?;
+    let new_store = !root.join("v2").exists();
+    let (mutation, ()) = commit_waiting(
+        root,
+        &[&claim_lock(root, address), &review.lock],
+        PLUGIN_LOCK_TIMEOUT,
+        "claim",
+        &RecordIdentity::pane(address),
+        |_| {
+            let mut plan = review.plan(FlagChange::Set)?;
+            plan.private_dirs.push(reviews_dir(root, address));
+            if new_store {
+                plan.replacements.push(Replacement::if_different(
+                    session_index_path(root),
+                    session_index_marker()?,
+                ));
+            }
+            Ok(plan)
+        },
+        |_| Ok(()),
+    )?;
+    Ok(mutation.result)
 }
 
 /// Withdraws the user's review from the pane at `address`. It does not look
