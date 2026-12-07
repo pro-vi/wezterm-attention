@@ -4138,12 +4138,15 @@ fn apply_provider_event_inner(
 }
 
 /// Start the follower of a lead turn, for an end its provider runs no hook
-/// for (see [`crate::turn_follower`]). As of Codex 0.162.0 a turn that ends on
+/// for, and on Agy also for a step waiting on the user (see
+/// [`crate::turn_follower`]). As of Codex 0.162.0 a turn that ends on
 /// a model error runs no hook, and only the session rollout says it ended; the
 /// follower reads it from where the rollout stands now. As of Claude Code
 /// 2.1.300 a turn the user stops with Esc runs no hook, and the host's status
 /// file shows it. As of `agy` 1.5.16 a turn the user stops with Esc runs no
-/// `Stop` hook, and its local SQLite status databases show it. A follower needs
+/// `Stop` hook, and its local SQLite status databases show it; as of `agy`
+/// 1.5.25 so do they a step held at a command permission prompt, which runs no
+/// hook either. A follower needs
 /// the hook's proof of its host, because it lives no longer than that process.
 ///
 /// A lead Codex prompt starts one, which waits for a follower that holds the
@@ -4156,7 +4159,7 @@ fn apply_provider_event_inner(
 /// turn, and the follower writes only for a turn the binding recorded or one
 /// it carried into. A Claude or Agy follower follows a prompt, whether or not
 /// it carries a turn id, and starts only once the prompt record names it as the
-/// lead's latest prompt: it ends the turn only while that holds. On Agy, each
+/// lead's latest prompt: it writes only while that holds. On Agy, each
 /// follower is also scoped to the invocation timestamp that started it; an
 /// accepted lead continuation or wakeup `PreInvocation` starts a replacement
 /// follower whenever no follower holds the lock for an invocation after the
@@ -5228,6 +5231,148 @@ pub(crate) fn record_prompt_turn_interrupt(
                     ..CommitPlan::reporting(Mutation::plain(result))
                 },
             ))
+        },
+        |mutation| apply_observed_outputs(&resolved, &binding_id, mutation),
+    )?;
+    Ok(mutation.result)
+}
+
+/// What an `agy` turn follower read about a lead step that waits on the user.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AgyUserWait<'a> {
+    /// A step waits on the user. `observation` is the monotonic time read
+    /// before the status database was, and `ours` the notify this follower
+    /// wrote for an earlier step, if it did.
+    Asked {
+        observation: &'a str,
+        ours: Option<&'a str>,
+    },
+    /// The step that waited runs again; `ours` is the notify this follower
+    /// wrote for it.
+    Resumed { ours: &'a str },
+}
+
+/// Show that the `agy` lead turn `turn` waits on the user, or that it runs
+/// again. As of `agy` 1.5.25 a command permission prompt runs no hook, so the
+/// turn follower reads both from the conversation's status database; this is
+/// not a hook's write, and it checks the scope and host it was handed again
+/// under the launch and claim locks.
+///
+/// [`AgyUserWait::Asked`] writes a `notify`, ordered at its `observation`, so
+/// a hook that ran after the read orders after it. It writes none while a
+/// `notify` other than `ours` stands uncleared, such as an `ask_question`
+/// hook's, and then reports that notify's event id. [`AgyUserWait::Resumed`]
+/// writes `thinking` only over the notify `ours` names, and not while a
+/// sub-agent waiting at `ask_question` holds it; it orders just after that
+/// notify, so every hook observed after the notify keeps its place whichever
+/// commits first. Nothing is written once the lead's latest prompt is
+/// another or once an end of the turn was recorded after its invocation
+/// began, and a lifecycle snapshot that cannot be read fails the write.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_agy_user_wait(
+    root: &Path,
+    address: &PaneAddress,
+    launch_id: &str,
+    host: &ClaimOwner,
+    turn: PromptTurn<'_>,
+    session_id: &str,
+    wait: AgyUserWait<'_>,
+    ports: &RuntimePorts<'_>,
+) -> Result<LifecycleResult> {
+    let written_at = ports.clock.unix_ns20()?;
+    let resolved = match follower_launch(root, address, launch_id)? {
+        Ok(resolved) => resolved,
+        Err(refused) => return Ok(refused),
+    };
+    let event = ProviderEvent::agy_user_wait(session_id, matches!(wait, AgyUserWait::Asked { .. }));
+    let binding_id = event_binding_id(&event, launch_id)?;
+    let identity = resolved.binding(&binding_id);
+    let activity_path = identity.path(root, "activity")?;
+    let (mutation, ()) = commit(
+        root,
+        &[&resolved.launch_lock(), &resolved.claim_lock()],
+        "current_binding",
+        &resolved.launch(),
+        |_| {
+            if let Some(refused) = follower_refusal(&resolved, &binding_id, host, ports) {
+                return Ok(refused);
+            }
+            let skipped = |event_id: Option<&str>| {
+                let mut result = LifecycleResult::new(Disposition::Skipped);
+                result.event_id = event_id.map(str::to_owned);
+                Ok(CommitPlan::reporting(Mutation::plain(result)))
+            };
+            if !latest_prompt_is(root, address, launch_id, &binding_id, turn) {
+                return skipped(None);
+            }
+            let since = turn
+                .invocation_observed_mono_ns
+                .unwrap_or(turn.observed_mono_ns);
+            if followed_snapshot(root, &identity)?.is_some_and(|snapshot| {
+                snapshot
+                    .lead_observations()
+                    .any(|item| item.observed_mono_ns.as_str() > since && ends_agy_invocation(item))
+            }) {
+                return skipped(None);
+            }
+            let existing = read_record(&activity_path, Some("activity"), &identity)?;
+            let clear = read_record_at(root, "activity_clear", &identity)?;
+            let standing_notify = existing.as_ref().filter(|activity| {
+                activity["type"] == "notify" && uncleared(activity, clear.as_ref())
+            });
+            let observation = match wait {
+                AgyUserWait::Asked { observation, ours } => {
+                    if let Some(notify) = standing_notify
+                        && notify["event_id"].as_str() != ours
+                    {
+                        return skipped(notify["event_id"].as_str());
+                    }
+                    observation.to_owned()
+                }
+                AgyUserWait::Resumed { ours } => {
+                    let Some(notify) =
+                        standing_notify.filter(|notify| notify["event_id"].as_str() == Some(ours))
+                    else {
+                        return skipped(None);
+                    };
+                    if notify_held_by_child(&resolved, &binding_id, notify, None) {
+                        return skipped(None);
+                    }
+                    let Some(after) = notify["observed_mono_ns"]
+                        .as_str()
+                        .and_then(|stamp| just_after(iter::once(stamp)))
+                    else {
+                        return skipped(None);
+                    };
+                    after
+                }
+            };
+            let visible = activity_visible(
+                root,
+                &identity,
+                existing.as_ref(),
+                clear.as_ref(),
+                &written_at,
+            );
+            let base = activity_base(&resolved, &event, &binding_id)?;
+            let ActivityOutcome {
+                result, written, ..
+            } = plan_activity(
+                existing,
+                clear.as_ref(),
+                visible,
+                false,
+                &base,
+                &observation,
+                &written_at,
+            );
+            Ok(CommitPlan {
+                replacements: written
+                    .map(|record| Replacement::always(activity_path.clone(), record))
+                    .into_iter()
+                    .collect(),
+                ..CommitPlan::reporting(Mutation::plain(result))
+            })
         },
         |mutation| apply_observed_outputs(&resolved, &binding_id, mutation),
     )?;

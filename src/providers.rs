@@ -298,6 +298,21 @@ impl ProviderEvent {
             None,
         )
     }
+
+    /// The activity an `agy` lead turn shows while one of its steps waits on
+    /// the user (`notify`) and once that step runs again (`thinking`), as the
+    /// turn follower reads them. It carries no observation, so a prompt read
+    /// this way is no request event.
+    pub fn agy_user_wait(session_id: &str, waiting: bool) -> Self {
+        Self {
+            source_event: crate::agy_status::AGY_STATUS.to_owned(),
+            action: ProviderAction::Activity,
+            provider: Some(Provider::Agy),
+            provider_session_id: Some(session_id.to_owned()),
+            activity_type: Some(if waiting { "notify" } else { "thinking" }.to_owned()),
+            ..Self::default()
+        }
+    }
 }
 
 fn safe_label(value: &Value, field: &str) -> std::result::Result<String, Diagnostic> {

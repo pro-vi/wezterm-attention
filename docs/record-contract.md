@@ -273,6 +273,17 @@ summary row goes from working to idle; it obeys the same latest-prompt, open-tur
 stamping rules as Claude's follower, treating a newer uncleared `agy` `thinking` activity after a
 blocked `Stop` as reopening the turn. See
 [Accepted limitations](accepted-limitations.md#an-agy-turn-stopped-with-esc-is-recorded-only-from-its-status-databases).
+The same follower writes the lead's activity, with no observation, while a step of the turn waits on
+the user: as of `agy` 1.5.25 a command permission prompt runs no hook, and the step reads
+`CORTEX_STEP_STATUS_WAITING` with a `requested_interaction` in its `step_payload`. It writes one
+`notify` for each waiting step, stamped at the monotonic time taken before it read the database, so a
+hook that ran after the read orders after it; it writes none while a `notify` it did not write stands
+uncleared, such as an `ask_question` hook's. When the step runs again it writes `thinking`, stamped
+just after its own `notify` and only while that `notify` stands and no sub-agent waiting at
+`ask_question` holds it, so every hook observed after the `notify` keeps its place. It writes only
+while the prompt it follows is the lead's latest prompt and no end of the turn was recorded after
+its invocation began. See
+[Accepted limitations](accepted-limitations.md#an-agy-permission-prompt-is-seen-only-from-its-status-databases).
 A Codex turn that ends on a model error runs no hook as of Codex 0.162.0. Where a lead hook that
 names a turn proved its host, the turn follower that hook starts reads the session rollout and
 records the end: an `attempt_outcome` with `outcome` `failed`, `source_event` `task_complete`, the

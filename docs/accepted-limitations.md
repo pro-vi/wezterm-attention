@@ -805,9 +805,11 @@ What it cannot do, and what else rests on `agy` 1.5.16's private on-disk files:
   subagent parent/root linkage
   (`<artifactDirectoryPath>/.system_generated/messages/*.json`), and Esc
   detection (`conversation_summaries.db`, `conversations/<id>.db`) all read
-  `agy` 1.5.16's private on-disk files. Every reader is bounded, refuses
-  symlinks and foreign ownership, and fails closed if `agy` changes its private
-  layout or SQLite schema. Because `transcript_full.jsonl` carries no
+  `agy` 1.5.16's private on-disk files, and the permission-prompt reading
+  (`conversations/<id>.db` `steps.step_payload`) reads `agy` 1.5.25's. Every
+  reader is bounded, refuses symlinks and foreign ownership, and fails closed
+  if `agy` changes its private layout or SQLite schema; the permission-prompt
+  reading falls back to plain working instead. Because `transcript_full.jsonl` carries no
   `executionId`, `--include-reply` falls back to `transcript_full.jsonl` only
   when `Stop` freshly writes a non-superseded end whose ownership is current
   (matching `executionId`) or anonymous (no `executionId` on either the prompt
@@ -832,6 +834,41 @@ What it cannot do, and what else rests on `agy` 1.5.16's private on-disk files:
   is set only when `error` is non-empty.
 - **Failed or timed-out `Stop` hooks.** A turn whose `Stop` hook failed or timed
   out is cleared as `agy_status` when the conversation returns to idle.
+
+## An `agy` permission prompt is seen only from its status databases
+
+As of `agy` 1.5.25, a command that stops at its permission prompt (`1. Yes,
+run command` … `4. No, cancel`) runs no hook: `agy` has no permission hook,
+and `PreToolUse` runs before the prompt opens. The lead's step then reads
+`CORTEX_STEP_STATUS_WAITING` (`9`) in `conversations/<id>.db`, and its
+`step_payload` carries a `requested_interaction` (protobuf field 56). Approving
+the prompt sets the step running (`2`) and drops the field; Esc cancels it
+(`6`); `4. No, cancel` ends it in error (`7`). Neither refusal runs `Stop`.
+
+The macOS turn follower that records Esc (the section above) reads this as
+well, and takes any `requested_interaction` as a wait on the user; only the
+`permission` member was observed. Within about a second of a prompt opening it
+marks the lead `notify`,
+once for each waiting step, unless a `notify` it did not write already
+stands, such as one an `ask_question` hook wrote. Within about a second of an
+approval it marks `thinking` again, if its own `notify` still stands and no
+sub-agent waiting at `ask_question` holds it. A refusal ends the turn and the
+follower clears the tab as it does after Esc.
+
+What it cannot do:
+
+- **Only where the follower runs:** on macOS, for a turn whose
+  `PreInvocation` hook proved its host. Elsewhere the tab stays `thinking`
+  through the prompt.
+- **The lead only.** A sub-agent's prompt sits in its own conversation
+  database, which the follower does not read.
+- **No request event.** The prompt is shown as activity and recorded as no
+  observation: `attention observe --for request` and `inspect`'s `requests`
+  do not report it.
+- **`agy` 1.5.25's private schema.** A waiting step whose payload does not
+  parse, carries no field 56, or sits in a table without `step_payload` reads
+  as plain working, so the tab stays `thinking`; the Esc reading does not
+  depend on that column.
 
 ## A sub-agent whose permission was granted reads as waiting until its next tool call
 

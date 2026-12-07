@@ -11,7 +11,9 @@
 //! 3. Subagent parent/root lineage and role/type (`brain/<id>/.system_generated/
 //!    messages/*.json`, written before child `SessionStart` fires; hook stdin
 //!    omits parent/root conversation ids).
-//! 4. Whether an open lead turn was stopped with Esc, which runs no `Stop` hook
+//! 4. Whether an open lead turn was stopped with Esc, which runs no `Stop` hook,
+//!    and, as of `agy` 1.5.25, whether one of its steps waits on the user at a
+//!    command permission prompt, which runs no hook either
 //!    (`conversation_summaries.db` and `conversations/<id>.db`, polled by the
 //!    turn follower).
 //!
@@ -31,8 +33,9 @@ use serde_json::Value;
 use crate::providers::safe_text;
 use crate::records::read_bounded;
 
-/// The `source_event` of a turn end read from `agy`'s status databases; see
-/// [`crate::turn_follower::FOLLOWER_SOURCES`].
+/// The `source_event` of what the turn follower reads from `agy`'s status
+/// databases: a turn end (see [`crate::turn_follower::FOLLOWER_SOURCES`]), and
+/// the activity of a lead step waiting on the user.
 pub const AGY_STATUS: &str = "agy_status";
 
 /// Upper bound on bytes read from the start of `transcript.jsonl` to test
@@ -81,9 +84,15 @@ pub struct SubagentLineage {
 /// What one poll of `agy`'s local databases says about a lead turn.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reading {
-    /// The turn is running, generating, waiting on user input (`ask_question`),
-    /// or waiting on background work (`not_fully_idle != 0`).
+    /// The turn is running, generating, or waiting on background work
+    /// (`not_fully_idle != 0`), or one of its steps is
+    /// `CORTEX_STEP_STATUS_WAITING` (`9`) without naming what it waits on.
     Working,
+    /// Step `step` of this turn is `CORTEX_STEP_STATUS_WAITING` (`9`) on the
+    /// user: its `step_payload` carries a `requested_interaction`, as a step
+    /// held at a command permission prompt does as of `agy` 1.5.25. Takes
+    /// precedence over every other active step; the first such step is named.
+    Waiting { step: i64 },
     /// The conversation is idle with no pending background work.
     Idle,
     /// A step created during this turn carries `CORTEX_STEP_STATUS_CANCELED`
@@ -552,8 +561,10 @@ mod platform {
     }
 
     const SQLITE_OK: c_int = 0;
+    const SQLITE_ERROR: c_int = 1;
     const SQLITE_INTEGER: c_int = 1;
     const SQLITE_TEXT: c_int = 3;
+    const SQLITE_BLOB: c_int = 4;
     const SQLITE_CANTOPEN: c_int = 14;
     const SQLITE_ROW: c_int = 100;
     const SQLITE_DONE: c_int = 101;
@@ -580,6 +591,56 @@ mod platform {
     const STEP_STATUS_WAITING: i64 = 9;
     const STEP_STATUS_QUEUED: i64 = 11;
     const STEP_STATUS_INTERRUPTED: i64 = 12;
+
+    /// `CortexStep.requested_interaction` (`exa.cortex_pb.RequestedInteraction`),
+    /// the field number in `agy` 1.5.25's protobuf descriptors. A step waiting
+    /// at a command permission prompt carries it, holding the `permission`
+    /// member (field 21), and loses it once the prompt is approved. Any member
+    /// counts; only `permission` was observed.
+    const REQUESTED_INTERACTION_FIELD: u64 = 56;
+
+    /// Read one protobuf base-128 varint from the front of `bytes`.
+    fn take_varint(bytes: &mut &[u8]) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = bytes.split_first()?;
+            *bytes = rest;
+            value |= u64::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// Whether the serialized `CortexStep` `payload` carries a non-empty
+    /// `requested_interaction` among its top-level fields. Only the wire
+    /// format is read, never a field's content, and a payload that does not
+    /// parse to its end names no interaction.
+    pub(super) fn requests_interaction(payload: &[u8]) -> bool {
+        fn walk(mut payload: &[u8]) -> Option<bool> {
+            let mut found = false;
+            while !payload.is_empty() {
+                let key = take_varint(&mut payload)?;
+                payload = match key & 7 {
+                    0 => {
+                        take_varint(&mut payload)?;
+                        payload
+                    }
+                    1 => payload.get(8..)?,
+                    5 => payload.get(4..)?,
+                    2 => {
+                        let len = usize::try_from(take_varint(&mut payload)?).ok()?;
+                        found |= key >> 3 == REQUESTED_INTERACTION_FIELD && len > 0;
+                        payload.get(len..)?
+                    }
+                    _ => return None,
+                };
+            }
+            Some(found)
+        }
+        walk(payload).unwrap_or(false)
+    }
 
     #[link(name = "sqlite3")]
     unsafe extern "C" {
@@ -609,6 +670,7 @@ mod platform {
         fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
         fn sqlite3_column_type(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
         fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
+        fn sqlite3_column_blob(stmt: *mut Sqlite3Stmt, col: c_int) -> *const c_void;
         fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
         fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
         fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
@@ -858,6 +920,65 @@ mod platform {
         }
     }
 
+    /// The index of the first step at or after `initial_step_count` that is
+    /// `WAITING` with a `requested_interaction` in its payload. Read apart from
+    /// the statuses, so a `steps` table without `step_payload` (a query
+    /// SQLite refuses with `SQLITE_ERROR`) still gives the statuses and names
+    /// no waiting step; any other failed read is an error.
+    fn waiting_step(db: *mut Sqlite3, initial_step_count: i64) -> Result<Option<i64>, c_int> {
+        let stmt = match prepare_stmt(
+            db,
+            c"SELECT idx, step_payload FROM steps WHERE idx >= ?1 AND status = ?2 ORDER BY idx ASC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(SQLITE_ERROR) => return Ok(None),
+            Err(rc) => return Err(rc),
+        };
+        for (index, value) in [(1, initial_step_count), (2, STEP_STATUS_WAITING)] {
+            // SAFETY: `stmt.0` is valid.
+            let bind_rc = unsafe { sqlite3_bind_int64(stmt.0, index, value) };
+            if bind_rc != SQLITE_OK {
+                return Err(bind_rc);
+            }
+        }
+        loop {
+            // SAFETY: `stmt.0` is a bound prepared statement.
+            match unsafe { sqlite3_step(stmt.0) } {
+                SQLITE_ROW => {}
+                SQLITE_DONE => return Ok(None),
+                rc => return Err(rc),
+            }
+            // SAFETY: `stmt.0` returned SQLITE_ROW; column 0 is `idx` and
+            // column 1 is `step_payload`.
+            let (idx_type, payload_type) = unsafe {
+                (
+                    sqlite3_column_type(stmt.0, 0),
+                    sqlite3_column_type(stmt.0, 1),
+                )
+            };
+            if idx_type != SQLITE_INTEGER || payload_type != SQLITE_BLOB {
+                continue;
+            }
+            // SAFETY: column 1 was just confirmed to hold SQLITE_BLOB.
+            let data = unsafe { sqlite3_column_blob(stmt.0, 1) }.cast::<u8>();
+            // SAFETY: called after `sqlite3_column_blob` on the same column.
+            let len = unsafe { sqlite3_column_bytes(stmt.0, 1) };
+            let Ok(len) = usize::try_from(len) else {
+                continue;
+            };
+            if data.is_null() || len == 0 {
+                continue;
+            }
+            // SAFETY: SQLite guarantees `data` points to `len` bytes valid
+            // until the next step or finalize, and the slice ends before both.
+            let payload = unsafe { std::slice::from_raw_parts(data, len) };
+            if requests_interaction(payload) {
+                // SAFETY: column 0 was just confirmed to hold SQLITE_INTEGER.
+                return Ok(Some(unsafe { sqlite3_column_int64(stmt.0, 0) }));
+            }
+        }
+    }
+
     fn read_conv_steps(conv_db: &Path, initial_step_count: i64) -> Reading {
         let query = |db: *mut Sqlite3| -> Result<Reading, c_int> {
             let stmt = prepare_stmt(
@@ -870,30 +991,40 @@ mod platform {
                 return Err(bind_rc);
             }
             let mut saw_canceled = false;
+            let mut saw_active = false;
+            let mut saw_waiting = false;
             loop {
                 // SAFETY: `stmt.0` is a bound prepared statement.
                 match unsafe { sqlite3_step(stmt.0) } {
                     SQLITE_ROW => {
                         // SAFETY: `stmt.0` returned SQLITE_ROW; column 0 is `status`.
-                        if unsafe { sqlite3_column_type(stmt.0, 0) } != SQLITE_INTEGER {
-                            return Ok(Reading::Unreadable(Unreadable::UnknownStatus));
-                        }
-                        // SAFETY: column 0 was just confirmed to hold SQLITE_INTEGER.
-                        let st = unsafe { sqlite3_column_int64(stmt.0, 0) };
+                        let integer = unsafe { sqlite3_column_type(stmt.0, 0) } == SQLITE_INTEGER;
+                        // SAFETY: read only when column 0 holds SQLITE_INTEGER.
+                        let st = integer.then(|| unsafe { sqlite3_column_int64(stmt.0, 0) });
                         match st {
-                            STEP_STATUS_PENDING
-                            | STEP_STATUS_RUNNING
-                            | STEP_STATUS_GENERATING
-                            | STEP_STATUS_WAITING
-                            | STEP_STATUS_QUEUED => return Ok(Reading::Working),
-                            STEP_STATUS_CANCELED | STEP_STATUS_INTERRUPTED => {
+                            Some(STEP_STATUS_WAITING) => {
+                                saw_active = true;
+                                saw_waiting = true;
+                            }
+                            Some(
+                                STEP_STATUS_PENDING
+                                | STEP_STATUS_RUNNING
+                                | STEP_STATUS_GENERATING
+                                | STEP_STATUS_QUEUED,
+                            ) => saw_active = true,
+                            Some(STEP_STATUS_CANCELED | STEP_STATUS_INTERRUPTED) => {
                                 saw_canceled = true;
                             }
-                            STEP_STATUS_UNSPECIFIED
-                            | STEP_STATUS_DONE
-                            | STEP_STATUS_INVALID
-                            | STEP_STATUS_CLEARED
-                            | STEP_STATUS_ERROR => {}
+                            Some(
+                                STEP_STATUS_UNSPECIFIED
+                                | STEP_STATUS_DONE
+                                | STEP_STATUS_INVALID
+                                | STEP_STATUS_CLEARED
+                                | STEP_STATUS_ERROR,
+                            ) => {}
+                            // After an active step the turn reads working, as
+                            // it did when the scan stopped at that step.
+                            _ if saw_active => {}
                             _ => return Ok(Reading::Unreadable(Unreadable::UnknownStatus)),
                         }
                     }
@@ -901,7 +1032,21 @@ mod platform {
                     rc => return Err(rc),
                 }
             }
-            Ok(if saw_canceled {
+            drop(stmt);
+            // Another active step can sit on either side of the one held at
+            // its prompt (as of `agy` 1.5.25 a second command of the same
+            // response waits `PENDING` behind it), so every step is read
+            // before deciding.
+            let waiting = if saw_waiting {
+                waiting_step(db, initial_step_count)?
+            } else {
+                None
+            };
+            Ok(if let Some(step) = waiting {
+                Reading::Waiting { step }
+            } else if saw_active {
+                Reading::Working
+            } else if saw_canceled {
                 Reading::Canceled
             } else {
                 Reading::Idle
@@ -921,7 +1066,7 @@ mod platform {
         initial_step_count: i64,
     ) -> Reading {
         let canceled = match conv_db.map(|path| read_conv_steps(path, initial_step_count)) {
-            Some(Reading::Working) => return Reading::Working,
+            Some(reading @ (Reading::Working | Reading::Waiting { .. })) => return reading,
             Some(Reading::Unreadable(reason)) => return Reading::Unreadable(reason),
             Some(Reading::Canceled) => true,
             Some(Reading::Idle | Reading::Absent) | None => false,
@@ -934,6 +1079,7 @@ mod platform {
         match read_summary(summaries_db, conversation_id) {
             Reading::Idle | Reading::Absent if canceled => Reading::Canceled,
             reading @ (Reading::Working
+            | Reading::Waiting { .. }
             | Reading::Idle
             | Reading::Canceled
             | Reading::Absent
@@ -1522,6 +1668,119 @@ mod tests {
             read_status(&summaries, Some(&conv), "conv-wal", 2),
             Reading::Idle
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A `CortexStep` payload holding field 1, then `requested_interaction`
+    /// (field 56) wrapping a `permission` member (field 21), then field 140.
+    const WAITING_PAYLOAD: &str = "0801C20305AA01020801E00800";
+    /// The same step once its prompt was approved: field 56 is gone.
+    const ANSWERED_PAYLOAD: &str = "0801E00800";
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn step_payload_names_an_interaction_only_when_it_parses_and_holds_one() {
+        use super::platform::requests_interaction;
+
+        let bytes = |hex: &str| -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+                .collect()
+        };
+        assert!(requests_interaction(&bytes(WAITING_PAYLOAD)));
+        assert!(!requests_interaction(&bytes(ANSWERED_PAYLOAD)));
+        assert!(!requests_interaction(&[]));
+        // An empty field 56 names nothing.
+        assert!(!requests_interaction(&bytes("0801C20300")));
+        // A field 56 whose length runs past the payload, a varint that never
+        // ends, and a group wire type do not parse.
+        assert!(!requests_interaction(&bytes("0801C20305AA01")));
+        assert!(!requests_interaction(&bytes("08FFFFFFFFFFFFFFFFFFFF")));
+        assert!(!requests_interaction(&bytes("C20305AA010208010B")));
+        // Fixed-width fields are skipped by their width.
+        assert!(requests_interaction(&bytes("0D01020304C20301AA")));
+        assert!(!requests_interaction(&bytes("0D010203")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sqlite_waiting_step_reads_waiting_only_with_a_requested_interaction() {
+        let dir = scratch("sqlite-waiting");
+        let summaries = dir.join("conversation_summaries.db");
+        let conv = dir.join("conv-wait.db");
+        let reading = || read_status(&summaries, Some(&conv), "conv-wait", 1);
+
+        run_sql_and_close_wal(
+            &summaries,
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT NOT NULL, not_fully_idle INTEGER NOT NULL);
+             INSERT INTO conversation_summaries VALUES ('conv-wait', 'CASCADE_RUN_STATUS_RUNNING', 1);",
+        );
+        run_sql_and_close_wal(
+            &conv,
+            &format!(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER NOT NULL, step_payload BLOB);
+                 INSERT INTO steps VALUES (0, 9, X'{WAITING_PAYLOAD}'), (1, 9, X'{WAITING_PAYLOAD}'), (2, 1, X'{ANSWERED_PAYLOAD}');"
+            ),
+        );
+        // A step before the turn's first is not this turn's wait.
+        assert_eq!(
+            read_status(&summaries, Some(&conv), "conv-wait", 2),
+            Reading::Working
+        );
+        // The waiting step wins over the pending step queued behind it.
+        assert_eq!(reading(), Reading::Waiting { step: 1 });
+
+        run_sql_and_close_wal(
+            &conv,
+            "UPDATE steps SET idx = 3 WHERE idx = 1;
+             UPDATE steps SET idx = 1 WHERE idx = 2;",
+        );
+        // Also when the pending step comes first.
+        assert_eq!(reading(), Reading::Waiting { step: 3 });
+
+        // Answered: running again, field 56 gone.
+        run_sql_and_close_wal(
+            &conv,
+            &format!(
+                "UPDATE steps SET status = 2, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 3;"
+            ),
+        );
+        assert_eq!(reading(), Reading::Working);
+
+        // A status this reader does not know reads unreadable, unless an
+        // active step comes before it.
+        run_sql_and_close_wal(&conv, "INSERT INTO steps VALUES (4, 10, NULL);");
+        assert_eq!(reading(), Reading::Working);
+        run_sql_and_close_wal(&conv, "UPDATE steps SET status = 3 WHERE idx IN (1, 3);");
+        assert_eq!(reading(), Reading::Unreadable(Unreadable::UnknownStatus));
+        run_sql_and_close_wal(
+            &conv,
+            "DELETE FROM steps WHERE idx = 4; UPDATE steps SET status = 2 WHERE idx = 3;",
+        );
+
+        // Waiting with no interaction, or with no payload, is only working.
+        run_sql_and_close_wal(
+            &conv,
+            &format!(
+                "UPDATE steps SET status = 9, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 3;"
+            ),
+        );
+        assert_eq!(reading(), Reading::Working);
+        run_sql_and_close_wal(
+            &conv,
+            "UPDATE steps SET status = 9, step_payload = NULL WHERE idx = 3;",
+        );
+        assert_eq!(reading(), Reading::Working);
+
+        // Refused from the menu: the step ends in ERROR (7) and the summary
+        // settles, which reads idle.
+        run_sql_and_close_wal(&conv, "UPDATE steps SET status = 7 WHERE idx >= 1;");
+        run_sql_and_close_wal(
+            &summaries,
+            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+        );
+        assert_eq!(reading(), Reading::Idle);
         let _ = fs::remove_dir_all(dir);
     }
 

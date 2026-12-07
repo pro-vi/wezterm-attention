@@ -1,8 +1,8 @@
 //! A turn follower: a process a lead hook leaves behind to learn how a turn
-//! came to an end, for the ends a provider runs no hook for. It lives no
-//! longer than the agent process whose hook started it or the binding that
-//! recorded the turn, and records an end only through the writer, under the
-//! locks every writer takes. A Claude Code or Agy follower follows the turn of
+//! came to an end, for the ends a provider runs no hook for, and, for Agy,
+//! that a step of the turn waits on the user. It lives no longer than the
+//! agent process whose hook started it or the binding that recorded the turn,
+//! and records only through the writer, under the locks every writer takes. A Claude Code or Agy follower follows the turn of
 //! one prompt. A Codex follower follows its turn, then each lead turn the
 //! rollout starts after it, recording each that ends on a model error.
 //!
@@ -32,7 +32,8 @@ use crate::query::PaneScope;
 use crate::records::{open_state_lock, state_root, turn_follower_lock};
 use crate::wezterm::{ProcessStart, RuntimePorts};
 
-/// Each provider's `source_event` for the turn ends its follower records.
+/// Each provider's `source_event` for the turn ends its follower records,
+/// which no hook may claim.
 /// The manifest's `native_hooks` do not declare them, and a hook event they do
 /// not declare is ignored, so a hook cannot claim one.
 pub const FOLLOWER_SOURCES: [(Provider, &str); 3] = [
@@ -273,7 +274,7 @@ pub enum Followed {
     AgyStatusRefused(agy_status::Unreadable),
 }
 
-/// What one provider's follower reads its turn's end from.
+/// What one provider's follower reads its turn from.
 enum Reader<'a> {
     /// `turn_id` is the turn followed now, and `before` the turns this
     /// follower followed before it, oldest first.
@@ -289,11 +290,22 @@ enum Reader<'a> {
         last_working_at: Option<u64>,
     },
     /// Polled against `agy`'s local SQLite databases. `seen_working` tracks
-    /// whether this follower observed the turn running before seeing idle.
+    /// whether this follower observed the turn running before seeing idle,
+    /// and `wait` what it did about a step waiting on the user.
     Agy {
         turn: &'a AgyTurn,
         seen_working: bool,
+        wait: Option<UserWait>,
     },
+}
+
+/// What an Agy follower did about the step it last read waiting on the user.
+struct UserWait {
+    step: i64,
+    /// The event id of the notify it wrote that stands for `step`, taken back
+    /// when the step runs again; none when another notify stood or the turn
+    /// had moved on.
+    ours: Option<String>,
 }
 
 impl<'a> Reader<'a> {
@@ -315,6 +327,7 @@ impl<'a> Reader<'a> {
             FollowedTurn::Agy(turn) => Ok(Self::Agy {
                 turn,
                 seen_working: false,
+                wait: None,
             }),
         }
     }
@@ -427,7 +440,11 @@ impl<'a> Reader<'a> {
                     claude_status::Reading::Ended { .. } => Ok(None),
                 }
             }
-            Self::Agy { turn, seen_working } => {
+            Self::Agy {
+                turn,
+                seen_working,
+                wait,
+            } => {
                 let mut prompt_turn = crate::lifecycle::PromptTurn {
                     observation_id: &turn.prompt_observation_id,
                     observed_mono_ns: &turn.prompt_observed_mono_ns,
@@ -454,6 +471,9 @@ impl<'a> Reader<'a> {
                         Disposition::Skipped,
                     ))));
                 }
+                // Taken before the read, so a hook that runs after it orders
+                // after what this reading writes.
+                let read_at = ports.clock.monotonic_ns20();
                 let reading = agy_status::read_status(
                     Path::new(&turn.summaries_db),
                     turn.conv_db.as_deref().map(Path::new),
@@ -461,9 +481,73 @@ impl<'a> Reader<'a> {
                     turn.initial_step_count,
                 );
                 let confirmed_canceled = matches!(reading, agy_status::Reading::Canceled);
+                let user_wait = |wait| {
+                    crate::lifecycle::record_agy_user_wait(
+                        root,
+                        &request.address,
+                        &request.launch_id,
+                        host,
+                        prompt_turn,
+                        &request.session_id,
+                        wait,
+                        ports,
+                    )
+                };
                 match (reading, *seen_working) {
+                    // One notify for each waiting step, so a person who has
+                    // seen it is not called again while that prompt stays
+                    // open. A follower kept out of the lock reads once, and
+                    // could not take back a notify it wrote.
+                    (agy_status::Reading::Waiting { step }, _) => {
+                        *seen_working = true;
+                        if held.is_some()
+                            && let Ok(observation) = &read_at
+                            && wait.as_ref().is_none_or(|known| known.step != step)
+                        {
+                            let previous = wait.take();
+                            let ours = previous.as_ref().and_then(|known| known.ours.as_deref());
+                            let result = user_wait(crate::lifecycle::AgyUserWait::Asked {
+                                observation,
+                                ours,
+                            });
+                            *wait = match result {
+                                Ok(result) if result.disposition == Disposition::Applied => {
+                                    Some(UserWait {
+                                        step,
+                                        ours: result.event_id,
+                                    })
+                                }
+                                // A newer activity or a clear covered this
+                                // reading, or the write was refused or
+                                // failed: the next reading tries again.
+                                Ok(LifecycleResult {
+                                    disposition: Disposition::Ignored,
+                                    ..
+                                })
+                                | Err(_) => previous,
+                                // A notify stood. The one this follower wrote
+                                // for an earlier step, still unseen, now
+                                // stands for this one too.
+                                Ok(result) => Some(UserWait {
+                                    step,
+                                    ours: ours
+                                        .filter(|ours| result.event_id.as_deref() == Some(*ours))
+                                        .map(str::to_owned),
+                                }),
+                            };
+                        }
+                        Ok(None)
+                    }
                     (agy_status::Reading::Working, _) => {
                         *seen_working = true;
+                        if let Some(known) = wait.take()
+                            && let Some(ours) = &known.ours
+                            && user_wait(crate::lifecycle::AgyUserWait::Resumed { ours }).is_err()
+                        {
+                            // A failed write is tried again at the next
+                            // reading; it never ends the follower.
+                            *wait = Some(known);
+                        }
                         Ok(None)
                     }
                     (agy_status::Reading::Idle, true)
