@@ -4,8 +4,9 @@
 -- in this one's. For a domain named in remote_domains, the plugin runs one
 -- shell command line on that machine, the way ssh runs one, which prints the
 -- records of the panes this GUI shows from that mux, keeps them in memory and
--- reads them with the same reader as local records. No record is written on
--- either machine.
+-- reads them with the same reader as local records. The one record this GUI
+-- writes there is the acknowledgement of what it showed the user, through
+-- that machine's own attention command; it writes none on this machine.
 
 return function(context)
   local wezterm = context.wezterm
@@ -18,8 +19,8 @@ return function(context)
   --- time, and over ssh one takes seconds: 1.5 to 15 s for 33 panes,
   --- compressed, measured on 2026-11-02.
   local fetch_interval_ms = 3000
-  --- A fetch still running after this long is given up on, so one ssh that
-  --- hangs cannot stop the reads for good.
+  --- A fetch, or an acknowledgement, still running after this long is given
+  --- up on, so one ssh that hangs cannot stop it for good.
   local fetch_abandon_ms = 60000
   --- A pane wanted by no poll for this long is no longer fetched.
   local wanted_for_ms = 10000
@@ -141,13 +142,15 @@ BEGIN {
 }' "$@"
 ]==]
 
-  --- Republishes every pane of the mux behind the socket, as that machine's
-  --- own GUI does for panes it cannot name. Positional parameters: socket,
-  --- state directory, attention command, as for the fetch.
-  local publish_script = [[
-socket=$1 dir=$2 attention=${3:-attention}
+  --- Runs the attention command there with the words after it, against the
+  --- state directory the entry names, else that machine's own default.
+  --- Positional parameters: socket (unused), state directory, attention
+  --- command, then the words.
+  local attention_script = [[
+dir=$2 attention=${3:-attention}
+shift 3
 if [ -n "$dir" ]; then WEZTERM_ATTENTION_DIR=$dir; export WEZTERM_ATTENTION_DIR; fi
-exec "$attention" hooks publish --socket "$socket" --quiet
+exec "$attention" "$@"
 ]]
 
   --- The argv that runs `script` on the entry's machine with `arguments`,
@@ -433,9 +436,20 @@ exec "$attention" hooks publish --socket "$socket" --quiet
   end
 
   --- The argv that republishes the identity of every pane of the domain's
-  --- mux on its own machine.
+  --- mux on its own machine, as that machine's own GUI does for panes it
+  --- cannot name.
   local function publish_argv(domain)
-    return remote_argv(entries[domain], publish_script)
+    local entry = entries[domain]
+    return remote_argv(entry, attention_script,
+      { "hooks", "publish", "--socket", remote_path(entry.socket), "--quiet" })
+  end
+
+  --- The argv that runs the attention command with `words` on the domain's
+  --- machine, each word quoted for the shell there.
+  local function attention_argv(domain, words)
+    local arguments = {}
+    for index, word in ipairs(words) do arguments[index] = quote(word) end
+    return remote_argv(entries[domain], attention_script, arguments)
   end
 
   return {
@@ -447,5 +461,7 @@ exec "$attention" hooks publish --socket "$socket" --quiet
     coverage = coverage,
     request = request,
     publish_argv = publish_argv,
+    attention_argv = attention_argv,
+    abandon_ms = fetch_abandon_ms,
   }
 end

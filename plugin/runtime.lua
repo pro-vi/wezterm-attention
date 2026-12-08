@@ -236,6 +236,13 @@ return function()
       return publish_backoff_seconds[math.min(index, #publish_backoff_seconds)]
     end
 
+    --- After a failure that can pass, when what `state` tracks is tried
+    --- again: later each time.
+    local function retry_later(state)
+      state.retry_at = now_ms() + backoff_delay(state.retry_index) * 1000
+      state.retry_index = state.retry_index + 1
+    end
+
     --- The socket of this GUI's own mux: the one the tab source was asked
     --- about, else the one in this GUI's environment. Nil unless it is an
     --- absolute path.
@@ -332,8 +339,7 @@ return function()
       if source then
         state.source = source
       else
-        state.retry_at = now_ms() + backoff_delay(state.retry_index) * 1000
-        state.retry_index = state.retry_index + 1
+        retry_later(state)
         report_error_once("tab-source:" .. socket,
           "cannot identify the tab publisher's GUI socket yet; unpublished tab orders wait for a retry")
         if retries_used_up(state) then
@@ -368,8 +374,7 @@ return function()
       if source then
         state.source = source
       else
-        state.retry_at = now_ms() + backoff_delay(state.retry_index) * 1000
-        state.retry_index = state.retry_index + 1
+        retry_later(state)
       end
       return state.source
     end
@@ -517,17 +522,61 @@ return function()
       return true
     end
 
+    --- The words after `attention` that run `attention plugin <action>` for
+    --- the pane `read` names. The plugin is not a process in the pane, so the
+    --- pane's address and the launch it published go on the command line.
+    local function plugin_words(action, read, extra)
+      local words = {
+        "plugin", action,
+        "--realm-id", read.address.realm_id,
+        "--incarnation-id", read.address.incarnation_id,
+        "--pane-id", read.address.pane_id,
+      }
+      if read.launch_id ~= nil then
+        words[#words + 1] = "--launch-id"
+        words[#words + 1] = read.launch_id
+      end
+      for _, word in ipairs(extra or {}) do words[#words + 1] = word end
+      return words
+    end
+
+    --- What an `attention plugin` command answered, from what a protected
+    --- run_child_process returned: the result of an "ok" answer; else nil,
+    --- why, the kind of failure, and whether it can pass. A lock wait that
+    --- ran out can pass, and so can a command that could not start or gave
+    --- no answer; kind "exited_silent" is one that exited with no answer.
+    --- Any other diagnostic is a refusal, which stands until what the
+    --- command reads changes.
+    local function plugin_answer(ok, success, stdout)
+      local response = ok and type(stdout) == "string" and protocol
+        and #stdout <= protocol.limits.max_json_bytes and protocol_api.decode_json(stdout) or nil
+      if type(response) ~= "table" then response = nil end
+      if ok and success and response and response.status == "ok"
+          and type(response.result) == "table" then
+        return response.result
+      end
+      local item = response and type(response.diagnostics) == "table" and response.diagnostics[1]
+      if type(item) == "table" and type(item.code) == "string" then
+        return nil, item.code .. ": " .. tostring(item.message), item.code,
+          item.code == "probe_unavailable"
+      elseif not ok then
+        return nil, "it could not be started: " .. tostring(success), "spawn", true
+      elseif not success then
+        return nil, "it gave no answer", "exited_silent", true
+      end
+      return nil, "it gave no answer", "silent", true
+    end
+
     --- Run `attention plugin <action>` for the pane `read` names, and return
-    --- the result of its answer. The plugin is not a process in the pane, so
-    --- the pane's address and the launch it published go on the command line.
-    --- The command takes the locks every writer of these records takes; this
-    --- process writes none of them itself. Nil when it did not answer "ok",
-    --- and then whether the failure can pass: a lock wait that ran out, or a
-    --- command that could not start or gave no answer. Any other diagnostic is
-    --- a refusal, which stands until what the command reads changes.
+    --- the result of its answer. The command takes the locks every writer of
+    --- these records takes; this process writes none of them itself. Nil when
+    --- it did not answer "ok", and then whether the failure can pass, as
+    --- plugin_answer says.
     local function run_plugin_write(action, read, dir, extra)
-      -- A pane on another machine has its records there, and this GUI only
-      -- reads them: nothing is written for it, whichever caller asks.
+      -- A pane on another machine has only its acknowledgement written, and
+      -- there, from acknowledge_remote_pane's callback: its ssh takes
+      -- seconds, and no key press or poll may wait on one. The keys refuse
+      -- such a pane before they get here.
       if read.remote_domain then return nil end
       local root = M._active_integration_root
       -- A failure is logged once per pane, action and kind of failure: a
@@ -538,44 +587,21 @@ return function()
       elseif type(wezterm.run_child_process) ~= "function" then
         failure, kind = "wezterm.run_child_process is unavailable", "no_spawn"
       else
-        local arguments = {
-          "plugin", action,
-          "--realm-id", read.address.realm_id,
-          "--incarnation-id", read.address.incarnation_id,
-          "--pane-id", read.address.pane_id,
-        }
-        if read.launch_id ~= nil then
-          arguments[#arguments + 1] = "--launch-id"
-          arguments[#arguments + 1] = read.launch_id
-        end
-        for _, argument in ipairs(extra or {}) do arguments[#arguments + 1] = argument end
-        local ok, success, stdout = pcall(wezterm.run_child_process,
-          attention_argv(root, dir, arguments))
-        local response = ok and type(stdout) == "string" and protocol
-          and #stdout <= protocol.limits.max_json_bytes and protocol_api.decode_json(stdout) or nil
-        if type(response) ~= "table" then response = nil end
-        if ok and success and response and response.status == "ok"
-            and type(response.result) == "table" then
+        local result
+        result, failure, kind, passing = plugin_answer(pcall(wezterm.run_child_process,
+          attention_argv(root, dir, plugin_words(action, read, extra))))
+        if result then
           M._writer_outdated = false
-          return response.result
+          return result
         end
-        local item = response and type(response.diagnostics) == "table" and response.diagnostics[1]
-        if type(item) == "table" and type(item.code) == "string" then
-          failure, kind = item.code .. ": " .. tostring(item.message), item.code
-          passing = item.code == "probe_unavailable"
-        elseif not ok then
-          failure, kind, passing = "it could not be started: " .. tostring(success), "spawn", true
-        elseif not success then
+        if kind == "exited_silent" then
           -- A command built before the plugin's own subcommand existed exits
           -- with its usage text and prints nothing here.
           failure = "it gave no answer; the attention command in " .. root
             .. " may predate this plugin, so run scripts/install-cli.sh there"
-          kind, passing = "exited_silent", true
           -- A log line alone goes unread while focus, Alt+B and Alt+M stop
           -- working, so the focused tab says so until a command answers.
           M._writer_outdated = true
-        else
-          failure, kind, passing = "it gave no answer", "silent", true
         end
       end
       report_error_once("plugin-" .. action .. ":" .. read.cache_key .. ":" .. kind,
@@ -620,13 +646,70 @@ return function()
     --- newer event is tried afresh.
     local acknowledging = {}
 
+    --- Acknowledgements scheduled for another machine and not yet run, by
+    --- number, so the callback WezTerm keeps registered holds only that.
+    local remote_acknowledgements = {}
+    local remote_acknowledgement_count = 0
+
+    --- Run acknowledgement number `token` on the machine that holds its
+    --- pane's records, through the domain's command, and keep its answer as
+    --- acknowledge_focused_pane keeps a local one. The tab stops showing the
+    --- activity when the next fetch reads the acknowledgement there.
+    local function finish_remote_acknowledgement(token)
+      local request = remote_acknowledgements[token]
+      remote_acknowledgements[token] = nil
+      if not request then return end
+      local read, state = request.read, request.state
+      local domain = read.remote_domain
+      -- The pane moved on to a newer activity, which the command would not
+      -- let this one's acknowledgement cover; or the domain left the config.
+      if acknowledging[read.cache_key] ~= state or not remote.entry(domain) then return end
+      local result, failure, kind, passing = plugin_answer(pcall(wezterm.run_child_process,
+        remote.attention_argv(domain, plugin_words("acknowledge", read,
+          { "--activity-event-id", state.event_id }))))
+      -- A run given up on while it hung answers for nothing: a newer run
+      -- took its place.
+      if state.token ~= token then return end
+      state.retry_at = nil
+      if result then return end
+      if kind == "exited_silent" then
+        failure = "it gave no answer; the domain's command could not reach that machine, or the"
+          .. " attention command there may predate this plugin"
+      end
+      report_error_once("plugin-acknowledge:" .. read.cache_key .. ":" .. kind,
+        "attention plugin acknowledge failed for pane " .. read.marker_id
+          .. " on the machine behind domain " .. domain .. ": " .. failure)
+      if passing then retry_later(state) end
+    end
+
+    --- Acknowledge the activity `state` names for a pane on another machine,
+    --- in a call_after callback of its own, so no poll waits on the ssh.
+    local function acknowledge_remote_pane(read, state, opts)
+      local call_after = opts and opts.call_after
+      if type(call_after) ~= "function" or type(wezterm.run_child_process) ~= "function" then
+        report_error_once("remote-acknowledge-unavailable", "cannot acknowledge a pane on another"
+          .. " machine: wezterm.time.call_after or wezterm.run_child_process is unavailable")
+        return "failed"
+      end
+      remote_acknowledgement_count = remote_acknowledgement_count + 1
+      local token = remote_acknowledgement_count
+      remote_acknowledgements[token] = { read = read, state = state }
+      -- Until it answers, a run is pending; one still running after the
+      -- time a fetch is given is given up on, and the next poll starts
+      -- another: an ssh on a dead link can hang.
+      state.token, state.retry_at = token, now_ms() + remote.abandon_ms
+      call_after(0, function() finish_remote_acknowledgement(token) end)
+      return "pending"
+    end
+
     --- Acknowledge what the user is looking at: the activity `candidate`
     --- names, which this poll read for the active pane of the focused window.
     --- Both conditions matter: an activity acknowledged while its window is
     --- in the background is a notification the user never saw. The command
     --- writes the acknowledgement only while that activity is still the one
     --- the pane shows, so the check against a newer publication is made
-    --- under the writers' locks rather than by reading again here.
+    --- under the writers' locks rather than by reading again here. For a pane
+    --- on another machine it runs there, as acknowledge_remote_pane says.
     local function acknowledge_focused_pane(read, candidate, opts)
       local dir = (opts and opts.dir) or M._active_dir or defaults.dir
       local acknowledge_set = M._active_acknowledge_set or { stop = true, notify = true }
@@ -643,13 +726,11 @@ return function()
         acknowledging[read.cache_key] = state
       end
       state.retry_at = nil
+      if read.remote_domain then return acknowledge_remote_pane(read, state, opts) end
       local result, passing = run_plugin_write("acknowledge", read, dir,
         { "--activity-event-id", candidate.event_id })
       if not result then
-        if passing then
-          state.retry_at = now_ms() + backoff_delay(state.retry_index) * 1000
-          state.retry_index = state.retry_index + 1
-        end
+        if passing then retry_later(state) end
         return "failed"
       end
       refresh_cached_pane(read, dir, opts and opts.now_unix_ns)
@@ -723,9 +804,6 @@ return function()
         -- here, so membership is the freshness check. A flag that cannot be false
         -- reads like a guard and guards nothing.
         if not pane then return nil end
-        -- A pane on another machine is acknowledged there, by that machine's
-        -- own GUI: this one writes nothing for it.
-        if read.remote_domain then return nil end
         -- No publication read is an answer: there was nothing to dismiss. Saying
         -- so here keeps the contract in the decision rather than leaving the
         -- executor to notice that its expected value is missing.
@@ -1391,7 +1469,7 @@ return function()
               now_ms = now,
               poll_cache = poll_cache,
             }
-            local view
+            local view, carried
             if read.remote_domain then
               -- Read from what the last fetch from the domain's machine
               -- printed: a launch no fetch has read yet keeps what it showed,
@@ -1401,7 +1479,7 @@ return function()
                 read_opts.dir = remote.mount_root(read.remote_domain)
                 view = read_attention_view(read, now_unix_ns, read_opts)
               elseif coverage == "pending" then
-                view = before[key]
+                view, carried = before[key], true
               end
             else
               view = read_attention_view(read, now_unix_ns, read_opts)
@@ -1413,7 +1491,9 @@ return function()
               if view.type == "thinking" and view.frame == nil and not view.turn_end_held then
                 view.frame = frame_for_now(now, frame_count)
               end
-              evidence.panes[key].event_id = view.event_id
+              -- A view kept from an earlier fetch was not read by this
+              -- poll, so it names no event to acknowledge.
+              if not carried then evidence.panes[key].event_id = view.event_id end
               -- The activity the tab shows for this pane, if it shows one: a
               -- review flag that outranks it hides it.
               evidence.panes[key].shown = view.type == view.activity_type and view.activity_type or nil
@@ -1575,7 +1655,7 @@ return function()
           -- poll saw, not a display cache another window's poll may have
           -- replaced in between.
           acknowledge_focused_pane(active_read, candidate, {
-            dir = dir, now_unix_ns = poll_now_unix_ns,
+            dir = dir, now_unix_ns = poll_now_unix_ns, call_after = publish_call_after(opts),
           })
         end
       end

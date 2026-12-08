@@ -1758,17 +1758,17 @@ end)
 
 -- ── Focus-aware acknowledgement ─────────────────────────────────────────────
 
---- What the attention command answers to `plugin acknowledge` for a seeded
---- pane: it writes the acknowledgement only while the event named is still
---- the pane's activity, as the command does under its locks.
-local function acknowledging_answer(argv)
-  local arguments = assert(plugin_arguments(argv), "not an attention command line")
+--- What the attention command answers to `plugin acknowledge` with
+--- `arguments`, the words after `attention` as one string, against the
+--- state directory `dir`: it writes the acknowledgement only while the event
+--- named is still the pane's activity, as the command does under its locks.
+local function acknowledge_in(dir, arguments)
   local function flag(name) return assert(arguments:match("%-%-" .. name .. " (%S+)"), name) end
   local address = {
     realm_id = flag("realm%-id"), incarnation_id = flag("incarnation%-id"), pane_id = flag("pane%-id"),
   }
   local launch_id, event_id = flag("launch%-id"), flag("activity%-event%-id")
-  local launch_root = test_dir .. "/v2/realms/" .. address.realm_id .. "/incarnations/"
+  local launch_root = dir .. "/v2/realms/" .. address.realm_id .. "/incarnations/"
     .. address.incarnation_id .. "/panes/" .. address.pane_id .. "/launches/" .. launch_id
   local pointer = read_path(launch_root .. "/current-binding.json")
   local records_root = launch_root .. "/bindings/" .. decode_json(pointer).binding_id
@@ -1785,6 +1785,11 @@ local function acknowledging_answer(argv)
   return true, '{"schema":1,"command":"plugin acknowledge","status":"ok","complete":true,'
     .. '"result":{"disposition":"' .. disposition .. '","diagnostic":null,"event_id":null},'
     .. '"diagnostics":[]}'
+end
+
+--- The same, for a seeded pane of this machine.
+local function acknowledging_answer(argv)
+  return acknowledge_in(test_dir, assert(plugin_arguments(argv), "not an attention command line"))
 end
 
 test("a focused poll acknowledges only the active pane", function()
@@ -2695,7 +2700,7 @@ local function settle(harness, window)
   harness.poll(window)
 end
 
-test("a remote domain's pane shows the state recorded on its own machine, and nothing is written", function()
+test("a remote domain's pane shows the state recorded on its own machine, and reading writes nothing", function()
   -- This machine has records for the same realm and pane number under its
   -- own incarnation, which a remote pane must never be read from.
   write_pane_at(test_dir, string.rep("a", 64), 83, "stop")
@@ -2704,8 +2709,7 @@ test("a remote domain's pane shows the state recorded on its own machine, and no
   local local_before, remote_before = listing(test_dir .. "/v2"), listing(remote_state)
   local instance, harness = remote_plugin()
   local ok, failure = pcall(function()
-    local window = window_double({ tabs = { { work_pane(5, wire) } }, focused = true,
-      active_pane_id = work_pane(5, wire) })
+    local window = window_double({ tabs = { { work_pane(5, wire) } }, focused = false })
     harness.poll(window)
     assert(instance.pane_marker_id(pane_from_entry(work_pane(5, wire))) == nil,
       "before the other machine says which mux runs there, the identity is not believed")
@@ -2719,6 +2723,7 @@ test("a remote domain's pane shows the state recorded on its own machine, and no
     assert(view.type == "notify", "the other machine's state is shown, got " .. tostring(view.type))
     assert(view.address.incarnation_id == remote_incarnation)
     assert(view.lifecycle.availability == "absent", "a fetch reads no lifecycle snapshot")
+    harness.fetch()
   end)
   harness.restore()
   assert(ok, failure)
@@ -2862,6 +2867,231 @@ test("an unpublished remote pane is republished on its own machine, through ~ th
   drain_warnings()
 end)
 
+--- How many commands ran `acknowledge` on the other machine.
+local function remote_acknowledgements(commands)
+  local count = 0
+  for _, argv in ipairs(commands) do
+    if argv[#argv]:find("'acknowledge'", 1, true) then count = count + 1 end
+  end
+  return count
+end
+
+test("a focused remote pane's activity is acknowledged on its own machine, outside the poll", function()
+  local wire = write_pane_at(remote_state, remote_incarnation, 90, "stop")
+  os.remove(remote_calls)
+  local local_before = listing(test_dir .. "/v2")
+  local instance, harness = remote_plugin()
+  -- The attention command there notes each call; this one acknowledges as
+  -- the real one does, in the state directory it was handed.
+  local acknowledged = {}
+  local run = wezterm.run_child_process
+  wezterm.run_child_process = function(argv)
+    local ran, output, err = run(argv)
+    local dir, arguments = (read_path(remote_calls) or ""):match("([^\n]*) (plugin acknowledge [^\n]*)\n$")
+    if not dir then return ran, output, err end
+    os.remove(remote_calls)
+    acknowledged[#acknowledged + 1] = dir .. " " .. arguments
+    return acknowledge_in(dir, arguments)
+  end
+  local ok, failure = pcall(function()
+    local entry = work_pane(13, wire)
+    local window = window_double({ tabs = { { entry } }, focused = true, active_pane_id = entry })
+    settle(harness, window)
+    local view = assert(pane_view(entry, instance), "the fetch's records were read")
+    assert(view.type == "stop", "the stop recorded there is shown, got " .. tostring(view.type))
+    -- The poll only scheduled the acknowledgement: no poll waits on an ssh,
+    -- and a second poll does not schedule it again.
+    assert(remote_acknowledgements(harness.commands) == 0, "a poll ran the acknowledgement itself")
+    harness.poll(window)
+    harness.fetch()
+    assert(remote_acknowledgements(harness.commands) == 1,
+      "the stop is acknowledged once, got " .. remote_acknowledgements(harness.commands))
+    assert(acknowledged[1] == table.concat({ remote_state, "plugin", "acknowledge",
+      "--realm-id", remote_realm, "--incarnation-id", remote_incarnation, "--pane-id", "90",
+      "--launch-id", wire.launch_id, "--activity-event-id", view.event_id }, " "),
+      "the command there names the pane, its launch and the event shown: " .. tostring(acknowledged[1]))
+    -- The next fetch reads the acknowledgement there.
+    harness.advance(3)
+    harness.poll(window)
+    harness.fetch()
+    harness.advance(3)
+    harness.poll(window)
+    assert(remote_acknowledgements(harness.commands) == 1, "an answered acknowledgement was asked again")
+    local after = pane_view(entry, instance)
+    assert(not (after and after.type == "stop"), "the acknowledged stop is still shown")
+  end)
+  harness.restore()
+  assert(ok, failure)
+  assert(listing(test_dir .. "/v2") == local_before, "this machine's state directory changed")
+end)
+
+test("a remote pane's view kept from an earlier fetch is not acknowledged", function()
+  local wire = write_pane_at(remote_state, remote_incarnation, 91, "stop")
+  local instance, harness = remote_plugin()
+  local ok, failure = pcall(function()
+    local entry = work_pane(14, wire)
+    settle(harness, window_double({ tabs = { { entry } }, focused = false }))
+    assert(pane_view(entry, instance).type == "stop")
+    harness.fetch()
+    -- A new launch in the pane: until a fetch reads it, the tab keeps the
+    -- stop it showed, which no poll read for that launch.
+    local relaunched = copy_json(wire)
+    relaunched.launch_id = wire.launch_id:sub(1, -2) .. (wire.launch_id:sub(-1) == "0" and "1" or "0")
+    local moved = work_pane(14, relaunched)
+    harness.advance(3)
+    harness.poll(window_double({ tabs = { { moved } }, focused = true, active_pane_id = moved }))
+    assert(instance.get_attention("91") == "stop", "the kept view is shown")
+    harness.fetch()
+    assert(remote_acknowledgements(harness.commands) == 0, "a view no poll read was acknowledged")
+  end)
+  harness.restore()
+  assert(ok, failure)
+end)
+
+--- Answer each `acknowledge` run on the other machine with the next of
+--- `answers`, a function of the argv, after the run itself; other runs pass
+--- through. Returns the argv of every `acknowledge` run.
+local function answer_remote_acknowledgements(answers)
+  local runs = {}
+  local run = wezterm.run_child_process
+  wezterm.run_child_process = function(argv)
+    local ran, output, err = run(argv)
+    if not argv[#argv]:find("'acknowledge'", 1, true) then return ran, output, err end
+    runs[#runs + 1] = argv
+    return table.remove(answers, 1)(argv)
+  end
+  return runs
+end
+
+--- What the other machine's attention answers when it acknowledges, from
+--- the call it noted.
+local function acknowledge_there()
+  local dir, arguments = (read_path(remote_calls) or ""):match("([^\n]*) (plugin acknowledge [^\n]*)\n$")
+  os.remove(remote_calls)
+  return acknowledge_in(dir, arguments)
+end
+
+test("a remote acknowledgement whose ssh failed is tried again after a wait, and a refusal is not", function()
+  local failing = write_pane_at(remote_state, remote_incarnation, 92, "stop")
+  local refused = write_pane_at(remote_state, remote_incarnation, 93, "stop")
+  os.remove(remote_calls)
+  local instance, harness = remote_plugin()
+  local runs = answer_remote_acknowledgements({
+    function() return false, "", "" end,
+    acknowledge_there,
+    function() return acknowledgement_failed("claim_stale", "the claim names another launch") end,
+  })
+  local ok, failure = pcall(function()
+    local entry = work_pane(15, failing)
+    local window = window_double({ tabs = { { entry } }, focused = true, active_pane_id = entry })
+    settle(harness, window)
+    harness.fetch()
+    assert(#runs == 1, "the first run went")
+    local errors = drain_errors()
+    assert(#errors == 1 and errors[1]:find("on the machine behind domain work", 1, true),
+      "the failure is named once, got " .. tostring(errors[1]))
+    harness.poll(window)
+    harness.fetch()
+    assert(#runs == 1, "the retry waits for its backoff, ran " .. #runs)
+    harness.advance(3)
+    harness.poll(window)
+    harness.fetch()
+    assert(#runs == 2, "the failed run is tried once more after the wait, ran " .. #runs)
+
+    local other = work_pane(16, refused)
+    window = window_double({ tabs = { { other } }, focused = true, active_pane_id = other })
+    -- A fetch reads the newly shown pane, and the poll after it shows it.
+    settle(harness, window)
+    harness.fetch()
+    harness.advance(3)
+    harness.poll(window)
+    harness.fetch()
+    assert(#runs == 3, "the refused pane's run went, ran " .. #runs)
+    -- Past every backoff wait, with records read again.
+    harness.advance(600)
+    harness.poll(window)
+    harness.fetch()
+    harness.advance(3)
+    harness.poll(window)
+    harness.fetch()
+    assert(#runs == 3, "a refusal stands, ran " .. #runs)
+    assert(instance.get_attention("93") == "stop", "the refused stop stays")
+  end)
+  harness.restore()
+  assert(ok, failure)
+  drain_errors()
+end)
+
+test("a remote acknowledgement whose ssh hangs is started again after a minute", function()
+  local wire = write_pane_at(remote_state, remote_incarnation, 94, "stop")
+  os.remove(remote_calls)
+  local instance, harness = remote_plugin()
+  local entry = work_pane(17, wire)
+  local window = window_double({ tabs = { { entry } }, focused = true, active_pane_id = entry })
+  local runs
+  runs = answer_remote_acknowledgements({
+    function()
+      -- While this ssh hangs, a minute passes, fetches keep reading the
+      -- records there, and a poll starts another run, which answers first.
+      os.remove(remote_calls)
+      harness.advance(61)
+      harness.poll(window)
+      harness.fetch()
+      harness.advance(3)
+      harness.poll(window)
+      harness.fetch()
+      return false, "", ""
+    end,
+    acknowledge_there,
+  })
+  local ok, failure = pcall(function()
+    settle(harness, window)
+    harness.fetch()
+    assert(#runs == 2, "a run that hung is started again, ran " .. #runs)
+    assert(#drain_errors() == 0, "the late answer of the run given up on is not reported")
+    harness.advance(3)
+    harness.poll(window)
+    harness.fetch()
+    harness.advance(3)
+    harness.poll(window)
+    assert(#runs == 2, "the answered acknowledgement is not asked again, ran " .. #runs)
+    assert(instance.get_attention("94") == nil, "the stop is still shown")
+  end)
+  harness.restore()
+  assert(ok, failure)
+end)
+
+test("a remote pane that moved on before its acknowledgement ran sends none for the old event", function()
+  local wire = write_pane_at(remote_state, remote_incarnation, 95, "stop")
+  os.remove(remote_calls)
+  local instance, harness = remote_plugin()
+  local runs = answer_remote_acknowledgements({ acknowledge_there, acknowledge_there })
+  local ok, failure = pcall(function()
+    local entry = work_pane(18, wire)
+    local window = window_double({ tabs = { { entry } }, focused = true, active_pane_id = entry })
+    settle(harness, window)
+    local old_event = pane_view(entry, instance).event_id
+    local due = harness.scheduled
+    harness.scheduled = {}
+    assert(#due == 2, "a fetch and the acknowledgement are scheduled, got " .. #due)
+    -- A newer stop there, read by the fetch and shown by the next poll,
+    -- before the acknowledgement of the old one runs.
+    write_pane_at(remote_state, remote_incarnation, 95, "stop")
+    due[1]()
+    harness.advance(3)
+    harness.poll(window)
+    local new_event = pane_view(entry, instance).event_id
+    assert(new_event ~= old_event, "the newer stop is shown")
+    due[2]()
+    assert(#runs == 0, "the old event's acknowledgement ran")
+    harness.fetch()
+    assert(#runs == 1 and runs[1][#runs[1]]:find(new_event, 1, true),
+      "only the newer stop is acknowledged, ran " .. #runs)
+  end)
+  harness.restore()
+  assert(ok, failure)
+end)
+
 test("the review and mute keys leave a remote pane alone", function()
   local wire = write_pane_at(remote_state, remote_incarnation, 86, "stop")
   local instance, harness = remote_plugin(nil, { review_key = { key = "b", mods = "ALT" },
@@ -2879,7 +3109,7 @@ test("the review and mute keys leave a remote pane alone", function()
   harness.restore()
   assert(ok, failure)
   local errors = drain_errors()
-  assert(#errors == 2 and errors[1]:find("only reads", 1, true), "each key says why once, got " .. #errors)
+  assert(#errors == 2 and errors[1]:find("do not write to", 1, true), "each key says why once, got " .. #errors)
 end)
 
 test("a remote_domains entry that cannot be used is named once and left out", function()

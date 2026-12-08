@@ -515,7 +515,9 @@ answer is the ordinary JSON envelope, with `result.disposition` and `result.even
   `E` under the launch lock and then the claim lock, the scope every activity writer takes, and
   only while `E` is still the activity the pane shows: a newer activity, or an activity clear
   that covers `E`, answers `ignored` and writes nothing. The plugin runs it for the focused
-  window's active pane, with the event id its own poll read, once per event. A run that failed in
+  window's active pane, with the event id its own poll read, once per event; for a pane read from
+  another machine through `remote_domains`, it runs it on that machine through the domain's
+  `command`, from a `call_after` callback rather than the poll. A run that failed in
   a way that can pass (`probe_unavailable`, a command that did not start or did not answer) is
   tried again after a backoff wait of 2, 5, 10, then every 30 seconds; a refusal is not.
 

@@ -654,11 +654,12 @@ function M.apply_to_config(config, opts)
         target_read = reader.resolve_pane_read(pane)
       end
     end
-    -- Its records are on its own machine, and this GUI only reads them.
+    -- Its records are on its own machine, and a key press waits for the
+    -- command it runs, which there would be an ssh of seconds.
     if target_read.remote_domain then
       report_error_once(what .. "-remote-pane:" .. target_read.remote_domain, "cannot toggle " .. what
         .. ": this pane runs on the machine behind domain " .. target_read.remote_domain
-        .. ", whose records this GUI only reads")
+        .. ", which the keys do not write to")
       return nil
     end
     if target_read.kind ~= "claimed" and target_read.kind ~= "unclaimed" then
