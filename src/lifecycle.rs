@@ -5211,25 +5211,31 @@ pub(crate) fn record_prompt_turn_interrupt(
             })) && last.ends_turn(provider)
             {
                 let invocation_stamp = turn.invocation_observed_mono_ns.unwrap_or(prompt_stamp);
-                let resumed_thinking = if provider == Provider::Agy
+                let resumed_active = if provider == Provider::Agy
                     && invocation_stamp > last.observed_mono_ns.as_str()
                 {
                     let standing = read_record_at(root, "activity", &identity)?;
-                    let clear = if standing.as_ref().is_some_and(|record| {
-                        record["type"] == "thinking" && record["source"] == "agy"
-                    }) {
+                    let active_type = standing.as_ref().is_some_and(|record| {
+                        matches!(record["type"].as_str(), Some("thinking" | "notify"))
+                            && record["source"] == "agy"
+                    });
+                    let clear = if active_type {
                         read_record_at(root, "activity_clear", &identity)?
                     } else {
                         None
                     };
-                    let resumed = agy_thinking_order(provider, standing.as_ref(), clear.as_ref())
-                        .is_some_and(|order| order >= invocation_stamp);
+                    let resumed = active_type
+                        && standing
+                            .as_ref()
+                            .filter(|record| uncleared(record, clear.as_ref()))
+                            .and_then(|record| record["observed_mono_ns"].as_str())
+                            .is_some_and(|order| order >= invocation_stamp);
                     activity = Some(standing);
                     resumed
                 } else {
                     false
                 };
-                if !resumed_thinking {
+                if !resumed_active {
                     return skipped();
                 }
             }

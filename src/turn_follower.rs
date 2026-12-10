@@ -318,6 +318,22 @@ struct UserWaits {
 }
 
 impl UserWaits {
+    /// Clear this follower's waiting marks for counted children whose steps no
+    /// longer wait; drop marks for children no longer counted, and keep marks
+    /// whose database could not be read or whose clear write failed.
+    fn clear_resumed_children(
+        &mut self,
+        children: &BTreeMap<String, std::result::Result<Option<i64>, agy_status::Unreadable>>,
+        write: &dyn Fn(AgyUserWait<'_>) -> Result<LifecycleResult>,
+    ) {
+        self.children
+            .retain(|child, (_, marked)| match children.get(child) {
+                None => false,
+                Some(Ok(Some(_))) | Some(Err(_)) => true,
+                Some(Ok(None)) => write(AgyUserWait::ChildResumed { child, marked }).is_err(),
+            });
+    }
+
     /// Bring what this follower shows in line with one reading taken after
     /// `observation`: `lead` is the lead's waiting step, if one waits, and
     /// `children` what each counted sub-agent's database says. One notify for
@@ -334,14 +350,9 @@ impl UserWaits {
     ) {
         // A sub-agent no longer counted has stopped, and took its mark with
         // it; one whose database cannot be read keeps its mark. One that waits
-        // at another step is marked again below, over this mark.
-        self.children
-            .retain(|child, (step, marked)| match children.get(child) {
-                None => false,
-                Some(Ok(Some(now))) => now == step,
-                Some(Ok(None)) => write(AgyUserWait::ChildResumed { child, marked }).is_err(),
-                Some(Err(_)) => true,
-            });
+        // at another step keeps its earlier mark until the replacement mark is
+        // written below, so a failed re-mark never strands a stale mark.
+        self.clear_resumed_children(children, write);
         let mut ask = |child: Option<&str>| {
             let result = write(AgyUserWait::Asked {
                 observation,
@@ -354,8 +365,12 @@ impl UserWaits {
                     true
                 }
                 // A notify stood. The one this follower wrote for an earlier
-                // wait, still unseen, now stands for this one too.
-                Ok(result) if result.disposition == Disposition::Skipped => {
+                // wait, still unseen, now stands for this one too. A Skipped
+                // with no event_id wrote nothing (for example, a transient
+                // prompt read failure), so retry on the next reading.
+                Ok(result)
+                    if result.disposition == Disposition::Skipped && result.event_id.is_some() =>
+                {
                     self.ours = self
                         .ours
                         .take()
@@ -370,7 +385,10 @@ impl UserWaits {
         }
         for (child, now) in children {
             if let Ok(Some(step)) = *now
-                && !self.children.contains_key(child)
+                && self
+                    .children
+                    .get(child)
+                    .is_none_or(|(known, _)| *known != step)
                 && ask(Some(child))
             {
                 self.children
@@ -386,6 +404,78 @@ impl UserWaits {
         {
             self.ours = None;
         }
+    }
+}
+
+/// Read each counted sub-agent's database beside `summaries_db`. When
+/// `check_liveness` is true, reads full status so a sub-agent that still runs,
+/// waits, or transiently fails to read keeps an idle lead turn open; otherwise
+/// reads only waiting steps.
+fn read_agy_children(
+    root: &Path,
+    request: &FollowRequest,
+    binding_id: &str,
+    summaries_db: &Path,
+    marked_children: &BTreeMap<String, (i64, String)>,
+    check_liveness: bool,
+) -> (
+    bool,
+    BTreeMap<String, std::result::Result<Option<i64>, agy_status::Unreadable>>,
+) {
+    match crate::lifecycle::counted_child_ids(
+        root,
+        &request.address,
+        &request.launch_id,
+        binding_id,
+    ) {
+        Some(counted) => {
+            let mut alive = false;
+            let mut states = BTreeMap::new();
+            for child in counted {
+                // An agy sub-agent's agent id is its conversation id.
+                let db = agy_status::conversation_db(summaries_db, &child);
+                if check_liveness {
+                    match agy_status::read_status(summaries_db, db.as_deref(), &child, 0) {
+                        agy_status::Reading::Waiting { step } => {
+                            alive = true;
+                            states.insert(child, Ok(Some(step)));
+                        }
+                        agy_status::Reading::Working => {
+                            alive = true;
+                            states.insert(child, Ok(None));
+                        }
+                        agy_status::Reading::Unreadable(
+                            reason @ (agy_status::Unreadable::ReadFailed
+                            | agy_status::Unreadable::UnknownStatus),
+                        ) => {
+                            alive = true;
+                            states.insert(child, Err(reason));
+                        }
+                        agy_status::Reading::Unreadable(reason) => {
+                            states.insert(child, Err(reason));
+                        }
+                        agy_status::Reading::Idle
+                        | agy_status::Reading::Canceled
+                        | agy_status::Reading::Absent => {
+                            states.insert(child, Ok(None));
+                        }
+                    }
+                } else if let Some(db) = db {
+                    states.insert(child, agy_status::first_waiting_step(&db));
+                }
+            }
+            (alive, states)
+        }
+        // A set that cannot be read says nothing of the children this follower
+        // marked: each keeps its mark, and an idle lead turn waits for a
+        // readable set.
+        None => (
+            check_liveness,
+            marked_children
+                .keys()
+                .map(|child| (child.clone(), Err(agy_status::Unreadable::ReadFailed)))
+                .collect(),
+        ),
     }
 }
 
@@ -558,22 +648,64 @@ impl<'a> Reader<'a> {
                 // Taken before the read, so a hook that runs after it orders
                 // after what this reading writes.
                 let read_at = ports.clock.monotonic_ns20();
+                let summaries_db = Path::new(&turn.summaries_db);
                 let reading = agy_status::read_status(
-                    Path::new(&turn.summaries_db),
+                    summaries_db,
                     turn.conv_db.as_deref().map(Path::new),
                     &request.session_id,
                     turn.initial_step_count,
                 );
+                let write_wait = |wait: AgyUserWait<'_>| {
+                    crate::lifecycle::record_agy_user_wait(
+                        root,
+                        &request.address,
+                        &request.launch_id,
+                        host,
+                        prompt_turn,
+                        &request.session_id,
+                        wait,
+                        ports,
+                    )
+                };
                 let confirmed_canceled = matches!(reading, agy_status::Reading::Canceled);
+                let idle_children = if *seen_working && matches!(reading, agy_status::Reading::Idle)
+                {
+                    Some(read_agy_children(
+                        root,
+                        request,
+                        &binding_id,
+                        summaries_db,
+                        &waits.children,
+                        true,
+                    ))
+                } else {
+                    None
+                };
+                let child_alive = idle_children.as_ref().is_some_and(|(alive, _)| *alive);
+                let history_lost = *seen_working
+                    && matches!(reading, agy_status::Reading::Idle)
+                    && !child_alive
+                    && crate::lifecycle::agy_execution_history_lost(
+                        root,
+                        &request.address,
+                        &request.launch_id,
+                        &binding_id,
+                    );
                 // An end is recorded only when the next reading, a poll later,
                 // shows it too: in live runs of agy 1.5.25 and 1.5.27 a turn's
                 // tab was once cleared mid-turn, and one reading of a running
-                // turn as idle fits that. A follower kept out of the lock
-                // reads once, and records no end.
+                // turn as idle fits that. A counted sub-agent that still runs
+                // or waits in agy's databases keeps an idle lead turn open, and
+                // an idle reading suppressed by execution history loss does not
+                // arm the gate. A follower kept out of the lock reads once, and
+                // records no end.
                 let end_read_before = std::mem::replace(
                     end_read,
                     confirmed_canceled
-                        || (*seen_working && matches!(reading, agy_status::Reading::Idle)),
+                        || (*seen_working
+                            && matches!(reading, agy_status::Reading::Idle)
+                            && !child_alive
+                            && !history_lost),
                 );
                 match (reading, *seen_working) {
                     // A follower kept out of the lock reads once, and could
@@ -592,58 +724,55 @@ impl<'a> Reader<'a> {
                             } else {
                                 None
                             };
-                            // An agy sub-agent's agent id is its conversation id.
-                            let summaries_db = Path::new(&turn.summaries_db);
-                            let children = match crate::lifecycle::counted_child_ids(
+                            let (_, children) = read_agy_children(
                                 root,
-                                &request.address,
-                                &request.launch_id,
+                                request,
                                 &binding_id,
-                            ) {
-                                Some(counted) => counted
-                                    .into_iter()
-                                    .filter_map(|child| {
-                                        let db = agy_status::conversation_db(summaries_db, &child)?;
-                                        Some((child, agy_status::first_waiting_step(&db)))
-                                    })
-                                    .collect(),
-                                // A set that cannot be read says nothing of the
-                                // children this follower marked: each keeps its
-                                // mark, as if its database could not be read.
-                                None => waits
-                                    .children
-                                    .keys()
-                                    .map(|child| {
-                                        (child.clone(), Err(agy_status::Unreadable::ReadFailed))
-                                    })
-                                    .collect(),
-                            };
-                            waits.follow(lead, &children, observation, &|wait| {
-                                crate::lifecycle::record_agy_user_wait(
-                                    root,
-                                    &request.address,
-                                    &request.launch_id,
-                                    host,
-                                    prompt_turn,
-                                    &request.session_id,
-                                    wait,
-                                    ports,
-                                )
-                            });
+                                summaries_db,
+                                &waits.children,
+                                false,
+                            );
+                            waits.follow(lead, &children, observation, &write_wait);
                         }
                         Ok(None)
                     }
-                    (agy_status::Reading::Idle, true)
-                        if crate::lifecycle::agy_execution_history_lost(
-                            root,
-                            &request.address,
-                            &request.launch_id,
-                            &binding_id,
-                        ) =>
-                    {
+                    (agy_status::Reading::Idle, true) if child_alive => {
+                        if held.is_some()
+                            && let Ok(observation) = &read_at
+                            && let Some((_, children)) = idle_children
+                        {
+                            waits.follow(None, &children, observation, &write_wait);
+                        }
+                        Ok(None)
+                    }
+                    (agy_status::Reading::Idle, true) if history_lost => {
+                        if held.is_some()
+                            && (!waits.children.is_empty() || waits.ours.is_some())
+                            && let Ok(observation) = &read_at
+                            && let Some((_, children)) = idle_children
+                        {
+                            waits.follow(None, &children, observation, &write_wait);
+                        }
                         Ok(None)
                     }
                     (agy_status::Reading::Canceled, _) | (agy_status::Reading::Idle, true) => {
+                        if held.is_some() && !waits.children.is_empty() {
+                            let children = match idle_children {
+                                Some((_, children)) => children,
+                                None => {
+                                    read_agy_children(
+                                        root,
+                                        request,
+                                        &binding_id,
+                                        summaries_db,
+                                        &waits.children,
+                                        false,
+                                    )
+                                    .1
+                                }
+                            };
+                            waits.clear_resumed_children(&children, &write_wait);
+                        }
                         if !end_read_before {
                             return Ok(None);
                         }
@@ -668,6 +797,7 @@ impl<'a> Reader<'a> {
                                     &binding_id,
                                 )
                             {
+                                *end_read = false;
                                 None
                             } else {
                                 Some(Followed::Recorded(result))

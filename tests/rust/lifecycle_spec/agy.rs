@@ -2100,10 +2100,11 @@ fn agy_turn_follower_shows_a_sub_agents_permission_prompt_held_against_the_lead(
                     seen.stage = 6;
                 }
             }
-            // The tab shows thinking again and the child runs. The lead's
-            // turn then ends.
+            // The tab shows thinking again and the child runs. The child and
+            // lead then finish.
             6 if shown_type == Some(json!("thinking")) => {
                 assert_eq!(child(), (json!("running"), json!("tool")));
+                run_sqlite(&child_db, "UPDATE steps SET status = 3 WHERE idx = 2;");
                 run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
                 run_sqlite(
                     &summaries,
@@ -2188,6 +2189,884 @@ fn agy_turn_follower_records_no_end_from_one_idle_reading() {
     );
     assert_eq!(recorded(&followed), "applied");
     assert!(shown_activity(&setup.binding_dir("agy", LEAD)).is_none());
+}
+
+/// Register a sub-agent under `LEAD` with a `SessionStart` hook and create its
+/// SQLite steps database beside `conv` with step 1 at `status` and `payload`.
+#[cfg(target_os = "macos")]
+fn start_agy_child(setup: &Setup, conv: &Path, child: &str, status: i64, payload: &str) -> PathBuf {
+    let env = setup.naming(AGENT_PID);
+    let child_dir = link_agy_child(setup, LEAD, child, "Worker");
+    let (_, child_tx) = agy_brain_dir(setup, child);
+    let child_start = parse_provider_event(
+        "agy",
+        "SessionStart",
+        &json!({
+            "hookEventName": "SessionStart",
+            "conversationId": child,
+            "transcriptPath": child_tx.to_string_lossy(),
+            "artifactDirectoryPath": child_dir,
+            "cwd": "/tmp/project",
+            "lastUserInput": ""
+        }),
+        &env,
+    );
+    assert_eq!(child_start.agent_id.as_deref(), Some(child));
+    assert_eq!(
+        apply_as(setup, &env, &child_start, "00000000000000000350").disposition,
+        "applied"
+    );
+    let child_db = conv.with_file_name(format!("{child}.db"));
+    run_sqlite(
+        &child_db,
+        &format!(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_payload BLOB);
+             INSERT INTO steps VALUES (0, 3, NULL), (1, {status}, X'{payload}');"
+        ),
+    );
+    child_db
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_turn_follower_child_resume_keeps_a_newer_child_hook() {
+    use std::sync::mpsc::{channel, sync_channel};
+
+    // The follower stamps a sub-agent's resume just after its own mark, so a
+    // child hook observed after that mark survives even when the polled step
+    // later stops waiting.
+    const CHILD: &str = "agy-child-hook-wins";
+    let setup = Setup::new();
+    setup.claim();
+    let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+    let child_db = start_agy_child(&setup, &conv, CHILD, 9, WAITING_PAYLOAD);
+    let (child_dir, child_tx) = agy_brain_dir(&setup, CHILD);
+    let child_ask = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": CHILD,
+        "transcriptPath": child_tx.to_string_lossy(),
+        "artifactDirectoryPath": child_dir.to_string_lossy(),
+        "cwd": "/tmp/project",
+        "lastUserInput": "",
+        "toolCall": {"name": "ask_question", "id": "child-ask-1"}
+    });
+    let clock = Ticking(std::sync::atomic::AtomicU64::new(900));
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    let (hook_sender, hooks) = channel::<HookRequest>();
+    #[derive(Default)]
+    struct Seen {
+        stage: usize,
+        polls_after_approve: usize,
+        hook_stamp: Option<String>,
+        hook_notify_id: Option<String>,
+    }
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let watch = Arc::clone(&seen);
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+        if pid != AGENT_PID {
+            return None;
+        }
+        let Ok(mut seen) = watch.try_lock() else {
+            return None;
+        };
+        let entry = read_json(binding_dir.join("children.json")).and_then(|value| {
+            value["live"]
+                .as_array()
+                .and_then(|live| live.first().cloned())
+        });
+        match seen.stage {
+            0 => {
+                if let Some(child_entry) = entry
+                    && child_entry["status"] == "waiting"
+                    && child_entry["last_event"] == "permission"
+                {
+                    let marked = child_entry["last_mono_ns"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap();
+                    let hook_stamp = format!("{:020}", marked + 5);
+                    let (done, applied) = sync_channel(0);
+                    hook_sender
+                        .send((child_ask.clone(), hook_stamp.clone(), done))
+                        .unwrap();
+                    let disp = applied.recv().unwrap();
+                    assert!(disp == "applied" || disp == "skipped", "{disp}");
+                    let updated_child =
+                        read_json(binding_dir.join("children.json")).unwrap()["live"][0].clone();
+                    assert_eq!(updated_child["last_mono_ns"], hook_stamp);
+                    assert_eq!(updated_child["status"], "waiting");
+                    let hook_notify = shown_activity(&binding_dir).unwrap();
+                    assert_eq!(hook_notify["type"], "notify");
+                    seen.hook_stamp = Some(hook_stamp);
+                    seen.hook_notify_id = hook_notify["event_id"].as_str().map(str::to_owned);
+                    run_sqlite(
+                        &child_db,
+                        &format!(
+                            "UPDATE steps SET status = 2, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 1;"
+                        ),
+                    );
+                    seen.stage = 1;
+                }
+            }
+            1 => {
+                seen.polls_after_approve += 1;
+                let child_entry = entry.expect("child remains counted");
+                assert_eq!(child_entry["status"], "waiting");
+                assert_eq!(child_entry["last_event"], "permission");
+                assert_eq!(
+                    child_entry["last_mono_ns"].as_str(),
+                    seen.hook_stamp.as_deref()
+                );
+                assert_eq!(
+                    shown_activity(&binding_dir)
+                        .and_then(|activity| activity["event_id"].as_str().map(str::to_owned)),
+                    seen.hook_notify_id
+                );
+                if seen.polls_after_approve >= 4 {
+                    run_sqlite(&child_db, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                    run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                    run_sqlite(
+                        &summaries,
+                        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+                    );
+                    seen.stage = 2;
+                }
+            }
+            _ => {}
+        }
+        None
+    }));
+    let followed = follow_applying_hooks(&setup, &clock, &req, &hooks);
+    *setup.processes.on_read.lock().unwrap() = None;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.stage, 2);
+    assert_eq!(recorded(&followed), "applied");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_follower_kept_out_of_the_lock_writes_nothing() {
+    // An Agy turn end needs two readings, so a follower kept out of the lock
+    // reads once and writes no record even when the database already shows a
+    // canceled turn.
+    let setup = Setup::new();
+    setup.claim();
+    let (req, summaries, _conv) = agy_turn_with_step(&setup, 6, ANSWERED_PAYLOAD);
+    run_sqlite(
+        &summaries,
+        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+    );
+    let root = state_root(&setup.env).unwrap();
+    let (address, _) = pane_address(&setup.env).unwrap();
+    let launch_id = &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
+    let lock = wezterm_attention::records::turn_follower_lock(
+        &root,
+        &address,
+        launch_id,
+        &req.binding_id(),
+    );
+    let wezterm_attention::turn_follower::TakenTurn::Taken(_other) =
+        wezterm_attention::turn_follower::take_turn(
+            &lock,
+            "another-prompt",
+            Duration::from_millis(5),
+        )
+        .unwrap()
+    else {
+        panic!("the lock is free");
+    };
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    let snapshot_dir = || -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(&binding_dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                path.is_file().then(|| {
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        fs::read(&path).unwrap(),
+                    )
+                })
+            })
+            .collect()
+    };
+    let before = snapshot_dir();
+    let followed = follow_every(&setup, &req, Duration::from_millis(5));
+    assert!(
+        matches!(
+            followed,
+            wezterm_attention::turn_follower::Followed::AlreadyFollowed
+        ),
+        "{followed:?}"
+    );
+    assert_eq!(snapshot_dir(), before);
+    assert_eq!(shown_activity(&binding_dir).unwrap()["type"], "thinking");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_turn_follower_does_not_readd_a_child_stopped_before_its_mark() {
+    // A sub-agent that stops between the follower's unlocked read of the child
+    // set and its locked mark write must not be added back or raise notify.
+    const CHILD: &str = "agy-child-stopped-mid-poll";
+    let mut setup = Setup::new();
+    setup.claim();
+    let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+    let child_db = start_agy_child(&setup, &conv, CHILD, 9, WAITING_PAYLOAD);
+    setup.clock = FixedClock {
+        monotonic: "00000000000000000900",
+        unix: "00000000099999999900",
+    };
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    let children_path = binding_dir.join("children.json");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let saw_removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch_removed = Arc::clone(&saw_removed);
+    let observed = Arc::new(Mutex::new(Vec::<(Value, Option<Value>)>::new()));
+    let watch_observed = Arc::clone(&observed);
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+        if pid != AGENT_PID {
+            return None;
+        }
+        let n = calls.fetch_add(1, Ordering::SeqCst);
+        match n {
+            // Poll 1 top read: leave CHILD counted so counted_child_ids sees it.
+            0 => {}
+            // Inside record_agy_user_wait's lock (after counted_child_ids,
+            // before mark_child reads children.json): remove CHILD as if its
+            // Stop hook committed first.
+            1 => {
+                let mut record = read_json(children_path.clone()).unwrap();
+                record["live"] = json!([]);
+                fs::write(&children_path, serde_json::to_vec(&record).unwrap()).unwrap();
+                watch_removed.store(true, Ordering::SeqCst);
+            }
+            // Subsequent polls: record live children and shown activity.
+            2..=4 => {
+                let record = read_json(children_path.clone()).unwrap();
+                watch_observed.lock().unwrap().push((
+                    record["live"].clone(),
+                    shown_activity(&binding_dir).map(|a| a["type"].clone()),
+                ));
+            }
+            5 => {
+                run_sqlite(&child_db, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                run_sqlite(
+                    &summaries,
+                    "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+                );
+            }
+            _ => {}
+        }
+        None
+    }));
+    let followed = follow_every(&setup, &req, Duration::from_millis(5));
+    *setup.processes.on_read.lock().unwrap() = None;
+    assert!(saw_removed.load(Ordering::SeqCst));
+    let observed = observed.lock().unwrap();
+    assert!(!observed.is_empty());
+    for (live, shown_type) in observed.iter() {
+        assert_eq!(live, &json!([]), "stopped child was re-added: {live}");
+        assert_eq!(
+            shown_type,
+            &Some(json!("thinking")),
+            "stopped child raised activity: {shown_type:?}"
+        );
+    }
+    assert_eq!(recorded(&followed), "applied");
+    let record = read_json(setup.binding_dir("agy", LEAD).join("children.json")).unwrap();
+    assert_eq!(record["live"], json!([]));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_turn_follower_leaves_a_hook_notify_standing_through_a_sub_agents_wait() {
+    // While a hook's notify stands (such as the lead's ask_question), a
+    // sub-agent's waiting step marks the child waiting without replacing the
+    // hook's notify, and clears the child back to running without taking that
+    // notify back.
+    const CHILD: &str = "agy-child-under-hook-notify";
+    let setup = Setup::new();
+    setup.claim();
+    let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+    let child_db = start_agy_child(&setup, &conv, CHILD, 2, ANSWERED_PAYLOAD);
+    let (lead_dir, lead_tx) = agy_brain_dir(&setup, LEAD);
+    let env = setup.naming(AGENT_PID);
+    let ask = parse_provider_event(
+        "agy",
+        "PreToolUse",
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": LEAD,
+            "transcriptPath": lead_tx.to_string_lossy(),
+            "artifactDirectoryPath": lead_dir.to_string_lossy(),
+            "cwd": "/tmp/project",
+            "lastUserInput": "hi",
+            "toolCall": {"name": "ask_question", "id": "lead-ask-child-wait"}
+        }),
+        &env,
+    );
+    assert_eq!(
+        apply_as(&setup, &env, &ask, "00000000000000000400").disposition,
+        "applied"
+    );
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    let hook_notify = shown_activity(&binding_dir).unwrap();
+    assert_eq!(hook_notify["type"], "notify");
+    let hook_notify_id = hook_notify["event_id"].as_str().unwrap().to_owned();
+    let (address, _) = pane_address(&setup.env).unwrap();
+    let ack = wezterm_attention::lifecycle::acknowledge_activity(
+        &state_root(&setup.env).unwrap(),
+        &address,
+        &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"],
+        &hook_notify_id,
+    )
+    .unwrap();
+    assert_eq!(ack.disposition.as_str(), "applied");
+
+    let clock = Ticking(std::sync::atomic::AtomicU64::new(900));
+    let (_tx, hooks) = std::sync::mpsc::channel::<HookRequest>();
+    #[derive(Default)]
+    struct Seen {
+        calls: usize,
+        stage: usize,
+        sightings: usize,
+    }
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let watch = Arc::clone(&seen);
+    let expected_id = hook_notify_id.clone();
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+        if pid != AGENT_PID {
+            return None;
+        }
+        let Ok(mut seen) = watch.try_lock() else {
+            return None;
+        };
+        seen.calls += 1;
+        let shown = shown_activity(&binding_dir);
+        let child_entry = read_json(binding_dir.join("children.json")).and_then(|value| {
+            value["live"]
+                .as_array()
+                .and_then(|live| live.first().cloned())
+        });
+        match seen.stage {
+            0 if seen.calls > 2 => {
+                assert_eq!(
+                    shown.as_ref().and_then(|a| a["event_id"].as_str()),
+                    Some(expected_id.as_str())
+                );
+                run_sqlite(
+                    &child_db,
+                    &format!(
+                        "UPDATE steps SET status = 9, step_payload = X'{WAITING_PAYLOAD}' WHERE idx = 1;"
+                    ),
+                );
+                seen.stage = 1;
+            }
+            1 => {
+                assert_eq!(
+                    shown.as_ref().and_then(|a| a["event_id"].as_str()),
+                    Some(expected_id.as_str())
+                );
+                if let Some(entry) = child_entry
+                    && entry["status"] == "waiting"
+                    && entry["last_event"] == "permission"
+                {
+                    seen.sightings += 1;
+                    if seen.sightings >= 3 {
+                        run_sqlite(
+                            &child_db,
+                            &format!(
+                                "UPDATE steps SET status = 2, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 1;"
+                            ),
+                        );
+                        seen.sightings = 0;
+                        seen.stage = 2;
+                    }
+                }
+            }
+            2 => {
+                assert_eq!(
+                    shown.as_ref().and_then(|a| a["event_id"].as_str()),
+                    Some(expected_id.as_str())
+                );
+                if let Some(entry) = child_entry
+                    && entry["status"] == "running"
+                    && entry["last_event"] == "tool"
+                {
+                    seen.sightings += 1;
+                    if seen.sightings >= 3 {
+                        run_sqlite(&child_db, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                        run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                        run_sqlite(
+                            &summaries,
+                            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+                        );
+                        seen.stage = 3;
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }));
+    let followed = follow_applying_hooks(&setup, &clock, &req, &hooks);
+    *setup.processes.on_read.lock().unwrap() = None;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.stage, 3);
+    assert_eq!(recorded(&followed), "applied");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_turn_follower_keeps_an_idle_lead_open_while_a_counted_child_runs_or_waits() {
+    // Even if the lead's own summary reads idle with not_fully_idle = 0 across
+    // multiple polls, a counted sub-agent that still runs or waits in agy's
+    // databases keeps the turn open and still surfaces its permission prompt;
+    // once the child also settles idle (including after denial without a Stop
+    // hook), the turn ends and clears the child's waiting mark.
+    const CHILD: &str = "agy-child-keeps-lead-open";
+    let setup = Setup::new();
+    setup.claim();
+    let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+    let child_db = start_agy_child(&setup, &conv, CHILD, 2, ANSWERED_PAYLOAD);
+    run_sqlite(
+        &summaries,
+        &format!(
+            "INSERT INTO conversation_summaries VALUES ('{CHILD}', 'CASCADE_RUN_STATUS_RUNNING', 1);"
+        ),
+    );
+    let clock = Ticking(std::sync::atomic::AtomicU64::new(900));
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    let (_tx, hooks) = std::sync::mpsc::channel::<HookRequest>();
+    #[derive(Default)]
+    struct Seen {
+        calls: usize,
+        stage: usize,
+        idle_polls: usize,
+        wait_polls: usize,
+    }
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let watch = Arc::clone(&seen);
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+        if pid != AGENT_PID {
+            return None;
+        }
+        let Ok(mut seen) = watch.try_lock() else {
+            return None;
+        };
+        seen.calls += 1;
+        let shown = shown_activity(&binding_dir);
+        let shown_type = shown.as_ref().map(|activity| activity["type"].clone());
+        let child_entry = read_json(binding_dir.join("children.json")).and_then(|value| {
+            value["live"]
+                .as_array()
+                .and_then(|live| live.first().cloned())
+        });
+        match seen.stage {
+            // After seeing the lead working, flip only the lead idle while the
+            // child keeps running.
+            0 if seen.calls > 2 => {
+                run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                run_sqlite(
+                    &summaries,
+                    &format!(
+                        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = '{LEAD}';"
+                    ),
+                );
+                seen.stage = 1;
+            }
+            // Across more than two polls of an idle lead, the turn stays open.
+            // Then the child hits a command permission prompt while the lead is
+            // still idle.
+            1 => {
+                assert_eq!(shown_type, Some(json!("thinking")));
+                seen.idle_polls += 1;
+                if seen.idle_polls >= 5 {
+                    run_sqlite(
+                        &child_db,
+                        &format!(
+                            "UPDATE steps SET status = 9, step_payload = X'{WAITING_PAYLOAD}' WHERE idx = 1;"
+                        ),
+                    );
+                    seen.stage = 2;
+                }
+            }
+            // The child's prompt still turns the tab red and marks the child
+            // waiting even though the lead reads idle.
+            2 if shown_type == Some(json!("notify")) => {
+                let entry = child_entry.expect("child counted");
+                assert_eq!(entry["status"], "waiting");
+                assert_eq!(entry["last_event"], "permission");
+                seen.wait_polls += 1;
+                if seen.wait_polls >= 4 {
+                    // Deny the child prompt: step becomes ERROR (7) and child
+                    // summary settles idle with no Stop hook.
+                    run_sqlite(
+                        &child_db,
+                        &format!(
+                            "UPDATE steps SET status = 7, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 1;"
+                        ),
+                    );
+                    run_sqlite(
+                        &summaries,
+                        &format!(
+                            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = '{CHILD}';"
+                        ),
+                    );
+                    seen.stage = 3;
+                }
+            }
+            _ => {}
+        }
+        None
+    }));
+    let followed = follow_applying_hooks(&setup, &clock, &req, &hooks);
+    *setup.processes.on_read.lock().unwrap() = None;
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.stage, 3,
+        "follower ended before the child finished (stage {}, idle_polls {})",
+        seen.stage, seen.idle_polls
+    );
+    assert_eq!(recorded(&followed), "applied");
+    assert!(shown_activity(&setup.binding_dir("agy", LEAD)).is_none());
+    let children = read_json(setup.binding_dir("agy", LEAD).join("children.json")).unwrap();
+    let live = children["live"].as_array().unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0]["status"], "running");
+    assert_eq!(live[0]["last_event"], "tool");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_turn_follower_clears_a_marked_child_when_denial_and_lead_idle_land_together() {
+    // When a sub-agent's permission prompt is denied and both the child and
+    // lead settle idle (or the lead cancels) before the next poll, the
+    // follower clears its waiting mark on the child before exiting.
+    for (lead_step_status, child_step_status) in [(3, 7), (6, 6)] {
+        const CHILD: &str = "agy-child-denied-with-lead";
+        let setup = Setup::new();
+        setup.claim();
+        let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+        let child_db = start_agy_child(&setup, &conv, CHILD, 9, WAITING_PAYLOAD);
+        run_sqlite(
+            &summaries,
+            &format!(
+                "INSERT INTO conversation_summaries VALUES ('{CHILD}', 'CASCADE_RUN_STATUS_RUNNING', 1);"
+            ),
+        );
+        let clock = Ticking(std::sync::atomic::AtomicU64::new(900));
+        let binding_dir = setup.binding_dir("agy", LEAD);
+        let (_tx, hooks) = std::sync::mpsc::channel::<HookRequest>();
+        let flipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = Arc::clone(&flipped);
+        *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+            if pid != AGENT_PID || watch.load(Ordering::SeqCst) {
+                return None;
+            }
+            let shown = shown_activity(&binding_dir);
+            let child_entry = read_json(binding_dir.join("children.json")).and_then(|value| {
+                value["live"]
+                    .as_array()
+                    .and_then(|live| live.first().cloned())
+            });
+            if shown.as_ref().is_some_and(|a| a["type"] == "notify")
+                && child_entry
+                    .as_ref()
+                    .is_some_and(|c| c["status"] == "waiting")
+            {
+                run_sqlite(
+                    &child_db,
+                    &format!(
+                        "UPDATE steps SET status = {child_step_status}, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 1;"
+                    ),
+                );
+                run_sqlite(
+                    &conv,
+                    &format!("UPDATE steps SET status = {lead_step_status} WHERE idx = 1;"),
+                );
+                run_sqlite(
+                    &summaries,
+                    "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+                );
+                watch.store(true, Ordering::SeqCst);
+            }
+            None
+        }));
+        let followed = follow_applying_hooks(&setup, &clock, &req, &hooks);
+        *setup.processes.on_read.lock().unwrap() = None;
+        assert!(flipped.load(Ordering::SeqCst));
+        assert_eq!(recorded(&followed), "applied");
+        assert!(shown_activity(&setup.binding_dir("agy", LEAD)).is_none());
+        let children = read_json(setup.binding_dir("agy", LEAD).join("children.json")).unwrap();
+        let live = children["live"].as_array().unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(
+            (live[0]["status"].clone(), live[0]["last_event"].clone()),
+            (json!("running"), json!("tool")),
+            "lead_step={lead_step_status} child_step={child_step_status}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_turn_follower_retains_child_mark_when_remark_write_fails() {
+    // If re-marking a sub-agent for a second permission prompt fails once and
+    // that prompt is approved before the next reading, the follower still
+    // remembers its earlier mark, clears the child back to running, and takes
+    // back its notify.
+    const CHILD: &str = "agy-child-remark-fail";
+    let setup = Setup::new();
+    setup.claim();
+    let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+    let child_db = start_agy_child(&setup, &conv, CHILD, 9, WAITING_PAYLOAD);
+    let clock = Ticking(std::sync::atomic::AtomicU64::new(900));
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    let activity_path = binding_dir.join("activity.json");
+    let restore_activity = activity_path.clone();
+    let (_tx, hooks) = std::sync::mpsc::channel::<HookRequest>();
+    #[derive(Default)]
+    struct Seen {
+        stage: usize,
+        polls: usize,
+        cleared: bool,
+    }
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let watch = Arc::clone(&seen);
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+        if pid != AGENT_PID {
+            return None;
+        }
+        let Ok(mut seen) = watch.try_lock() else {
+            return None;
+        };
+        let shown = shown_activity(&binding_dir);
+        let child_entry = read_json(binding_dir.join("children.json")).and_then(|value| {
+            value["live"]
+                .as_array()
+                .and_then(|live| live.first().cloned())
+        });
+        match seen.stage {
+            // Wait for prompt 1 to be marked waiting + notify. Then advance to
+            // prompt 2 while blocking writes to activity.json so re-marking fails.
+            0 => {
+                if shown.as_ref().is_some_and(|a| a["type"] == "notify")
+                    && child_entry
+                        .as_ref()
+                        .is_some_and(|c| c["status"] == "waiting")
+                {
+                    run_sqlite(
+                        &child_db,
+                        &format!(
+                            "UPDATE steps SET status = 3, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 1;
+                             INSERT INTO steps VALUES (2, 9, X'{WAITING_PAYLOAD}');"
+                        ),
+                    );
+                    fs::set_permissions(&activity_path, fs::Permissions::from_mode(0o000)).unwrap();
+                    seen.polls = 0;
+                    seen.stage = 1;
+                }
+            }
+            // Let at least one poll fail the re-mark write, then restore
+            // permissions and approve prompt 2.
+            1 => {
+                seen.polls += 1;
+                if seen.polls >= 2 {
+                    fs::set_permissions(&activity_path, fs::Permissions::from_mode(0o600)).unwrap();
+                    run_sqlite(
+                        &child_db,
+                        &format!(
+                            "UPDATE steps SET status = 2, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 2;"
+                        ),
+                    );
+                    seen.polls = 0;
+                    seen.stage = 2;
+                }
+            }
+            // Both the child mark and the follower's notify must clear back to
+            // running/thinking rather than staying stuck.
+            2 => {
+                seen.polls += 1;
+                let activity_thinking = shown.as_ref().is_some_and(|a| a["type"] == "thinking");
+                let child_running = child_entry
+                    .as_ref()
+                    .is_some_and(|c| c["status"] == "running" && c["last_event"] == "tool");
+                if activity_thinking && child_running {
+                    seen.cleared = true;
+                    run_sqlite(&child_db, "UPDATE steps SET status = 3 WHERE idx = 2;");
+                    run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                    run_sqlite(
+                        &summaries,
+                        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+                    );
+                    seen.stage = 3;
+                } else if seen.polls >= 20 {
+                    // Fail promptly instead of waiting for the 10 s timeout.
+                    run_sqlite(&child_db, "UPDATE steps SET status = 3 WHERE idx = 2;");
+                    run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                    run_sqlite(
+                        &summaries,
+                        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+                    );
+                    seen.stage = 3;
+                }
+            }
+            _ => {}
+        }
+        None
+    }));
+    let followed = follow_applying_hooks(&setup, &clock, &req, &hooks);
+    *setup.processes.on_read.lock().unwrap() = None;
+    let _ = fs::set_permissions(&restore_activity, fs::Permissions::from_mode(0o600));
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.cleared,
+        "child mark and notify stayed stuck after failed re-mark write"
+    );
+    assert_eq!(recorded(&followed), "applied");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_continuation_turn_follower_clears_notify_after_denied_sub_agent_prompt() {
+    // In a continuation invocation (no new lead observation after an earlier
+    // Stop), the follower's notify replaces thinking in activity.json. When
+    // that prompt is denied and both child and lead settle idle, the interrupt
+    // still recognizes the active continuation and clears the tab instead of
+    // skipping and leaving notify stuck.
+    const CHILD: &str = "agy-child-continuation-deny";
+    let setup = Setup::new();
+    setup.claim();
+    let (_req0, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+    let (lead_dir, lead_tx) = agy_brain_dir(&setup, LEAD);
+    let env = setup.naming(AGENT_PID);
+    let stop = parse_provider_event(
+        "agy",
+        "Stop",
+        &json!({
+            "hookEventName": "Stop",
+            "conversationId": LEAD,
+            "transcriptPath": lead_tx.to_string_lossy(),
+            "artifactDirectoryPath": lead_dir.to_string_lossy(),
+            "cwd": "/tmp/project",
+            "lastUserInput": "hi",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "continuationActive": false,
+            "executionNum": 0
+        }),
+        &env,
+    );
+    assert_eq!(
+        apply_as(&setup, &env, &stop, "00000000000000000400").disposition,
+        "applied"
+    );
+    let cont_pre = parse_provider_event(
+        "agy",
+        "PreInvocation",
+        &json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": LEAD,
+            "transcriptPath": lead_tx.to_string_lossy(),
+            "artifactDirectoryPath": lead_dir.to_string_lossy(),
+            "cwd": "/tmp/project",
+            "lastUserInput": "hi",
+            "invocationNum": 1,
+            "initialNumSteps": 1
+        }),
+        &env,
+    );
+    assert_eq!(
+        apply_as(&setup, &env, &cont_pre, "00000000000000000500").disposition,
+        "applied"
+    );
+    let req = last_request(&setup);
+    let child_dir = link_agy_child(&setup, LEAD, CHILD, "Worker");
+    let (_, child_tx) = agy_brain_dir(&setup, CHILD);
+    let child_start = parse_provider_event(
+        "agy",
+        "SessionStart",
+        &json!({
+            "hookEventName": "SessionStart",
+            "conversationId": CHILD,
+            "transcriptPath": child_tx.to_string_lossy(),
+            "artifactDirectoryPath": child_dir,
+            "cwd": "/tmp/project",
+            "lastUserInput": ""
+        }),
+        &env,
+    );
+    assert_eq!(
+        apply_as(&setup, &env, &child_start, "00000000000000000550").disposition,
+        "applied"
+    );
+    let child_db = conv.with_file_name(format!("{CHILD}.db"));
+    run_sqlite(
+        &child_db,
+        &format!(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_payload BLOB);
+             INSERT INTO steps VALUES (0, 3, NULL), (1, 9, X'{WAITING_PAYLOAD}');"
+        ),
+    );
+    run_sqlite(
+        &summaries,
+        &format!(
+            "INSERT INTO conversation_summaries VALUES ('{CHILD}', 'CASCADE_RUN_STATUS_RUNNING', 1);"
+        ),
+    );
+
+    let clock = Ticking(std::sync::atomic::AtomicU64::new(900));
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    let (_tx, hooks) = std::sync::mpsc::channel::<HookRequest>();
+    let denied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch = Arc::clone(&denied);
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+        if pid != AGENT_PID || watch.load(Ordering::SeqCst) {
+            return None;
+        }
+        let shown = shown_activity(&binding_dir);
+        let child_entry = read_json(binding_dir.join("children.json")).and_then(|value| {
+            value["live"]
+                .as_array()
+                .and_then(|live| live.first().cloned())
+        });
+        if shown.as_ref().is_some_and(|a| a["type"] == "notify")
+            && child_entry
+                .as_ref()
+                .is_some_and(|c| c["status"] == "waiting")
+        {
+            run_sqlite(
+                &child_db,
+                &format!(
+                    "UPDATE steps SET status = 7, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 1;"
+                ),
+            );
+            run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+            run_sqlite(
+                &summaries,
+                "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+            );
+            watch.store(true, Ordering::SeqCst);
+        }
+        None
+    }));
+    let followed = follow_applying_hooks(&setup, &clock, &req, &hooks);
+    *setup.processes.on_read.lock().unwrap() = None;
+    assert!(denied.load(Ordering::SeqCst));
+    assert_eq!(recorded(&followed), "applied");
+    assert!(shown_activity(&setup.binding_dir("agy", LEAD)).is_none());
+    let children = read_json(setup.binding_dir("agy", LEAD).join("children.json")).unwrap();
+    let live = children["live"].as_array().unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(
+        (live[0]["status"].clone(), live[0]["last_event"].clone()),
+        (json!("running"), json!("tool"))
+    );
 }
 
 #[test]

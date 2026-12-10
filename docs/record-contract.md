@@ -364,7 +364,8 @@ and `provider`, it carries a `revision` UUID replaced on every write, `written_a
   (or, on Agy, called `ask_question`) and done nothing since. `last_event` names the kind of event
   that last changed the entry: `start` (`SubagentStart`, or Agy child `SessionStart`), `tool` (a
   tool call, or Agy child `PreInvocation`, `ask_question` `PostToolUse`, or `Stop` with
-  `fullyIdle: false`, or the Agy turn follower reading the child's step running again) or
+  `fullyIdle: false`, or the Agy turn follower reading that the child's step no longer waits at its
+  permission prompt) or
   `permission` (a permission request, Agy child `PreToolUse` of `ask_question`, or the Agy
   turn follower reading a step of the child waiting at its permission prompt). `agent_type` is
   the provider's name for the kind of sub-agent, and nothing decides by its value. `last_mono_ns`
