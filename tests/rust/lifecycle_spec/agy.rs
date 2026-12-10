@@ -3069,6 +3069,265 @@ fn agy_continuation_turn_follower_clears_notify_after_denied_sub_agent_prompt() 
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_turn_follower_clears_idle_lead_despite_corrupt_child_or_old_pending_step() {
+    // Once the lead itself reads idle twice, a corrupt child database, an
+    // invalid children.json, or an old PENDING step whose child summary row is
+    // already idle must not hold the tab on thinking indefinitely.
+    for case in [
+        "garbage_child_db",
+        "invalid_children_json",
+        "old_pending_child_step",
+    ] {
+        const CHILD: &str = "agy-child-non-blocking";
+        let setup = Setup::new();
+        setup.claim();
+        let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+        let child_db = start_agy_child(&setup, &conv, CHILD, 2, ANSWERED_PAYLOAD);
+        let binding_dir = setup.binding_dir("agy", LEAD);
+        let children_path = binding_dir.join("children.json");
+        let calls = Arc::new(AtomicUsize::new(0));
+        *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+            if pid != AGENT_PID {
+                return None;
+            }
+            if calls.fetch_add(1, Ordering::SeqCst) == 2 {
+                match case {
+                    "garbage_child_db" => {
+                        fs::write(&child_db, b"not a sqlite database").unwrap();
+                    }
+                    "invalid_children_json" => {
+                        fs::write(&children_path, b"{not json").unwrap();
+                    }
+                    "old_pending_child_step" => {
+                        run_sqlite(&child_db, "UPDATE steps SET status = 1 WHERE idx = 1;");
+                        run_sqlite(
+                            &summaries,
+                            &format!(
+                                "INSERT INTO conversation_summaries VALUES ('{CHILD}', 'CASCADE_RUN_STATUS_IDLE', 0);"
+                            ),
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                run_sqlite(
+                    &summaries,
+                    &format!(
+                        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = '{LEAD}';"
+                    ),
+                );
+            }
+            None
+        }));
+        let followed = follow_every(&setup, &req, Duration::from_millis(5));
+        *setup.processes.on_read.lock().unwrap() = None;
+        assert_eq!(recorded(&followed), "applied", "case={case}");
+        assert!(
+            shown_activity(&setup.binding_dir("agy", LEAD)).is_none(),
+            "case={case}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_turn_follower_history_lost_idle_does_not_arm_end_gate() {
+    // Under execution_history_lost, an Idle reading is suppressed and must not
+    // arm the two-reading end gate: a single Canceled reading right after it
+    // followed by Working must leave the turn open until two Canceled readings
+    // appear in a row.
+    let mut setup = Setup::new();
+    setup.claim();
+    let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+    let prompts_path = setup.binding_dir("agy", LEAD).join("prompts.json");
+    let mut prompts: Value = serde_json::from_slice(&fs::read(&prompts_path).unwrap()).unwrap();
+    prompts["execution_history_lost"] = json!(true);
+    fs::write(&prompts_path, serde_json::to_vec(&prompts).unwrap()).unwrap();
+    setup.clock = FixedClock {
+        monotonic: "00000000000000000900",
+        unix: "00000000099999999900",
+    };
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let saw_working_after_single_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch = Arc::clone(&saw_working_after_single_cancel);
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+        if pid != AGENT_PID {
+            return None;
+        }
+        let n = polls.fetch_add(1, Ordering::SeqCst);
+        match n {
+            // Poll 0..1: lead works. Poll 2: flip to suppressed Idle.
+            2 => {
+                run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                run_sqlite(
+                    &summaries,
+                    "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+                );
+            }
+            // Poll 4: one Canceled reading after suppressed Idle (must not end).
+            4 => {
+                run_sqlite(&conv, "UPDATE steps SET status = 6 WHERE idx = 1;");
+            }
+            // Poll 5: back to Working before a second Canceled reading.
+            5 => {
+                run_sqlite(&conv, "UPDATE steps SET status = 2 WHERE idx = 1;");
+                run_sqlite(
+                    &summaries,
+                    "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle = 1;",
+                );
+            }
+            // Poll 7: confirm turn stayed open, then enter two Canceled reads.
+            7 => {
+                if shown_activity(&binding_dir)
+                    .as_ref()
+                    .is_some_and(|a| a["type"] == "thinking")
+                {
+                    watch.store(true, Ordering::SeqCst);
+                }
+                run_sqlite(&conv, "UPDATE steps SET status = 6 WHERE idx = 1;");
+                run_sqlite(
+                    &summaries,
+                    "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+                );
+            }
+            _ => {}
+        }
+        None
+    }));
+    let followed = follow_every(&setup, &req, Duration::from_millis(5));
+    *setup.processes.on_read.lock().unwrap() = None;
+    assert!(
+        saw_working_after_single_cancel.load(Ordering::SeqCst),
+        "single Canceled reading after history-lost Idle ended the turn prematurely"
+    );
+    assert_eq!(recorded(&followed), "applied");
+    assert!(shown_activity(&setup.binding_dir("agy", LEAD)).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_turn_follower_skipped_without_event_id_keeps_ours_for_resume() {
+    // When record_agy_user_wait returns Disposition::Skipped with event_id None
+    // (such as a transient prompts.json read failure inside the lock), the
+    // follower must not drop self.ours or record an unwritten child mark, so
+    // prompt approval still takes back the standing notify.
+    const CHILD: &str = "agy-child-skipped-no-id";
+    let setup = Setup::new();
+    setup.claim();
+    let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+    let child_db = start_agy_child(&setup, &conv, CHILD, 9, WAITING_PAYLOAD);
+    let clock = Ticking(std::sync::atomic::AtomicU64::new(900));
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    let prompts_path = binding_dir.join("prompts.json");
+    let restore_prompts = prompts_path.clone();
+    let (_tx, hooks) = std::sync::mpsc::channel::<HookRequest>();
+    #[derive(Default)]
+    struct Seen {
+        stage: usize,
+        blocked_write: bool,
+        polls: usize,
+        cleared: bool,
+    }
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let watch = Arc::clone(&seen);
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+        if pid != AGENT_PID {
+            return None;
+        }
+        let Ok(mut seen) = watch.try_lock() else {
+            return None;
+        };
+        let shown = shown_activity(&binding_dir);
+        let child_entry = read_json(binding_dir.join("children.json")).and_then(|value| {
+            value["live"]
+                .as_array()
+                .and_then(|live| live.first().cloned())
+        });
+        match seen.stage {
+            // Wait until prompt 1 is marked waiting + notify, then advance to
+            // prompt 2 so the next poll calls record_agy_user_wait(Asked).
+            0 => {
+                if shown.as_ref().is_some_and(|a| a["type"] == "notify")
+                    && child_entry
+                        .as_ref()
+                        .is_some_and(|c| c["status"] == "waiting")
+                {
+                    run_sqlite(
+                        &child_db,
+                        &format!(
+                            "UPDATE steps SET status = 3, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 1;
+                             INSERT INTO steps VALUES (2, 9, X'{WAITING_PAYLOAD}');"
+                        ),
+                    );
+                    seen.stage = 1;
+                }
+            }
+            // Inside record_agy_user_wait's lock for prompt 2: make
+            // prompts.json unreadable so inner latest_prompt_is returns false
+            // -> Skipped { event_id: None }.
+            1 => {
+                fs::set_permissions(&prompts_path, fs::Permissions::from_mode(0o000)).unwrap();
+                seen.blocked_write = true;
+                seen.stage = 2;
+            }
+            // Top of next poll (before outer latest_prompt_is): restore
+            // prompts.json and approve prompt 2.
+            2 => {
+                fs::set_permissions(&prompts_path, fs::Permissions::from_mode(0o600)).unwrap();
+                run_sqlite(
+                    &child_db,
+                    &format!(
+                        "UPDATE steps SET status = 2, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 2;"
+                    ),
+                );
+                seen.polls = 0;
+                seen.stage = 3;
+            }
+            // Both notify and child mark must clear back to thinking/running.
+            3 => {
+                seen.polls += 1;
+                let activity_thinking = shown.as_ref().is_some_and(|a| a["type"] == "thinking");
+                let child_running = child_entry
+                    .as_ref()
+                    .is_some_and(|c| c["status"] == "running" && c["last_event"] == "tool");
+                if activity_thinking && child_running {
+                    seen.cleared = true;
+                    run_sqlite(&child_db, "UPDATE steps SET status = 3 WHERE idx = 2;");
+                    run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                    run_sqlite(
+                        &summaries,
+                        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+                    );
+                    seen.stage = 4;
+                } else if seen.polls >= 20 {
+                    run_sqlite(&child_db, "UPDATE steps SET status = 3 WHERE idx = 2;");
+                    run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                    run_sqlite(
+                        &summaries,
+                        "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+                    );
+                    seen.stage = 4;
+                }
+            }
+            _ => {}
+        }
+        None
+    }));
+    let followed = follow_applying_hooks(&setup, &clock, &req, &hooks);
+    *setup.processes.on_read.lock().unwrap() = None;
+    let _ = fs::set_permissions(&restore_prompts, fs::Permissions::from_mode(0o600));
+    let seen = seen.lock().unwrap();
+    assert!(seen.blocked_write);
+    assert!(
+        seen.cleared,
+        "notify stayed stuck after Skipped(event_id: None) cleared self.ours"
+    );
+    assert_eq!(recorded(&followed), "applied");
+}
+
 #[test]
 fn agy_hook_outcome_reports_observation_kind() {
     let setup = Setup::new();

@@ -42,18 +42,17 @@ pub(super) fn follow_through(
         }
     };
     thread::scope(|scope| {
-        scope.spawn(|| {
-            let _ = sent.send(follow_turn(
-                request,
-                &setup.env,
-                &setup.ports(),
-                poll,
-                &mut recorded,
-            ));
+        let recorded = &mut recorded;
+        scope.spawn(move || {
+            let ports = setup.ports();
+            let _ = sent.send(follow_turn(request, &setup.env, &ports, poll, recorded));
         });
         match received.recv_timeout(Duration::from_secs(5)) {
             Ok(result) => result.expect("the follower runs"),
-            Err(_) => {
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the follower thread panicked");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 setup.processes.set(AGENT_PID, ProcessRead::Gone);
                 let _ = received.recv();
                 panic!("the follower did not finish within 5 s");

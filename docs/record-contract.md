@@ -267,18 +267,20 @@ An `agy` turn the user stops with Esc (or `SIGINT` in print mode) runs no `Stop`
 1.5.16. On macOS, where its lead `PreInvocation(invocationNum: 0)` prompt hook proved its host,
 the turn follower polls `agy`'s local SQLite status databases (`conversation_summaries.db` and,
 when `initialNumSteps` is present, `conversations/<id>.db`) and records a lead `user_interrupt`
-with `source_event` `agy_status` and an activity clear once either a step at or after
-`initialNumSteps` is canceled/interrupted with no active step or active summary row, or the
-summary row goes from working to idle; it obeys the same latest-prompt, open-turn and monotonic
-stamping rules as Claude's follower, treating a newer uncleared `agy` `thinking` activity after a
-blocked `Stop` as reopening the turn. See
+with `source_event` `agy_status` and an activity clear once two consecutive readings show either a
+step at or after `initialNumSteps` canceled/interrupted with no active step or active summary row,
+or the lead summary row gone from working to idle with no counted sub-agent still running or
+waiting in `agy`'s databases (settling any child waiting marks it wrote before exiting). It obeys
+the same latest-prompt, open-turn and monotonic stamping rules as Claude's follower, treating a
+newer uncleared `agy` `thinking` or `notify` activity after a blocked `Stop` as reopening the turn.
+See
 [Accepted limitations](accepted-limitations.md#an-agy-turn-stopped-with-esc-is-recorded-only-from-its-status-databases).
 The same follower writes the lead's activity, with no observation, while a step of the turn waits on
 the user: as of `agy` 1.5.25 a command permission prompt runs no hook, and the step reads
 `CORTEX_STEP_STATUS_WAITING` with a `requested_interaction` in its `step_payload`. It writes one
 `notify` for each waiting step, stamped at the monotonic time taken before it read the database, so a
 hook that ran after the read orders after it; it writes none while a `notify` it did not write stands
-uncleared, such as an `ask_question` hook's. When the step runs again it writes `thinking`, stamped
+uncleared, such as an `ask_question` hook's. When the step no longer waits it writes `thinking`, stamped
 just after its own `notify` and only while that `notify` stands and no sub-agent marked waiting
 since holds it, so every hook observed after the `notify` keeps its place. It writes only
 while the prompt it follows is the lead's latest prompt and no end of the turn was recorded after

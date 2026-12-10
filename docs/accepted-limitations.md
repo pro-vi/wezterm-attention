@@ -794,11 +794,13 @@ either a step at or after `initialNumSteps` that carries
 `CORTEX_STEP_STATUS_CANCELED` (`6`) or `CORTEX_STEP_STATUS_INTERRUPTED` (`12`)
 with no active step running and no active summary row, or
 `conversation_summaries.db` gone from working (`RUNNING`/`BUSY`/`CANCELING` or
-`not_fully_idle != 0`) to idle (`CASCADE_RUN_STATUS_IDLE`, `not_fully_idle = 0`).
+`not_fully_idle != 0`) to idle (`CASCADE_RUN_STATUS_IDLE`, `not_fully_idle = 0`)
+with no counted sub-agent still running or waiting in `agy`'s databases.
 One reading alone ends nothing: in live runs of `agy` 1.5.25 and 1.5.27 a
 running turn's tab was once cleared early, and which reading did it was not
 logged. So the tab clears about a second later after Esc than one reading would
-clear it.
+clear it. Before recording a turn end, the follower clears any sub-agent
+`waiting` mark it wrote whose step no longer waits.
 
 What it cannot do, and what else rests on `agy` 1.5.16's private on-disk files:
 
@@ -857,12 +859,19 @@ marks the lead `notify`,
 once for each waiting step, unless a `notify` it did not write already
 stands, such as one an `ask_question` hook wrote. Within about a second of an
 approval it marks `thinking` again, if its own `notify` still stands and no
-sub-agent marked waiting since holds it. A refusal ends the turn and the
-follower clears the tab as it does after Esc.
+sub-agent marked waiting since holds it. A refusal ends the turn and, once
+counted sub-agents are also idle, the follower clears the tab as it does after
+Esc (settling any waiting mark it wrote for a denied sub-agent before exiting).
 
 A sub-agent's prompt is the same step in the sub-agent's own
 `conversations/<agent_id>.db`; the lead's database shows nothing of it, and
-the lead reads idle with `not_fully_idle = 1` (`agy` 1.5.25, 2026-12-07). While
+the lead reads idle with `not_fully_idle = 1` (`agy` 1.5.25, 2026-12-07;
+confirmed in live `agy` 1.5.27 runs on 2026-12-09 and 2026-12-10: approving
+with `Ctrl+K` moves the sub-agent's step from `9` to `2` and drops field 56;
+denying via `Alt+J` → `2. No, deny` moves the step to `7`, drops field 56, and
+settles both summaries to `IDLE` / `not_fully_idle = 0` with no child `Stop`
+hook; pressing Esc on the lead cancels only the lead's generating step while
+`agy` keeps `not_fully_idle = 1` and the sub-agent running or waiting). While
 the lead's turn runs, the follower also reads the database of each sub-agent
 the binding's child set counts, every step of it, since it does not know where
 the sub-agent's turn began. A waiting step marks that child `waiting` in
@@ -884,10 +893,13 @@ What it cannot do:
   prompt waiting, marks the child again and writes a new `notify`, so a person
   who typed a new prompt to the lead while a sub-agent's prompt stayed open is
   called again for it.
-- **A sub-agent's approval was not seen live.** As of `agy` 1.5.25, approving
-  a lead's prompt sets its step running and drops its `requested_interaction`
-  (field 56); the follower reads a sub-agent's step the same way, but that
-  change in a sub-agent's database was not observed.
+- **A counted sub-agent whose summary row stays `RUNNING` keeps an idle lead
+  open.** When the lead reads idle, the follower checks each counted sub-agent
+  via its open waiting steps and `conversation_summaries.db` (falling back to
+  steps only when the summary row is absent, and never holding the turn open on
+  an unreadable child database or invalid `children.json`). If `agy` ever left
+  a counted sub-agent's summary row `RUNNING` permanently with no steps, the
+  tab would stay `thinking` until the next prompt or until `agy` exited.
 - **A child's own hook can race the follower's mark.** The follower stamps a
   mark at the time it took before reading the sub-agent's database, so a hook
   of that sub-agent stamped earlier but written later is ignored as older: a

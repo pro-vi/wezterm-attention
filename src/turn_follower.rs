@@ -408,9 +408,10 @@ impl UserWaits {
 }
 
 /// Read each counted sub-agent's database beside `summaries_db`. When
-/// `check_liveness` is true, reads full status so a sub-agent that still runs,
-/// waits, or transiently fails to read keeps an idle lead turn open; otherwise
-/// reads only waiting steps.
+/// `check_liveness` is true, reads child status so a sub-agent that still runs
+/// or waits keeps an idle lead turn open, without letting an unreadable
+/// secondary child database or invalid child set hold the turn open forever;
+/// otherwise reads only waiting steps.
 fn read_agy_children(
     root: &Path,
     request: &FollowRequest,
@@ -435,7 +436,7 @@ fn read_agy_children(
                 // An agy sub-agent's agent id is its conversation id.
                 let db = agy_status::conversation_db(summaries_db, &child);
                 if check_liveness {
-                    match agy_status::read_status(summaries_db, db.as_deref(), &child, 0) {
+                    match agy_status::read_child_status(summaries_db, db.as_deref(), &child) {
                         agy_status::Reading::Waiting { step } => {
                             alive = true;
                             states.insert(child, Ok(Some(step)));
@@ -443,13 +444,6 @@ fn read_agy_children(
                         agy_status::Reading::Working => {
                             alive = true;
                             states.insert(child, Ok(None));
-                        }
-                        agy_status::Reading::Unreadable(
-                            reason @ (agy_status::Unreadable::ReadFailed
-                            | agy_status::Unreadable::UnknownStatus),
-                        ) => {
-                            alive = true;
-                            states.insert(child, Err(reason));
                         }
                         agy_status::Reading::Unreadable(reason) => {
                             states.insert(child, Err(reason));
@@ -467,10 +461,10 @@ fn read_agy_children(
             (alive, states)
         }
         // A set that cannot be read says nothing of the children this follower
-        // marked: each keeps its mark, and an idle lead turn waits for a
-        // readable set.
+        // marked: each keeps its mark, without holding an idle lead turn open
+        // indefinitely on a corrupt or unreadable children.json.
         None => (
-            check_liveness,
+            false,
             marked_children
                 .keys()
                 .map(|child| (child.clone(), Err(agy_status::Unreadable::ReadFailed)))

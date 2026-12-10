@@ -2293,7 +2293,7 @@ fn apply_activity(
                         draft,
                         observation,
                         latest_prompt(&resolved.root, &identity).as_ref(),
-                        agy_thinking_order(snapshot.provider, existing.as_ref(), clear.as_ref()),
+                        agy_active_order(snapshot.provider, existing.as_ref(), clear.as_ref()),
                     )
                 })
             });
@@ -5092,8 +5092,10 @@ fn agy_stop_superseded_by_ownership(
 /// For `agy`, a Stop-hook continuation or wakeup (`PreInvocation` or
 /// non-terminal `Stop(fullyIdle: false)`) reopens `thinking` in `activity.json`
 /// without writing a lifecycle observation. Returns that activity's monotonic
-/// order when `activity` is an uncleared `agy` `thinking` record.
-fn agy_thinking_order<'a>(
+/// order when `activity` is an uncleared `agy` `thinking` or `notify` record.
+/// Callers compare strictly against the prior `Stop` (or `>= invocation_stamp`
+/// for interrupts), so an error `Stop`'s own `notify` never matches.
+fn agy_active_order<'a>(
     provider: Provider,
     activity: Option<&'a Value>,
     clear: Option<&Value>,
@@ -5102,7 +5104,10 @@ fn agy_thinking_order<'a>(
         return None;
     }
     let record = activity?;
-    if record["type"] != "thinking" || record["source"] != "agy" || !uncleared(record, clear) {
+    if !matches!(record["type"].as_str(), Some("thinking" | "notify"))
+        || record["source"] != "agy"
+        || !uncleared(record, clear)
+    {
         return None;
     }
     record["observed_mono_ns"].as_str()
@@ -5116,7 +5121,7 @@ fn agy_continued_at(root: &Path, identity: &RecordIdentity, provider: Provider) 
     let clear = read_record_at(root, "activity_clear", identity)
         .ok()
         .flatten();
-    agy_thinking_order(provider, activity.as_ref(), clear.as_ref()).map(str::to_owned)
+    agy_active_order(provider, activity.as_ref(), clear.as_ref()).map(str::to_owned)
 }
 
 /// Record that the user stopped the prompt-followed lead turn `turn` follows
@@ -5215,21 +5220,16 @@ pub(crate) fn record_prompt_turn_interrupt(
                     && invocation_stamp > last.observed_mono_ns.as_str()
                 {
                     let standing = read_record_at(root, "activity", &identity)?;
-                    let active_type = standing.as_ref().is_some_and(|record| {
+                    let clear = if standing.as_ref().is_some_and(|record| {
                         matches!(record["type"].as_str(), Some("thinking" | "notify"))
                             && record["source"] == "agy"
-                    });
-                    let clear = if active_type {
+                    }) {
                         read_record_at(root, "activity_clear", &identity)?
                     } else {
                         None
                     };
-                    let resumed = active_type
-                        && standing
-                            .as_ref()
-                            .filter(|record| uncleared(record, clear.as_ref()))
-                            .and_then(|record| record["observed_mono_ns"].as_str())
-                            .is_some_and(|order| order >= invocation_stamp);
+                    let resumed = agy_active_order(provider, standing.as_ref(), clear.as_ref())
+                        .is_some_and(|order| order >= invocation_stamp);
                     activity = Some(standing);
                     resumed
                 } else {

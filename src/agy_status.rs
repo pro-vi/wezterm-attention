@@ -550,6 +550,20 @@ pub fn read_status(
     platform::read_status(summaries_db, conv_db, conversation_id, initial_step_count)
 }
 
+/// Read a counted sub-agent's status when the lead reads idle. Unlike a lead
+/// turn, the follower has no `initialNumSteps` for a sub-agent, so an old
+/// historical step left `PENDING` or `QUEUED` must not override a settled
+/// `CASCADE_RUN_STATUS_IDLE` (`not_fully_idle = 0`) summary row: an open
+/// waiting step with a `requested_interaction` wins, otherwise the summary row
+/// decides when present and `conv_db` steps are consulted when it is absent.
+pub fn read_child_status(
+    summaries_db: &Path,
+    conv_db: Option<&Path>,
+    conversation_id: &str,
+) -> Reading {
+    platform::read_child_status(summaries_db, conv_db, conversation_id)
+}
+
 /// The first step in `conv_db`, from step 0, that waits on the user as
 /// [`Reading::Waiting`] names one. A sub-agent's turn starts at a step the
 /// lead's follower does not know, so no `initialNumSteps` bounds the read. As
@@ -1110,6 +1124,29 @@ mod platform {
             | Reading::Unreadable(_)) => reading,
         }
     }
+
+    pub(super) fn read_child_status(
+        summaries_db: &Path,
+        conv_db: Option<&Path>,
+        conversation_id: &str,
+    ) -> Reading {
+        if let Some(path) = conv_db
+            && let Ok(Some(step)) = first_waiting_step(path)
+        {
+            return Reading::Waiting { step };
+        }
+        match read_summary(summaries_db, conversation_id) {
+            Reading::Absent => match conv_db {
+                Some(path) => read_conv_steps(path, 0),
+                None => Reading::Absent,
+            },
+            reading @ (Reading::Working
+            | Reading::Waiting { .. }
+            | Reading::Idle
+            | Reading::Canceled
+            | Reading::Unreadable(_)) => reading,
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1123,6 +1160,14 @@ mod platform {
         _conv_db: Option<&Path>,
         _conversation_id: &str,
         _initial_step_count: i64,
+    ) -> Reading {
+        Reading::Unreadable(Unreadable::PlatformUnsupported)
+    }
+
+    pub(super) fn read_child_status(
+        _summaries_db: &Path,
+        _conv_db: Option<&Path>,
+        _conversation_id: &str,
     ) -> Reading {
         Reading::Unreadable(Unreadable::PlatformUnsupported)
     }

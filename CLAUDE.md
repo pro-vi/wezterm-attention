@@ -24,7 +24,10 @@ promising an install: the installed command can come from another worktree.
    `## X.Y.Z — YYYY-MM-DD`. The version changes in no other commit, because a
    build between releases reports the last release's version.
 3. Run `sh tests/gate.sh` on that exact commit, at normal load: a one-minute
-   load average under about 12. At load 203 two shell timing specs failed in
+   load average under about 12. From an agent terminal that holds a controlling
+   `/dev/tty`, run `sh tests/gate.sh` detached from the tty (for example with
+   `stdin=DEVNULL` in a new session), or `tests/shell/zsh_integration_spec.sh`
+   can hang waiting on `/dev/tty`. At load 203 two shell timing specs failed in
    the 1.0.0 gate run, and a rerun at normal load passed. Load can also rise
    during a run: the 1.15.1 gate started at 11.8, reached 44, and failed only
    the hook-latency comparison (`sequential_p95_within_2x` from
