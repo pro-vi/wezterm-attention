@@ -1930,10 +1930,20 @@ fn known_child_wait(
     binding_id: &str,
     waits: impl FnOnce(&ChildPresenceSet, Option<EndMark<'_>>) -> bool,
 ) -> Option<bool> {
-    let identity = resolved.binding(binding_id);
-    let value = match read_record_typed_at(&resolved.root, "child_presence_set", &identity) {
+    read_child_set(&resolved.root, &resolved.binding(binding_id), waits)
+}
+
+/// What `read` says of the child set of the binding `identity` names, counted
+/// under the binding's end; the default when the binding has no set, and
+/// `None` when the set, the binding or its end cannot be read.
+fn read_child_set<T: Default>(
+    root: &Path,
+    identity: &RecordIdentity,
+    read: impl FnOnce(&ChildPresenceSet, Option<EndMark<'_>>) -> T,
+) -> Option<T> {
+    let value = match read_record_typed_at(root, "child_presence_set", identity) {
         RecordRead::Present(value) => value,
-        RecordRead::Missing => return Some(false),
+        RecordRead::Missing => return Some(T::default()),
         RecordRead::Unavailable(_) | RecordRead::Invalid(_) | RecordRead::Unsupported(_) => {
             return None;
         }
@@ -1942,15 +1952,33 @@ fn known_child_wait(
         return None;
     };
     let (Ok(Some(binding)), Ok(end)) = (
-        read_record_at(&resolved.root, "binding", &identity),
-        read_record_at(&resolved.root, "binding_end", &identity),
+        read_record_at(root, "binding", identity),
+        read_record_at(root, "binding_end", identity),
     ) else {
         return None;
     };
     if binding["provider"].as_str() != Some(set.provider.as_str()) {
         return None;
     }
-    Some(waits(&set, EndMark::of(end.as_ref(), &binding)))
+    Some(read(&set, EndMark::of(end.as_ref(), &binding)))
+}
+
+/// The agent ids of the sub-agents the child set of `binding_id` counts now,
+/// read without locks, for a turn follower to look in on; `None` when the set
+/// cannot be read.
+pub(crate) fn counted_child_ids(
+    root: &Path,
+    address: &PaneAddress,
+    launch_id: &str,
+    binding_id: &str,
+) -> Option<Vec<String>> {
+    let identity = RecordIdentity::binding(address, launch_id, binding_id);
+    read_child_set(root, &identity, |set, end| {
+        set.counted(end)
+            .iter()
+            .map(|child| child.agent_id.clone())
+            .collect()
+    })
 }
 
 /// A record of the binding's that a hook is about to replace, as it found it.
@@ -4138,15 +4166,15 @@ fn apply_provider_event_inner(
 }
 
 /// Start the follower of a lead turn, for an end its provider runs no hook
-/// for, and on Agy also for a step waiting on the user (see
-/// [`crate::turn_follower`]). As of Codex 0.162.0 a turn that ends on
+/// for, and on Agy also for a step of the lead or of a sub-agent waiting on
+/// the user (see [`crate::turn_follower`]). As of Codex 0.162.0 a turn that ends on
 /// a model error runs no hook, and only the session rollout says it ended; the
 /// follower reads it from where the rollout stands now. As of Claude Code
 /// 2.1.300 a turn the user stops with Esc runs no hook, and the host's status
 /// file shows it. As of `agy` 1.5.16 a turn the user stops with Esc runs no
 /// `Stop` hook, and its local SQLite status databases show it; as of `agy`
-/// 1.5.25 so do they a step held at a command permission prompt, which runs no
-/// hook either. A follower needs
+/// 1.5.25 so do they a step, the lead's or a sub-agent's, held at a command
+/// permission prompt, which runs no hook either. A follower needs
 /// the hook's proof of its host, because it lives no longer than that process.
 ///
 /// A lead Codex prompt starts one, which waits for a follower that holds the
@@ -5095,7 +5123,8 @@ fn agy_continued_at(root: &Path, identity: &RecordIdentity, provider: Provider) 
 /// (Claude Code or Antigravity CLI), from `event`, and clear the activity.
 /// Both providers run no hook on Esc (as of Claude Code 2.1.300 and `agy`
 /// 1.5.16); the follower observed the provider's own status store transition
-/// away from working (see [`crate::claude_status`] and [`crate::agy_status`]).
+/// away from working, an Agy follower on two readings in a row (see
+/// [`crate::claude_status`] and [`crate::agy_status`]).
 /// It holds the scope and the host it was handed and checks both again under
 /// the launch and claim locks, as `apply_activity` takes them.
 ///
@@ -5237,37 +5266,53 @@ pub(crate) fn record_prompt_turn_interrupt(
     Ok(mutation.result)
 }
 
-/// What an `agy` turn follower read about a lead step that waits on the user.
+/// What an `agy` turn follower read about the steps that wait on the user, the
+/// lead's and its sub-agents'.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AgyUserWait<'a> {
-    /// A step waits on the user. `observation` is the monotonic time read
-    /// before the status database was, and `ours` the notify this follower
-    /// wrote for an earlier step, if it did.
+    /// A step waits on the user: the lead's, or the sub-agent `child`'s.
+    /// `observation` is the monotonic time read before the status database
+    /// was, and `ours` the notify this follower wrote for an earlier wait, if
+    /// it did.
     Asked {
         observation: &'a str,
         ours: Option<&'a str>,
+        child: Option<&'a str>,
     },
-    /// The step that waited runs again; `ours` is the notify this follower
-    /// wrote for it.
+    /// The sub-agent `child`, which this follower marked waiting at `marked`,
+    /// no longer waits.
+    ChildResumed { child: &'a str, marked: &'a str },
+    /// Nothing this follower read waits any longer; `ours` is the notify it
+    /// wrote for what waited.
     Resumed { ours: &'a str },
 }
 
-/// Show that the `agy` lead turn `turn` waits on the user, or that it runs
-/// again. As of `agy` 1.5.25 a command permission prompt runs no hook, so the
-/// turn follower reads both from the conversation's status database; this is
-/// not a hook's write, and it checks the scope and host it was handed again
-/// under the launch and claim locks.
+/// Show that the `agy` lead turn `turn`, or a sub-agent of its binding, waits
+/// on the user, or that nothing does any longer. As of `agy` 1.5.25 a command
+/// permission prompt runs no hook, in a lead or in a sub-agent, so the turn
+/// follower reads both from the conversations' status databases; this is not
+/// a hook's write, and it checks the scope and host it was handed again under
+/// the launch and claim locks.
 ///
 /// [`AgyUserWait::Asked`] writes a `notify`, ordered at its `observation`, so
 /// a hook that ran after the read orders after it. It writes none while a
 /// `notify` other than `ours` stands uncleared, such as an `ask_question`
-/// hook's, and then reports that notify's event id. [`AgyUserWait::Resumed`]
-/// writes `thinking` only over the notify `ours` names, and not while a
-/// sub-agent waiting at `ask_question` holds it; it orders just after that
-/// notify, so every hook observed after the notify keeps its place whichever
-/// commits first. Nothing is written once the lead's latest prompt is
-/// another or once an end of the turn was recorded after its invocation
-/// began, and a lifecycle snapshot that cannot be read fails the write.
+/// hook's, and then reports that notify's event id. For a sub-agent it also
+/// marks the child `waiting` at `observation`, as a Claude or Codex child's
+/// `PermissionRequest` does, which holds the notify against the lead's tool
+/// calls; it writes nothing when the child set does not take the mark (the
+/// child has a later event, or is no longer counted) or the notify is
+/// covered, so the follower asks again at its next reading.
+/// [`AgyUserWait::ChildResumed`] sets the child `running` again, ordered just
+/// after the mark, so the child set ignores it once any event of the child
+/// observed since has changed the entry, whichever commits first.
+/// [`AgyUserWait::Resumed`] writes `thinking` only over the notify `ours`
+/// names, and not while a sub-agent marked waiting since then holds it; it
+/// orders just after that notify, so every hook observed after the notify
+/// keeps its place whichever commits first. Nothing is written once the
+/// lead's latest prompt is another or once an end of the turn was recorded
+/// after its invocation began, and a lifecycle snapshot that cannot be read
+/// fails the write.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_agy_user_wait(
     root: &Path,
@@ -5297,11 +5342,15 @@ pub(crate) fn record_agy_user_wait(
             if let Some(refused) = follower_refusal(&resolved, &binding_id, host, ports) {
                 return Ok(refused);
             }
-            let skipped = |event_id: Option<&str>| {
-                let mut result = LifecycleResult::new(Disposition::Skipped);
+            let reporting = |disposition, event_id: Option<&str>, replacements| {
+                let mut result = LifecycleResult::new(disposition);
                 result.event_id = event_id.map(str::to_owned);
-                Ok(CommitPlan::reporting(Mutation::plain(result)))
+                Ok(CommitPlan {
+                    replacements,
+                    ..CommitPlan::reporting(Mutation::plain(result))
+                })
             };
+            let skipped = |event_id| reporting(Disposition::Skipped, event_id, Vec::new());
             if !latest_prompt_is(root, address, launch_id, &binding_id, turn) {
                 return skipped(None);
             }
@@ -5320,12 +5369,72 @@ pub(crate) fn record_agy_user_wait(
             let standing_notify = existing.as_ref().filter(|activity| {
                 activity["type"] == "notify" && uncleared(activity, clear.as_ref())
             });
+            let mut replacements = Vec::new();
+            let mut mark_child = |transition: ChildTransition<'_>| {
+                let binding =
+                    followed_binding(root, address, launch_id, &binding_id).ok_or_else(|| {
+                        AttentionError::new(
+                            DiagnosticCode::ClaimStale,
+                            "the followed turn's binding is no longer current",
+                        )
+                    })?;
+                plan_children_transitions(
+                    &resolved,
+                    &event,
+                    ChildTarget {
+                        binding_id: &binding_id,
+                        binding: &binding,
+                        binding_end: None,
+                    },
+                    &written_at,
+                    &[transition],
+                    &mut replacements,
+                )
+            };
             let observation = match wait {
-                AgyUserWait::Asked { observation, ours } => {
+                AgyUserWait::ChildResumed { child, marked } => {
+                    // Just after the mark: a child event observed since then
+                    // orders after it, so the set ignores this one.
+                    let Some(order) = just_after(iter::once(marked)) else {
+                        return skipped(None);
+                    };
+                    let result = mark_child(ChildTransition::Tool {
+                        agent_id: child,
+                        agent_type: None,
+                        order: &order,
+                    })?;
+                    return Ok(CommitPlan {
+                        replacements,
+                        ..CommitPlan::reporting(Mutation::plain(result))
+                    });
+                }
+                AgyUserWait::Asked {
+                    observation,
+                    ours,
+                    child,
+                } => {
+                    // No agent type: a child that stopped since the read is
+                    // not counted again.
+                    if let Some(child) = child
+                        && mark_child(ChildTransition::Permission {
+                            agent_id: child,
+                            agent_type: None,
+                            order: observation,
+                        })?
+                        .disposition
+                            != Disposition::Applied
+                    {
+                        return reporting(Disposition::Ignored, None, Vec::new());
+                    }
                     if let Some(notify) = standing_notify
                         && notify["event_id"].as_str() != ours
                     {
-                        return skipped(notify["event_id"].as_str());
+                        // The child's mark holds the notify that stands.
+                        return reporting(
+                            Disposition::Skipped,
+                            notify["event_id"].as_str(),
+                            replacements,
+                        );
                     }
                     observation.to_owned()
                 }
@@ -5366,11 +5475,15 @@ pub(crate) fn record_agy_user_wait(
                 &observation,
                 &written_at,
             );
+            if !accepted(&result) {
+                // Covered, as by a newer activity or a clear: the follower asks
+                // again, the child's mark with it.
+                return Ok(CommitPlan::reporting(Mutation::plain(result)));
+            }
+            replacements
+                .extend(written.map(|record| Replacement::always(activity_path.clone(), record)));
             Ok(CommitPlan {
-                replacements: written
-                    .map(|record| Replacement::always(activity_path.clone(), record))
-                    .into_iter()
-                    .collect(),
+                replacements,
                 ..CommitPlan::reporting(Mutation::plain(result))
             })
         },

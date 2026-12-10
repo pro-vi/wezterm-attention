@@ -286,9 +286,9 @@ impl ProviderEvent {
     }
 
     /// The end of an `agy` lead turn the user stopped with Esc, which as of
-    /// `agy` 1.5.16 runs no `Stop` hook: the conversation's local status
-    /// databases went from working to idle or recorded a canceled step for the
-    /// current turn. Clears the activity, as a Codex `Interrupt` or Claude
+    /// `agy` 1.5.16 runs no `Stop` hook: two readings in a row of the
+    /// conversation's local status databases showed it idle after working, or
+    /// a canceled step of the current turn. Clears the activity, as a Codex `Interrupt` or Claude
     /// status interrupt clears it.
     pub fn agy_turn_interrupt(session_id: &str) -> Self {
         Self::turn_interrupt(
@@ -299,10 +299,11 @@ impl ProviderEvent {
         )
     }
 
-    /// The activity an `agy` lead turn shows while one of its steps waits on
-    /// the user (`notify`) and once that step runs again (`thinking`), as the
-    /// turn follower reads them. It carries no observation, so a prompt read
-    /// this way is no request event.
+    /// The activity an `agy` lead turn shows while one of its steps, or a
+    /// sub-agent's, waits on the user (`notify`) and once nothing waits any
+    /// longer (`thinking`), as the turn follower reads them; it also carries
+    /// the follower's marks of a sub-agent in the child set. It carries no
+    /// observation, so a prompt read this way is no request event.
     pub fn agy_user_wait(session_id: &str, waiting: bool) -> Self {
         Self {
             source_event: crate::agy_status::AGY_STATUS.to_owned(),

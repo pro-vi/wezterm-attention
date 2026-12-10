@@ -12,10 +12,10 @@
 //!    messages/*.json`, written before child `SessionStart` fires; hook stdin
 //!    omits parent/root conversation ids).
 //! 4. Whether an open lead turn was stopped with Esc, which runs no `Stop` hook,
-//!    and, as of `agy` 1.5.25, whether one of its steps waits on the user at a
-//!    command permission prompt, which runs no hook either
-//!    (`conversation_summaries.db` and `conversations/<id>.db`, polled by the
-//!    turn follower).
+//!    and, as of `agy` 1.5.25, whether one of its steps, or a step of one of
+//!    its sub-agents, waits on the user at a command permission prompt, which
+//!    runs no hook either (`conversation_summaries.db`, and the lead's and each
+//!    sub-agent's `conversations/<id>.db`, polled by the turn follower).
 //!
 //! All of these files are `agy`'s own, private and undocumented, and treated as
 //! untrusted. This module is the only code that knows their paths, schemas, and
@@ -35,7 +35,8 @@ use crate::records::read_bounded;
 
 /// The `source_event` of what the turn follower reads from `agy`'s status
 /// databases: a turn end (see [`crate::turn_follower::FOLLOWER_SOURCES`]), and
-/// the activity of a lead step waiting on the user.
+/// the activity and sub-agent marks of a step, the lead's or a sub-agent's,
+/// waiting on the user.
 pub const AGY_STATUS: &str = "agy_status";
 
 /// Upper bound on bytes read from the start of `transcript.jsonl` to test
@@ -162,10 +163,19 @@ pub fn status_db_paths(
 ) -> Option<(PathBuf, Option<PathBuf>)> {
     let dir = app_data_dir(transcript_path, home)?;
     let summaries = dir.join("conversation_summaries.db");
-    let conv = conversation_id
-        .filter(|id| valid_conversation_segment(id))
-        .map(|id| dir.join("conversations").join(format!("{id}.db")));
+    let conv = conversation_id.and_then(|id| conversation_db(&summaries, id));
     Some((summaries, conv))
+}
+
+/// `conversations/<conversation_id>.db` beside `summaries_db`, when
+/// `conversation_id` is a safe path segment: as of `agy` 1.5.25 a sub-agent's
+/// steps sit there beside its lead's, under its own conversation id.
+pub fn conversation_db(summaries_db: &Path, conversation_id: &str) -> Option<PathBuf> {
+    valid_conversation_segment(conversation_id).then(|| {
+        summaries_db
+            .with_file_name("conversations")
+            .join(format!("{conversation_id}.db"))
+    })
 }
 
 /// Open a regular file owned by the effective user without following symlinks
@@ -538,6 +548,16 @@ pub fn read_status(
     initial_step_count: i64,
 ) -> Reading {
     platform::read_status(summaries_db, conv_db, conversation_id, initial_step_count)
+}
+
+/// The first step in `conv_db`, from step 0, that waits on the user as
+/// [`Reading::Waiting`] names one. A sub-agent's turn starts at a step the
+/// lead's follower does not know, so no `initialNumSteps` bounds the read. As
+/// of `agy` 1.5.25 a lead's step stops waiting once its prompt is answered; a
+/// sub-agent's was not observed. `Ok(None)` when no step waits or the database
+/// is not there yet.
+pub fn first_waiting_step(conv_db: &Path) -> Result<Option<i64>, Unreadable> {
+    platform::first_waiting_step(conv_db)
 }
 
 #[cfg(target_os = "macos")]
@@ -1059,6 +1079,10 @@ mod platform {
         }
     }
 
+    pub(super) fn first_waiting_step(conv_db: &Path) -> Result<Option<i64>, Unreadable> {
+        with_readonly_db(conv_db, |db| waiting_step(db, 0)).map(Option::flatten)
+    }
+
     pub(super) fn read_status(
         summaries_db: &Path,
         conv_db: Option<&Path>,
@@ -1101,6 +1125,10 @@ mod platform {
         _initial_step_count: i64,
     ) -> Reading {
         Reading::Unreadable(Unreadable::PlatformUnsupported)
+    }
+
+    pub(super) fn first_waiting_step(_conv_db: &Path) -> Result<Option<i64>, Unreadable> {
+        Err(Unreadable::PlatformUnsupported)
     }
 }
 

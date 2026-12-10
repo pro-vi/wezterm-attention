@@ -279,8 +279,8 @@ the user: as of `agy` 1.5.25 a command permission prompt runs no hook, and the s
 `notify` for each waiting step, stamped at the monotonic time taken before it read the database, so a
 hook that ran after the read orders after it; it writes none while a `notify` it did not write stands
 uncleared, such as an `ask_question` hook's. When the step runs again it writes `thinking`, stamped
-just after its own `notify` and only while that `notify` stands and no sub-agent waiting at
-`ask_question` holds it, so every hook observed after the `notify` keeps its place. It writes only
+just after its own `notify` and only while that `notify` stands and no sub-agent marked waiting
+since holds it, so every hook observed after the `notify` keeps its place. It writes only
 while the prompt it follows is the lead's latest prompt and no end of the turn was recorded after
 its invocation began. See
 [Accepted limitations](accepted-limitations.md#an-agy-permission-prompt-is-seen-only-from-its-status-databases).
@@ -364,8 +364,9 @@ and `provider`, it carries a `revision` UUID replaced on every write, `written_a
   (or, on Agy, called `ask_question`) and done nothing since. `last_event` names the kind of event
   that last changed the entry: `start` (`SubagentStart`, or Agy child `SessionStart`), `tool` (a
   tool call, or Agy child `PreInvocation`, `ask_question` `PostToolUse`, or `Stop` with
-  `fullyIdle: false`) or `permission` (a permission request, or Agy child `PreToolUse` of
-  `ask_question`). `agent_type` is
+  `fullyIdle: false`, or the Agy turn follower reading the child's step running again) or
+  `permission` (a permission request, Agy child `PreToolUse` of `ask_question`, or the Agy
+  turn follower reading a step of the child waiting at its permission prompt). `agent_type` is
   the provider's name for the kind of sub-agent, and nothing decides by its value. `last_mono_ns`
   is the order of the child's latest event.
 - `parent_clear`, optional: the latest Codex parent stop, `{observed_mono_ns, event_id, removed}`,
@@ -403,7 +404,13 @@ ignored (`binding_conflict`). After that the event itself applies:
   `ask_question` clears the child back to `running` without touching lead `activity.json`, child
   `PostToolUse` of `manage_subagents` (`kill`) also removes the listed target ids atomically, and
   any other child `PostToolUse` stays observation-only; child `Stop` with `fullyIdle: true` (or
-  absent) removes the child. On the lead, `PostToolUse` of `manage_subagents` removes listed ids
+  absent) removes the child. On macOS, as of `agy` 1.5.25, the lead's turn follower marks a
+  counted child `waiting` at the time it took before reading a step of the child waiting at its
+  permission prompt, in the same write as its lead `notify` unless another `notify` stands. Once
+  the step no longer waits it sets the child `running`, stamped just after that mark and only
+  while the child's entry is still the mark; see [accepted
+  limitations](accepted-limitations.md#an-agy-permission-prompt-is-seen-only-from-its-status-databases).
+  On the lead, `PostToolUse` of `manage_subagents` removes listed ids
   (`kill`) or reconciles against an empty in-flight list (`kill_all`), and a terminal lead `Stop`
   (`fullyIdle != false`) reconciles against an empty in-flight list.
 - **The child's `SubagentStop`** removes it. A stop for a child the set does not hold changes

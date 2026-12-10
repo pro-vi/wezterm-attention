@@ -1603,13 +1603,14 @@ fn agy_turn_with_step(
 }
 
 /// A lead hook event the follower's process read asks the test to apply,
-/// at its monotonic stamp, before that read returns.
+/// at its monotonic stamp, before that read returns; the read gets back the
+/// event's disposition.
 #[cfg(target_os = "macos")]
-type HookRequest = (Value, String, std::sync::mpsc::SyncSender<()>);
+type HookRequest = (Value, String, std::sync::mpsc::SyncSender<String>);
 
 /// Run the follower to its first recorded end with `clock` in place of the
-/// setup's, applying on this thread each lead hook event that `hooks`
-/// receives while the follower waits for it. The setup's process read hook
+/// setup's, applying on this thread each hook event that `hooks` receives
+/// while the follower waits for it. The setup's process read hook
 /// runs at the top of each poll, holding no lock, and also inside each of
 /// the follower's writes, under the launch and claim locks: an event must be
 /// asked for only at the first.
@@ -1642,8 +1643,8 @@ fn follow_applying_hooks(
             if let Ok((payload, stamp, done)) = hooks.recv_timeout(Duration::from_millis(5)) {
                 let name = payload["hookEventName"].as_str().unwrap().to_owned();
                 let event = parse_provider_event("agy", &name, &payload, &env);
-                assert_eq!(apply_as(setup, &env, &event, &stamp).disposition, "applied");
-                done.send(()).unwrap();
+                let result = apply_as(setup, &env, &event, &stamp);
+                done.send(result.disposition.as_str().to_owned()).unwrap();
             }
         }
         follower.join().unwrap().expect("the follower runs")
@@ -1665,17 +1666,6 @@ fn agy_turn_follower_shows_a_permission_prompt_as_notify_and_takes_it_back_on_ap
     let setup = Setup::new();
     setup.claim();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
-    // Each reading of the monotonic clock is later than the last, as the
-    // real one is between polls.
-    struct Ticking(std::sync::atomic::AtomicU64);
-    impl Clock for Ticking {
-        fn monotonic_ns20(&self) -> wezterm_attention::protocol::Result<String> {
-            Ok(format!("{:020}", self.0.fetch_add(10, Ordering::SeqCst)))
-        }
-        fn unix_ns20(&self) -> wezterm_attention::protocol::Result<String> {
-            Ok("00000000099999999900".to_owned())
-        }
-    }
     let clock = Ticking(std::sync::atomic::AtomicU64::new(900));
     let binding_dir = setup.binding_dir("agy", LEAD);
     let root = state_root(&setup.env).unwrap();
@@ -1755,7 +1745,7 @@ fn agy_turn_follower_shows_a_permission_prompt_as_notify_and_takes_it_back_on_ap
                     hook_sender
                         .send((run_command.clone(), format!("{after_notify:020}"), done))
                         .unwrap();
-                    applied.recv().unwrap();
+                    assert_eq!(applied.recv().unwrap(), "applied");
                     assert_eq!(shown_activity(&binding_dir).unwrap()["type"], "thinking");
                     seen.stage = 2;
                 }
@@ -1917,6 +1907,287 @@ fn agy_turn_follower_leaves_a_hook_notify_standing_through_a_waiting_step() {
         "{standing:?}"
     );
     assert_eq!(recorded(&followed), "applied");
+}
+
+/// A monotonic clock each reading of which is later than the last, as the
+/// real one is between polls.
+#[cfg(target_os = "macos")]
+struct Ticking(std::sync::atomic::AtomicU64);
+
+#[cfg(target_os = "macos")]
+impl Clock for Ticking {
+    fn monotonic_ns20(&self) -> wezterm_attention::protocol::Result<String> {
+        Ok(format!("{:020}", self.0.fetch_add(10, Ordering::SeqCst)))
+    }
+    fn unix_ns20(&self) -> wezterm_attention::protocol::Result<String> {
+        Ok("00000000099999999900".to_owned())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_turn_follower_shows_a_sub_agents_permission_prompt_held_against_the_lead() {
+    use std::sync::mpsc::{channel, sync_channel};
+
+    // As of agy 1.5.25 a sub-agent's command permission prompt runs no hook
+    // either, and the lead's database shows nothing of it: only the child's
+    // own database, beside the lead's, holds the waiting step. The prompt
+    // marks the child waiting and the tab red, held against the lead's tool
+    // calls as a Claude child's PermissionRequest is. A reading that cannot
+    // read the child set, and the child's next prompt opening before the
+    // next reading, keep both; approving the last prompt takes both back.
+    const CHILD: &str = "agy-child-1";
+    let setup = Setup::new();
+    setup.claim();
+    let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+    let env = setup.naming(AGENT_PID);
+    let child_dir = link_agy_child(&setup, LEAD, CHILD, "Worker");
+    let (_, child_tx) = agy_brain_dir(&setup, CHILD);
+    let child_start = parse_provider_event(
+        "agy",
+        "SessionStart",
+        &json!({
+            "hookEventName": "SessionStart",
+            "conversationId": CHILD,
+            "transcriptPath": child_tx.to_string_lossy(),
+            "artifactDirectoryPath": child_dir,
+            "cwd": "/tmp/project",
+            "lastUserInput": ""
+        }),
+        &env,
+    );
+    assert_eq!(child_start.agent_id.as_deref(), Some(CHILD));
+    assert_eq!(
+        apply_as(&setup, &env, &child_start, "00000000000000000350").disposition,
+        "applied"
+    );
+    let child_db = conv.with_file_name(format!("{CHILD}.db"));
+    run_sqlite(
+        &child_db,
+        &format!(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER, step_payload BLOB);
+             INSERT INTO steps VALUES (0, 3, NULL), (1, 2, X'{ANSWERED_PAYLOAD}');"
+        ),
+    );
+    let clock = Ticking(std::sync::atomic::AtomicU64::new(900));
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    let (lead_dir, lead_tx) = agy_brain_dir(&setup, LEAD);
+    let lead_tool = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": LEAD,
+        "transcriptPath": lead_tx.to_string_lossy(),
+        "artifactDirectoryPath": lead_dir.to_string_lossy(),
+        "cwd": "/tmp/project",
+        "lastUserInput": "hi",
+        "toolCall": {"name": "run_command", "id": "call-lead-2"}
+    });
+    let (hook_sender, hooks) = channel::<HookRequest>();
+    #[derive(Default)]
+    struct Seen {
+        calls: usize,
+        stage: usize,
+        sightings: usize,
+        notify_id: Option<String>,
+        held: Option<String>,
+    }
+    let children_path = setup.binding_dir("agy", LEAD).join("children.json");
+    let set_mode = move |mode: u32| {
+        fs::set_permissions(&children_path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let watch = Arc::clone(&seen);
+    let child = move || {
+        let children = read_json(binding_dir.join("children.json")).unwrap();
+        let live = children["live"].as_array().unwrap();
+        assert_eq!(live.len(), 1);
+        (live[0]["status"].clone(), live[0]["last_event"].clone())
+    };
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+        if pid != AGENT_PID {
+            return None;
+        }
+        let Ok(mut seen) = watch.try_lock() else {
+            return None;
+        };
+        seen.calls += 1;
+        let shown = shown_activity(&binding_dir);
+        let shown_type = shown.as_ref().map(|activity| activity["type"].clone());
+        match seen.stage {
+            // The follower has read the lead working; the child's command
+            // stops at its prompt.
+            0 if seen.calls > 2 => {
+                run_sqlite(
+                    &child_db,
+                    &format!(
+                        "UPDATE steps SET status = 9, step_payload = X'{WAITING_PAYLOAD}' WHERE idx = 1;"
+                    ),
+                );
+                seen.stage = 1;
+            }
+            // The tab is red and the child waits. The lead calls a tool,
+            // which leaves the notify standing.
+            1 if shown_type == Some(json!("notify")) => {
+                let notify = shown.unwrap();
+                assert_eq!(notify["source"], "agy");
+                assert_eq!(child(), (json!("waiting"), json!("permission")));
+                let after = notify["observed_mono_ns"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+                    + 1;
+                let (done, applied) = sync_channel(0);
+                hook_sender
+                    .send((lead_tool.clone(), format!("{after:020}"), done))
+                    .unwrap();
+                seen.held = Some(applied.recv().unwrap());
+                assert_eq!(
+                    shown_activity(&binding_dir).unwrap()["event_id"],
+                    notify["event_id"]
+                );
+                seen.notify_id = notify["event_id"].as_str().map(str::to_owned);
+                seen.stage = 2;
+            }
+            // The notify stays one notify over several readings. Then one
+            // reading cannot read the child set.
+            2 => {
+                assert_eq!(
+                    shown
+                        .as_ref()
+                        .and_then(|activity| activity["event_id"].as_str()),
+                    seen.notify_id.as_deref()
+                );
+                seen.sightings += 1;
+                if seen.sightings == 4 {
+                    set_mode(0o000);
+                    seen.stage = 3;
+                }
+            }
+            3 => {
+                set_mode(0o600);
+                seen.sightings = 0;
+                seen.stage = 4;
+            }
+            // The child's first command is approved and its next one stops at
+            // its prompt before the next reading. The child never reads
+            // running, and the notify stands for both prompts.
+            4 | 5 => {
+                assert_eq!(
+                    shown
+                        .as_ref()
+                        .and_then(|activity| activity["event_id"].as_str()),
+                    seen.notify_id.as_deref()
+                );
+                assert_eq!(child().0, json!("waiting"));
+                seen.sightings += 1;
+                if seen.stage == 4 && seen.sightings == 3 {
+                    run_sqlite(
+                        &child_db,
+                        &format!(
+                            "UPDATE steps SET status = 3, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 1;
+                             INSERT INTO steps VALUES (2, 9, X'{WAITING_PAYLOAD}');"
+                        ),
+                    );
+                    seen.stage = 5;
+                } else if seen.stage == 5 && seen.sightings == 7 {
+                    run_sqlite(
+                        &child_db,
+                        &format!(
+                            "UPDATE steps SET status = 2, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 2;"
+                        ),
+                    );
+                    seen.stage = 6;
+                }
+            }
+            // The tab shows thinking again and the child runs. The lead's
+            // turn then ends.
+            6 if shown_type == Some(json!("thinking")) => {
+                assert_eq!(child(), (json!("running"), json!("tool")));
+                run_sqlite(&conv, "UPDATE steps SET status = 3 WHERE idx = 1;");
+                run_sqlite(
+                    &summaries,
+                    "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+                );
+                seen.stage = 7;
+            }
+            _ => {}
+        }
+        None
+    }));
+    let followed = follow_applying_hooks(&setup, &clock, &req, &hooks);
+    *setup.processes.on_read.lock().unwrap() = None;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.stage, 7, "the follower did not show each step");
+    assert_eq!(seen.held.as_deref(), Some("ignored"));
+    assert_eq!(recorded(&followed), "applied");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_turn_follower_records_no_end_from_one_idle_reading() {
+    // One idle reading does not end the turn: the follower records an end
+    // only when the next reading, a poll later, shows it too.
+    let mut setup = Setup::new();
+    setup.claim();
+    let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
+    let binding_dir = setup.binding_dir("agy", LEAD);
+    setup.clock = FixedClock {
+        monotonic: "00000000000000000900",
+        unix: "00000000099999999900",
+    };
+    let set_idle = move |idle: bool| {
+        let (step, status, busy) = if idle {
+            (3, "CASCADE_RUN_STATUS_IDLE", 0)
+        } else {
+            (2, "CASCADE_RUN_STATUS_RUNNING", 1)
+        };
+        run_sqlite(
+            &conv,
+            &format!("UPDATE steps SET status = {step} WHERE idx = 1;"),
+        );
+        run_sqlite(
+            &summaries,
+            &format!(
+                "UPDATE conversation_summaries SET status = '{status}', not_fully_idle = {busy};"
+            ),
+        );
+    };
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let watch = Arc::clone(&shown);
+    let calls = Arc::new(AtomicUsize::new(0));
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+        if pid != AGENT_PID {
+            return None;
+        }
+        let n = calls.fetch_add(1, Ordering::SeqCst);
+        watch
+            .lock()
+            .unwrap()
+            .push(shown_activity(&binding_dir).map(|activity| activity["type"].clone()));
+        match n {
+            // The follower has read the turn working. One reading finds it
+            // idle, and the next working again.
+            2 => set_idle(true),
+            3 => set_idle(false),
+            // The turn ends for good.
+            8 => set_idle(true),
+            _ => {}
+        }
+        None
+    }));
+    let followed = follow_every(&setup, &req, Duration::from_millis(5));
+    *setup.processes.on_read.lock().unwrap() = None;
+    let shown = shown.lock().unwrap();
+    assert!(
+        shown.len() > 9
+            && shown[..10]
+                .iter()
+                .all(|activity| activity == &Some(json!("thinking"))),
+        "{shown:?}"
+    );
+    assert_eq!(recorded(&followed), "applied");
+    assert!(shown_activity(&setup.binding_dir("agy", LEAD)).is_none());
 }
 
 #[test]

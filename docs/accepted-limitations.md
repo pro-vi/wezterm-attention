@@ -789,11 +789,16 @@ starts a turn follower (`attention hooks follow-turn`) that polls `agy`'s
 private SQLite databases (`conversation_summaries.db` and
 `conversations/<id>.db`, linked against the macOS SDK `libsqlite3`) once a
 second. It records a lead `user_interrupt` with `source_event` `agy_status` and
-writes an activity clear once either a step at or after `initialNumSteps`
-carries `CORTEX_STEP_STATUS_CANCELED` (`6`) or `CORTEX_STEP_STATUS_INTERRUPTED`
-(`12`) with no active step running and no active summary row, or
-`conversation_summaries.db` transitions from working (`RUNNING`/`BUSY`/`CANCELING`
-or `not_fully_idle != 0`) to idle (`CASCADE_RUN_STATUS_IDLE`, `not_fully_idle = 0`).
+writes an activity clear once two readings in a row, a second apart, show
+either a step at or after `initialNumSteps` that carries
+`CORTEX_STEP_STATUS_CANCELED` (`6`) or `CORTEX_STEP_STATUS_INTERRUPTED` (`12`)
+with no active step running and no active summary row, or
+`conversation_summaries.db` gone from working (`RUNNING`/`BUSY`/`CANCELING` or
+`not_fully_idle != 0`) to idle (`CASCADE_RUN_STATUS_IDLE`, `not_fully_idle = 0`).
+One reading alone ends nothing: in live runs of `agy` 1.5.25 and 1.5.27 a
+running turn's tab was once cleared early, and which reading did it was not
+logged. So the tab clears about a second later after Esc than one reading would
+clear it.
 
 What it cannot do, and what else rests on `agy` 1.5.16's private on-disk files:
 
@@ -852,16 +857,42 @@ marks the lead `notify`,
 once for each waiting step, unless a `notify` it did not write already
 stands, such as one an `ask_question` hook wrote. Within about a second of an
 approval it marks `thinking` again, if its own `notify` still stands and no
-sub-agent waiting at `ask_question` holds it. A refusal ends the turn and the
+sub-agent marked waiting since holds it. A refusal ends the turn and the
 follower clears the tab as it does after Esc.
+
+A sub-agent's prompt is the same step in the sub-agent's own
+`conversations/<agent_id>.db`; the lead's database shows nothing of it, and
+the lead reads idle with `not_fully_idle = 1` (`agy` 1.5.25, 2026-12-07). While
+the lead's turn runs, the follower also reads the database of each sub-agent
+the binding's child set counts, every step of it, since it does not know where
+the sub-agent's turn began. A waiting step marks that child `waiting` in
+`children.json` (`last_event` `permission`) and the lead `notify`, as a Claude
+or Codex child's permission request does, so the lead's tool calls leave the
+notify standing. When the step no longer waits, the follower sets the child
+`running` again (`last_event` `tool`), unless a hook changed the child's entry
+since, and takes back its own `notify` once nothing it read waits.
 
 What it cannot do:
 
 - **Only where the follower runs:** on macOS, for a turn whose
   `PreInvocation` hook proved its host. Elsewhere the tab stays `thinking`
   through the prompt.
-- **The lead only.** A sub-agent's prompt sits in its own conversation
-  database, which the follower does not read.
+- **Only sub-agents the child set counts, while the lead's turn is
+  followed.** A sub-agent whose hooks were never admitted is not read. A
+  sub-agent still waiting when the follower ends stays `waiting` until its own
+  next hook or the next lead turn's follower. That follower reads the same
+  prompt waiting, marks the child again and writes a new `notify`, so a person
+  who typed a new prompt to the lead while a sub-agent's prompt stayed open is
+  called again for it.
+- **A sub-agent's approval was not seen live.** As of `agy` 1.5.25, approving
+  a lead's prompt sets its step running and drops its `requested_interaction`
+  (field 56); the follower reads a sub-agent's step the same way, but that
+  change in a sub-agent's database was not observed.
+- **A child's own hook can race the follower's mark.** The follower stamps a
+  mark at the time it took before reading the sub-agent's database, so a hook
+  of that sub-agent stamped earlier but written later is ignored as older: a
+  `Stop` or a kill that removes the child then leaves it counted until the
+  lead's next `Stop` that ends the turn.
 - **No request event.** The prompt is shown as activity and recorded as no
   observation: `attention observe --for request` and `inspect`'s `requests`
   do not report it.
