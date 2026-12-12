@@ -102,7 +102,7 @@ An answer ID in `answer_observation_ids` says a person submitted an answer to th
 
 A question that no prompt answered may still have been passed over. The facet's `latest_prompt` names the lead's latest prompt, whether or not a pool holds it; like an answer, it can be a prompt typed while a Claude Code or Codex turn ran, which no pool shows. A publication ordered before it, by `observed_mono_ns` and then observation ID, was followed by a later prompt. In Codex 0.162.0's terminal UI, a typed prompt removes queued questions from the screen without answering them, so followed is not answered; `examples/follow-up.lua` treats an answered or followed question as needing no follow-up. The skip key and the end of the turn remove them from the screen too, and nothing records a skip, so a question that still waits here may no longer be on screen.
 
-`badge_acknowledgement` identifies one activity event and target that was dismissed. It does not mark every request seen, read, answered, or resolved. Facts remain available after badge acknowledgement, activity clear/expiry, and lead Stop.
+`badge_acknowledgement` identifies one activity event and target that was dismissed. It does not mark every request seen, read, answered, or resolved. Facts remain available after badge acknowledgement, activity clear/expiry, and lead Stop. It also gives `written_at_unix_ns`, the UTC time the acknowledgement was written, which can trail the user's look by a poll, a retried attempt, or for a pane on another machine the command's round trip. An acknowledgement an earlier version wrote has none, and the field is left out.
 
 ## Choose presentation independently
 

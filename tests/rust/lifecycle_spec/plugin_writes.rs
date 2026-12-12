@@ -356,12 +356,20 @@ fn a_delivery_says_whether_the_user_has_muted_the_pane() {
 fn the_plugin_acknowledges_the_activity_the_user_saw() {
     let setup = bound();
     let event_id = stopped(&setup, "00000000000000000300");
+    let wall_ns20 = || {
+        let elapsed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        format!("{:020}", elapsed.as_nanos())
+    };
+    let before = wall_ns20();
     let (code, response) = plugin(
         &setup,
         "acknowledge",
         LAUNCH,
         &["--activity-event-id", &event_id],
     );
+    let after = wall_ns20();
     assert_eq!(code, 0, "{response}");
     assert_eq!(response["command"], "plugin acknowledge");
     assert_eq!(response["result"]["disposition"], "applied");
@@ -373,6 +381,12 @@ fn the_plugin_acknowledges_the_activity_the_user_saw() {
         read_json(&directory.join("activity.json"))["target"]
     );
     assert_eq!(ack["event_id"], response["result"]["event_id"]);
+    // The UTC time the acknowledgement was written.
+    let written_at = ack["written_at_unix_ns"].as_str().unwrap();
+    assert!(
+        before.as_str() <= written_at && written_at <= after.as_str(),
+        "{before} <= {written_at} <= {after}"
+    );
     let (_, again) = plugin(
         &setup,
         "acknowledge",

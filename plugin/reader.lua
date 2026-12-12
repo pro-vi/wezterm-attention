@@ -885,6 +885,7 @@ return function(context)
         activity_event_id = acknowledgement.activity_event_id,
         event_id = acknowledgement.event_id,
         target = deep_copy(acknowledgement.target),
+        written_at_unix_ns = acknowledgement.written_at_unix_ns,
       }
     end
 

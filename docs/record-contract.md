@@ -184,7 +184,9 @@ presence set records. It supplies TTL and 30-day retention age; on the child pre
 when the set was last written and decides nothing. An activity written again with the same content
 and a `ttl_ms` while it is still shown keeps its `event_id` and `observed_mono_ns` and takes the new
 `written_at_unix_ns`, which restarts its TTL. Written again after its TTL ran out, it is a new
-activity.
+activity. An acknowledgement may carry `written_at_unix_ns`, the UTC time `attention plugin
+acknowledge` wrote it, which is no earlier than the user's look; it decides nothing. Attention
+1.19.0 and earlier, plugin or command, reject an acknowledgement that carries it.
 
 A binding-end record ends the binding event its `binding_event_id` names, and any binding it was
 observed at or after. The name is what orders an end across a reboot: the monotonic clock restarts

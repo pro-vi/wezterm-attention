@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- **`badge_acknowledgement` gives the time of the acknowledgement.** `attention plugin acknowledge` now writes `written_at_unix_ns`, the UTC time of the write, into the acknowledgement record, and `lifecycle.badge_acknowledgement` copies it in `attention inspect` and `get_attention_view`. One an earlier version wrote leaves the field out. No schema number changes.
+
+Update the plugin and the `attention` command together: 1.19.0 and earlier, plugin or command, reject an acknowledgement that carries the field. A 1.19.0 plugin still loaded in WezTerm keeps showing the mark of a pane that a newer `attention` acknowledged, until the pane's next activity, and a 1.19.0 `attention plugin acknowledge` fails on that binding with `record_invalid`.
+
 ### Changed
 
 - **Focusing a pane read from another machine through `remote_domains` now acknowledges it there.** Before, its `stop` or `notify` mark stayed until that machine's own GUI acknowledged it, so a pane watched only from this GUI kept its check until the agent's next turn that is not an application's. The plugin now runs `attention plugin acknowledge` on that machine through the domain's `command`, in a `call_after` callback of its own so no poll waits on the ssh, and the mark goes when the next fetch reads the acknowledgement. The command there writes it only while the activity shown is still the pane's, so a slow connection cannot clear a newer turn, and a view kept from an earlier fetch while the pane's new launch waits to be read is not acknowledged. That machine still needs `attention` 1.0.0 or later. The review and mute keys still leave such a pane alone.

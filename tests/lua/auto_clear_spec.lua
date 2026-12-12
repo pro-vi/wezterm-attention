@@ -1779,6 +1779,7 @@ local function acknowledge_in(dir, arguments)
     ack.address, ack.launch_id = address, launch_id
     ack.target = decode_json(current).target
     ack.activity_event_id, ack.event_id = event_id, next_event_id()
+    ack.written_at_unix_ns = "00000000020000000000"
     write_json_path(records_root .. "/ack.json", ack)
     disposition = "applied"
   end
@@ -6249,6 +6250,8 @@ test("question publication, tool return, and badge dismissal stay independent", 
   local dismissed = read(true)
   assert(consumer.appearance(dismissed) == "base", "badge focus and a late Pre cannot undo consumer dismissal")
   assert(dismissed.lifecycle.badge_acknowledgement.activity_event_id == samples.activity.event_id)
+  assert(dismissed.lifecycle.badge_acknowledgement.written_at_unix_ns == "00000000020000000000",
+    "the view gives the acknowledgement's write time")
   assert(#dismissed.lifecycle.requests[1].publication_observation_ids == 1, "focus is not an answer")
   assert(dismissed.address.pane_id == "9971" and dismissed.launch_id == wire.launch_id and dismissed.binding_health == "valid")
   dismissed.lifecycle.requests[1].publication_observation_ids[1] = "mutated"

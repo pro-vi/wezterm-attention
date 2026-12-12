@@ -143,6 +143,7 @@ fn always_hold_keeps_running_claude_stop_out_of_checkmark() {
         &address,
         &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"],
         activity["event_id"].as_str().unwrap(),
+        "00000000020000000000",
     )
     .unwrap();
     assert_eq!(ack.disposition, "ignored");
@@ -1819,6 +1820,7 @@ fn acknowledge(setup: &Setup, event_id: &Value) -> String {
         &address,
         &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"],
         event_id.as_str().unwrap(),
+        "00000000020000000000",
     )
     .unwrap()
     .disposition

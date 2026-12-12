@@ -843,9 +843,12 @@ fn read_pane_facts_once(
         && raw["target"] == target
         && ack_record["activity_event_id"] == raw["event_id"]
     {
-        lifecycle.badge_acknowledgement = Some(
-            serde_json::json!({"activity_event_id":ack_record["activity_event_id"],"event_id":ack_record["event_id"],"target":ack_record["target"]}),
-        );
+        let mut badge = serde_json::json!({"activity_event_id":ack_record["activity_event_id"],"event_id":ack_record["event_id"],"target":ack_record["target"]});
+        // An acknowledgement an earlier version wrote has no write time.
+        if let Some(written_at) = ack_record.get("written_at_unix_ns") {
+            badge["written_at_unix_ns"] = written_at.clone();
+        }
+        lifecycle.badge_acknowledgement = Some(badge);
     }
     let review = read_reviews(reader, &reviews_dir(root, address), scope);
     let children = match (selected, binding.record.as_ref()) {

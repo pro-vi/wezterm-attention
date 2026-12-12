@@ -1206,7 +1206,7 @@
     },
     "acknowledgement": {
       "required": ["kind", "schema", "address", "launch_id", "target", "activity_event_id", "event_id"],
-      "optional": [],
+      "optional": ["written_at_unix_ns"],
       "types": {
         "kind": "record_kind",
         "schema": "record_schema",
@@ -1214,7 +1214,8 @@
         "launch_id": "uuid",
         "target": "activity_target",
         "activity_event_id": "uuid",
-        "event_id": "uuid"
+        "event_id": "uuid",
+        "written_at_unix_ns": "unix_ns20"
       }
     },
     "absence_probe": {

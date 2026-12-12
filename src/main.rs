@@ -1401,6 +1401,7 @@ fn run_plugin(
                 scope.address(),
                 scope.launch_id(),
                 &activity_event_id,
+                &SystemClock.unix_ns20()?,
             )
         }
     }?;

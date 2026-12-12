@@ -1756,7 +1756,11 @@ fn agy_turn_follower_shows_a_permission_prompt_as_notify_and_takes_it_back_on_ap
             2 if new_notify => {
                 let id = shown_id.unwrap();
                 let ack = wezterm_attention::lifecycle::acknowledge_activity(
-                    &root, &address, &launch_id, &id,
+                    &root,
+                    &address,
+                    &launch_id,
+                    &id,
+                    "00000000020000000000",
                 )
                 .unwrap();
                 assert_eq!(ack.disposition.as_str(), "applied");
@@ -1859,6 +1863,7 @@ fn agy_turn_follower_leaves_a_hook_notify_standing_through_a_waiting_step() {
         &address,
         &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"],
         hook_notify["event_id"].as_str().unwrap(),
+        "00000000020000000000",
     )
     .unwrap();
     assert_eq!(ack.disposition.as_str(), "applied");
@@ -2523,6 +2528,7 @@ fn agy_turn_follower_leaves_a_hook_notify_standing_through_a_sub_agents_wait() {
         &address,
         &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"],
         &hook_notify_id,
+        "00000000020000000000",
     )
     .unwrap();
     assert_eq!(ack.disposition.as_str(), "applied");
@@ -5335,6 +5341,7 @@ fn agy_quiet_continuation_wakeup_and_unseen_stop_with_checks_json() {
         &address,
         &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"],
         &human_stop_id,
+        "00000000020000000000",
     )
     .unwrap();
     assert_eq!(ack.disposition.as_str(), "applied");

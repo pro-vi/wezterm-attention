@@ -92,7 +92,8 @@ fn inspect_is_scoped_read_only_and_keeps_raw_activity_after_acknowledgement() {
     let dir = setup.binding_dir("claude", "facts");
     let activity: Value =
         serde_json::from_slice(&fs::read(dir.join("activity.json")).unwrap()).unwrap();
-    atomic_replace(&dir.join("ack.json"),&json!({"kind":"acknowledgement","schema":3,"address":activity["address"],"launch_id":activity["launch_id"],"target":activity["target"],"activity_event_id":activity["event_id"],"event_id":Uuid::new_v4().to_string()})).unwrap();
+    let mut ack = json!({"kind":"acknowledgement","schema":3,"address":activity["address"],"launch_id":activity["launch_id"],"target":activity["target"],"activity_event_id":activity["event_id"],"event_id":Uuid::new_v4().to_string()});
+    atomic_replace(&dir.join("ack.json"), &ack).unwrap();
     let before = bytes(&state_root(&setup.env).unwrap());
     let facts = read(&setup);
     assert!(facts.complete(), "{:?}", facts.diagnostics);
@@ -108,12 +109,21 @@ fn inspect_is_scoped_read_only_and_keeps_raw_activity_after_acknowledgement() {
     assert_eq!(facts.binding_end.availability, A::Present);
     assert_eq!(facts.pane_presence, PanePresence::Present);
     assert_eq!(facts.binding.as_ref().unwrap().binding_phase, "ended");
-    assert!(facts.lifecycle.badge_acknowledgement.is_some());
+    // An acknowledgement written before the field existed reads without it.
+    let badge = facts.lifecycle.badge_acknowledgement.as_ref().unwrap();
+    assert!(badge.get("written_at_unix_ns").is_none(), "{badge}");
     assert_eq!(
         facts.lifecycle.availability,
         LifecycleAvailability::Available
     );
     assert_eq!(before, bytes(&state_root(&setup.env).unwrap()));
+    ack["written_at_unix_ns"] = json!("00000000020000000000");
+    atomic_replace(&dir.join("ack.json"), &ack).unwrap();
+    assert_eq!(
+        read(&setup).lifecycle.badge_acknowledgement.unwrap()["written_at_unix_ns"],
+        "00000000020000000000",
+        "inspect gives the acknowledgement's write time"
+    );
     let value = serde_json::to_value(facts).unwrap();
     let keys = |facet: &str| {
         value[facet]

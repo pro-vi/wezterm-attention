@@ -3264,12 +3264,14 @@ pub fn user_mute_present(root: &Path, address: &PaneAddress) -> bool {
 /// decided under the locks every activity writer takes, and written only
 /// while that activity is still the one the pane shows: a newer activity, or
 /// a clear, is something the user has not seen, and the answer is `ignored`
-/// with nothing written.
+/// with nothing written. The record's `written_at_unix_ns` is `written_at`,
+/// the UTC time of the write.
 pub fn acknowledge_activity(
     root: &Path,
     address: &PaneAddress,
     launch_id: &str,
     activity_event_id: &str,
+    written_at: &str,
 ) -> Result<LifecycleResult> {
     // As for the user's review: taking the locks would create the directory
     // of a pane that has no claim to acknowledge under.
@@ -3333,6 +3335,7 @@ pub fn acknowledge_activity(
                 "target": target,
                 "activity_event_id": activity_event_id,
                 "event_id": event_id,
+                "written_at_unix_ns": written_at,
             });
             let mut result = LifecycleResult::new(Disposition::Applied);
             result.event_id = Some(event_id);
