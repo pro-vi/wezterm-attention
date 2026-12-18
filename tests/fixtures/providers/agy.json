@@ -22,6 +22,7 @@
     { "id": "lead_stop_not_fully_idle_stays_thinking", "event": "Stop", "patch": { "terminationReason": "NO_TOOL_CALL", "fullyIdle": false, "continuationActive": false, "executionNum": 0 }, "expected": "activity", "activity_type": "thinking" },
     { "id": "lead_stop_user_canceled_clears", "event": "Stop", "patch": { "terminationReason": "USER_CANCELED", "fullyIdle": true }, "expected": "clear" },
     { "id": "lead_stop_error_notifies", "event": "Stop", "patch": { "terminationReason": "ERROR", "fullyIdle": true }, "expected": "activity", "activity_type": "notify" },
+    { "id": "lead_stop_custom_hook_finishes", "event": "Stop", "patch": { "terminationReason": "TERMINAL_CUSTOM_HOOK", "fullyIdle": true }, "expected": "activity", "activity_type": "stop" },
     { "id": "lead_stop_unknown_reason_is_invalid", "event": "Stop", "patch": { "terminationReason": "MYSTERY", "fullyIdle": true }, "expected": "ignored", "diagnostic": "record_invalid" },
     { "id": "child_session_start", "event": "SessionStart", "child_of": "agy-conv-a", "patch": { "conversationId": "child-a", "lastUserInput": "" }, "expected": "child_active" },
     { "id": "child_pre_tool_generic", "event": "PreToolUse", "child_of": "agy-conv-a", "patch": { "conversationId": "child-a", "lastUserInput": "", "toolCall": { "name": "run_command", "id": "c-1" } }, "expected": "child_active" },

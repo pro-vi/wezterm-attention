@@ -293,6 +293,29 @@ pub fn last_reply_from_transcript(path: &Path, max_text_bytes: usize) -> ReplyRe
     ReplyRead::Absent
 }
 
+/// Whether the last row of `transcript_full.jsonl` is an `ERROR_MESSAGE` step,
+/// which a hook that ends a turn with a block message leaves last (`agy`
+/// 1.5.16 probe, where that `Stop` also carried an empty `error`). `false` when
+/// the last row cannot be read whole.
+pub fn ends_on_error_message(path: &Path) -> bool {
+    let Some(tail) = read_tail_bytes(path, TRANSCRIPT_PROMPT_WINDOW_BYTES) else {
+        return false;
+    };
+    let mut lines = tail.bytes.rsplit(|&byte| byte == b'\n').peekable();
+    while let Some(raw) = lines.next() {
+        let trimmed = raw.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if lines.peek().is_none() && tail.partial_first_line {
+            return false;
+        }
+        return parse_jsonl_object(trimmed)
+            .is_some_and(|step| step.get("type").and_then(Value::as_str) == Some("ERROR_MESSAGE"));
+    }
+    false
+}
+
 /// Determine whether `transcript_full.jsonl` at `PreInvocation(invocationNum: 0)`
 /// ends on a freshly submitted user prompt rather than a background subagent or
 /// background-task wakeup.

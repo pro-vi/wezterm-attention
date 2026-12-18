@@ -742,6 +742,58 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
 }
 
 #[test]
+fn agy_hook_ended_stop_fails_only_when_its_transcript_ends_on_an_error_message() {
+    let setup = Setup::new();
+    let agent_env = setup.agent_env();
+    let (_, tx) = agy_brain_dir(&setup, "hook-ended-conv");
+    let stop = || {
+        parse_provider_event(
+            "agy",
+            "Stop",
+            &json!({
+                "hookEventName": "Stop",
+                "conversationId": "hook-ended-conv",
+                "executionId": "exec-1",
+                "transcriptPath": tx.to_string_lossy(),
+                "cwd": "/tmp/project",
+                "lastUserInput": "/compact",
+                "terminationReason": "TERMINAL_CUSTOM_HOOK",
+                "error": "",
+                "fullyIdle": true,
+                "continuationActive": false,
+                "executionNum": 0
+            }),
+            &agent_env,
+        )
+    };
+    // As of agy 1.6.0 a `/compact` that wrote its summary leaves a CHECKPOINT
+    // step last and ends with TERMINAL_CUSTOM_HOOK.
+    write_jsonl(
+        &tx,
+        &[
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "/compact"}),
+            json!({"step_index": 1, "type": "CHECKPOINT", "status": "DONE", "content": "summary"}),
+        ],
+    );
+    let compacted = stop();
+    assert_eq!(compacted.activity_type.as_deref(), Some("stop"));
+    assert_eq!(compacted.label, None);
+
+    // A hook that blocks the turn with a message leaves an ERROR_MESSAGE step
+    // last, with the same reason and an empty `error` (agy 1.5.16 probe).
+    write_jsonl(
+        &tx,
+        &[
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "go"}),
+            json!({"step_index": 1, "type": "ERROR_MESSAGE", "status": "DONE", "content": "blocked"}),
+        ],
+    );
+    let blocked = stop();
+    assert_eq!(blocked.activity_type.as_deref(), Some("notify"));
+    assert_eq!(blocked.label.as_deref(), Some("TERMINAL_CUSTOM_HOOK"));
+}
+
+#[test]
 fn agy_resume_lazily_binds_self_claimed_pane_and_blocks_foreign_host() {
     let setup = Setup::new();
     let agent_env = setup.agent_env();

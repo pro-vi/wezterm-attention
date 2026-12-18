@@ -1301,7 +1301,20 @@ fn parse_agy(event_name: &str, payload: &Value) -> ProviderEvent {
             };
             let reason = payload.get("terminationReason").and_then(Value::as_str);
             let body = match reason {
-                Some("NO_TOOL_CALL" | "TERMINAL_STEP_TYPE" | "INJECTED_RESPONSE") => {
+                // As of agy 1.6.0 TERMINAL_CUSTOM_HOOK names who ended the turn,
+                // not whether it worked: a hook that blocks the turn and a
+                // `/compact` that wrote its summary both end with it. Only the
+                // blocked turn leaves an error message last in the transcript.
+                Some(
+                    name @ ("NO_TOOL_CALL"
+                    | "TERMINAL_STEP_TYPE"
+                    | "INJECTED_RESPONSE"
+                    | "TERMINAL_CUSTOM_HOOK"),
+                ) if name != "TERMINAL_CUSTOM_HOOK"
+                    || !event.transcript_path.as_deref().is_some_and(|path| {
+                        crate::agy_status::ends_on_error_message(Path::new(path))
+                    }) =>
+                {
                     event.action = ProviderAction::Activity;
                     event.activity_type = Some("stop".to_owned());
                     ObservationBody::ResponseFinished {
