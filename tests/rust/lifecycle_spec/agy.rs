@@ -692,7 +692,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
     );
     assert!(!stop_sink.exists());
 
-    // Error Stop (TERMINAL_CUSTOM_HOOK) produces attempt_outcome, notify with
+    // Error Stop (ERROR) produces attempt_outcome, notify with
     // label, and unsupported reply (never leaks the prior turn's reply).
     let err_sink = setup._scratch.0.join("err-delivery.json");
     let err_consumer = make_executable(
@@ -707,7 +707,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
         "transcriptPath": tx_str,
         "cwd": "/tmp/project",
         "lastUserInput": "Next turn",
-        "terminationReason": "TERMINAL_CUSTOM_HOOK",
+        "terminationReason": "ERROR",
         "fullyIdle": true,
         "continuationActive": false,
         "executionNum": 0
@@ -738,7 +738,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
     );
     let activity = shown_activity(&setup.binding_dir("agy", LEAD)).unwrap();
     assert_eq!(activity["type"], "notify");
-    assert_eq!(activity["label"], "TERMINAL_CUSTOM_HOOK");
+    assert_eq!(activity["label"], "ERROR");
 }
 
 #[test]
