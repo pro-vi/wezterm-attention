@@ -1278,75 +1278,76 @@ struct ActivityOutcome {
     written: Option<Value>,
 }
 
-/// What the lead's history establishes before an activity or clear write.
-/// An end may still lose to a newer activity, clear or binding end.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TurnEndHistory {
-    Replay,
-    Superseded,
-    Current,
+/// Evidence from a single commit, after any external checks. None of it
+/// crosses a lock release or replaces the final check before delivery.
+struct ActivitySelection<'a> {
+    binding: &'a Value,
+    end: Option<TurnEndHistory<'a>>,
 }
 
-impl TurnEndHistory {
-    fn superseded_by(self, activity: Option<&Value>, at: &str) -> bool {
-        self == Self::Superseded
-            || activity
-                .and_then(|a| a["observed_mono_ns"].as_str())
-                .is_some_and(|order| order > at)
-    }
+struct TurnEndHistory<'a> {
+    draft: &'a LifecycleObservation,
+    provider: Provider,
+    at: &'a str,
+    snapshot: SnapshotRead,
+    prompts: PromptRecordRead,
 }
 
-/// Read both records together inside the mutation locks, after any external
-/// checks. Only an activity can show a continuation without a new observation.
-fn turn_end_history(
-    root: &Path,
-    identity: &RecordIdentity,
-    event: &ProviderEvent,
-    at: &str,
-    activity: Option<&Value>,
-    clear: Option<&Value>,
-) -> Option<TurnEndHistory> {
-    let provider = event.provider?;
-    let draft = event
-        .observation
-        .as_ref()
-        .filter(|draft| draft.ends_turn(provider))?;
-    let read = read_lifecycle_snapshot(root, identity);
-    let snapshot = read.as_ref();
-    let prompts = read_latest_prompt(root, identity);
-    let prompt = prompts.as_reference();
-    if snapshot.is_some_and(|s| {
-        s.repeats_turn_end(
+impl<'a> TurnEndHistory<'a> {
+    fn read(
+        resolved: &ResolvedLaunch,
+        binding_id: &str,
+        event: &'a ProviderEvent,
+        at: &'a str,
+    ) -> Option<Self> {
+        let provider = event.provider?;
+        let draft = event
+            .observation
+            .as_ref()
+            .filter(|draft| draft.ends_turn(provider))?;
+        let identity = resolved.binding(binding_id);
+        Some(Self {
             draft,
+            provider,
             at,
-            prompt,
-            agy_active_order(s.provider, activity, clear),
-        )
-    }) {
-        return Some(TurnEndHistory::Replay);
+            snapshot: read_lifecycle_snapshot(&resolved.root, &identity),
+            prompts: read_latest_prompt(&resolved.root, &identity),
+        })
     }
-    // Thinking can keep its old stamp. A later prompt can also live solely
-    // in the prompt record when it was typed during the same turn.
-    let advanced = prompt.is_some_and(|p| p.observed_mono_ns.as_str() > at)
-        || snapshot.is_some_and(|s| {
-            s.lead_observations()
-                .any(|o| o.observed_mono_ns.as_str() > at)
-        });
-    Some(
-        if advanced
-            || agy_stop_superseded_by_ownership(
-                provider,
-                draft,
-                snapshot,
-                read.is_unreadable(),
-                &prompts,
+
+    /// An activity can show a continuation without a new observation.
+    fn repeats(&self, activity: Option<&Value>, clear: Option<&Value>) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| {
+            s.repeats_turn_end(
+                self.draft,
+                self.at,
+                self.prompts.as_reference(),
+                agy_active_order(s.provider, activity, clear),
             )
-        {
-            TurnEndHistory::Superseded
-        } else {
-            TurnEndHistory::Current
-        },
-    )
+        })
+    }
+
+    fn superseded_by(&self, activity: Option<&Value>) -> bool {
+        // Thinking can keep its old stamp. A later prompt can also live solely
+        // in the prompt record when it was typed during the same turn.
+        let later = |order: &str| order > self.at;
+        let snapshot = self.snapshot.as_ref();
+        activity
+            .and_then(|a| a["observed_mono_ns"].as_str())
+            .is_some_and(later)
+            || self
+                .prompts
+                .as_reference()
+                .is_some_and(|p| later(&p.observed_mono_ns))
+            || snapshot.is_some_and(|s| s.lead_observations().any(|o| later(&o.observed_mono_ns)))
+            || agy_stop_superseded_by_ownership(
+                self.provider,
+                self.draft,
+                snapshot,
+                self.snapshot.is_unreadable(),
+                &self.prompts,
+            )
+    }
 }
 
 fn replayed_end(record: Option<&Value>) -> CommitPlan<Mutation> {
@@ -1528,7 +1529,7 @@ fn append_observation(
     event: &ProviderEvent,
     observation: &str,
     written_at: &str,
-    selected: Option<&Value>,
+    selected: Option<ActivitySelection<'_>>,
     mut plan: CommitPlan<Mutation>,
 ) -> CommitPlan<Mutation> {
     if let Some(evidence) = &resolved.evidence {
@@ -1565,8 +1566,8 @@ fn append_observation(
         };
         let binding_id = event_binding_id(event, &resolved.launch_id)?;
         let loaded;
-        let binding = if let Some(selected) = selected {
-            Some(selected)
+        let binding = if let Some(selected) = &selected {
+            Some(selected.binding)
         } else {
             loaded = resolved.selected_binding()?;
             loaded.as_ref()
@@ -1586,36 +1587,52 @@ fn append_observation(
         };
         let path = identity.path(&resolved.root, kind)?;
         let provider = event_provider(event)?;
-        let found = read_or_move_aside(&path, kind, &identity, Some(provider))?;
-        let mut pools = ObservationPools::default();
-        if let Replacing::MovedAside = found {
-            moved_aside = Some(kind);
-            // Readers no longer see what the invalid file held, so both pools
-            // of the new one start with a floor just below this observation:
-            // they then see that evidence as evicted, not as never recorded.
-            let floor = observation
-                .parse::<u128>()
-                .ok()
-                .and_then(|order| order.checked_sub(1))
-                .map(|order| format!("{order:020}"));
-            pools.requests.retention_floor_mono_ns.clone_from(&floor);
-            pools.general.retention_floor_mono_ns = floor;
-        }
-        let snapshot_was_lost = matches!(found, Replacing::Missing | Replacing::MovedAside);
-        let snapshot = match found {
-            Replacing::Present(value) => serde_json::from_value::<LifecycleSnapshot>(value)
-                .map_err(|_| AttentionError::invalid_record("lifecycle snapshot is invalid"))?,
-            Replacing::Missing | Replacing::MovedAside => LifecycleSnapshot {
-                kind: kind.to_owned(),
-                schema: manifest()?.record_schema,
-                address: resolved.address.clone(),
-                launch_id: resolved.launch_id.clone(),
-                binding_id: binding_id.clone(),
-                provider,
-                snapshot_id: Uuid::new_v4().to_string(),
-                written_at_unix_ns: written_at.to_owned(),
-                pools,
-            },
+        // Only a lead turn end can have read this record in the current
+        // commit. Unreadable or foreign records still need the writer's
+        // distinction between quarantine, refusal and a missing file.
+        let (prior, prompts) = match selected.and_then(|s| s.end) {
+            Some(TurnEndHistory {
+                snapshot: SnapshotRead::Present(prior),
+                prompts,
+                ..
+            }) if prior.provider == provider && prior.kind == kind => (Some(*prior), Some(prompts)),
+            _ => (None, None),
+        };
+        let (snapshot, snapshot_was_lost) = if let Some(prior) = prior {
+            (prior, false)
+        } else {
+            let found = read_or_move_aside(&path, kind, &identity, Some(provider))?;
+            let mut pools = ObservationPools::default();
+            if let Replacing::MovedAside = found {
+                moved_aside = Some(kind);
+                // Readers no longer see what the invalid file held, so both pools
+                // of the new one start with a floor just below this observation:
+                // they then see that evidence as evicted, not as never recorded.
+                let floor = observation
+                    .parse::<u128>()
+                    .ok()
+                    .and_then(|order| order.checked_sub(1))
+                    .map(|order| format!("{order:020}"));
+                pools.requests.retention_floor_mono_ns.clone_from(&floor);
+                pools.general.retention_floor_mono_ns = floor;
+            }
+            let snapshot_was_lost = matches!(found, Replacing::Missing | Replacing::MovedAside);
+            let snapshot = match found {
+                Replacing::Present(value) => serde_json::from_value::<LifecycleSnapshot>(value)
+                    .map_err(|_| AttentionError::invalid_record("lifecycle snapshot is invalid"))?,
+                Replacing::Missing | Replacing::MovedAside => LifecycleSnapshot {
+                    kind: kind.to_owned(),
+                    schema: manifest()?.record_schema,
+                    address: resolved.address.clone(),
+                    launch_id: resolved.launch_id.clone(),
+                    binding_id: binding_id.clone(),
+                    provider,
+                    snapshot_id: Uuid::new_v4().to_string(),
+                    written_at_unix_ns: written_at.to_owned(),
+                    pools,
+                },
+            };
+            (snapshot, snapshot_was_lost)
         };
         let mut candidate = draft.clone();
         candidate.observed_mono_ns = observation.to_owned();
@@ -1665,7 +1682,7 @@ fn append_observation(
         }
         let prompt_read = (ends_turn
             || (provider == Provider::Agy && prompts_replacement.is_none()))
-        .then(|| read_latest_prompt(&resolved.root, &identity));
+        .then(|| prompts.unwrap_or_else(|| read_latest_prompt(&resolved.root, &identity)));
         let recorded_prompt = prompt_read
             .as_ref()
             .and_then(PromptRecordRead::as_reference);
@@ -2112,7 +2129,7 @@ fn commit_activity(
     written_at: &str,
     binding_id: &str,
     review_lock: Option<&Path>,
-    decide: impl FnOnce(&Value) -> Result<(CommitPlan<Mutation>, bool)>,
+    decide: impl FnOnce(&ActivitySelection) -> Result<(CommitPlan<Mutation>, bool)>,
 ) -> Result<LifecycleResult> {
     let (launch, claim) = (resolved.launch_lock(), resolved.claim_lock());
     let locks: &[&Path] = match review_lock {
@@ -2145,7 +2162,11 @@ fn commit_activity(
                 };
                 return Ok(Mutation::plan(LifecycleResult::stale_claim(message)));
             };
-            let (plan, refused) = decide(binding)?;
+            let selected = ActivitySelection {
+                binding,
+                end: TurnEndHistory::read(resolved, binding_id, event, observation),
+            };
+            let (plan, refused) = decide(&selected)?;
             if refused && let Some(evidence) = &resolved.evidence {
                 evidence.borrow_mut().native_refused = true;
             }
@@ -2156,7 +2177,7 @@ fn commit_activity(
                 event,
                 observation,
                 written_at,
-                Some(binding),
+                Some(selected),
                 plan,
             );
             let result = &mut plan.result.result;
@@ -2187,7 +2208,8 @@ fn apply_activity(
         written_at,
         &binding_id,
         None,
-        |current_binding| {
+        |selected| {
+            let current_binding = selected.binding;
             let existing = read_record(&activity_path, Some("activity"), &identity)?;
             let clear = read_record_at(&resolved.root, "activity_clear", &identity)?;
             let visible = activity_visible(
@@ -2197,15 +2219,11 @@ fn apply_activity(
                 clear.as_ref(),
                 written_at,
             );
-            let history = turn_end_history(
-                &resolved.root,
-                &identity,
-                event,
-                observation,
-                existing.as_ref(),
-                clear.as_ref(),
-            );
-            if history == Some(TurnEndHistory::Replay) {
+            if selected
+                .end
+                .as_ref()
+                .is_some_and(|history| history.repeats(existing.as_ref(), clear.as_ref()))
+            {
                 return Ok((replayed_end(existing.as_ref()), false));
             }
             // Checks ran without native locks. A decision from an older window
@@ -2339,8 +2357,8 @@ fn apply_activity(
                 result,
                 standing: activity,
                 written,
-            } = if let Some(history) = history
-                && (history.superseded_by(existing.as_ref(), observation)
+            } = if let Some(history) = &selected.end
+                && (history.superseded_by(existing.as_ref())
                     || covered_by_clear(observation, clear.as_ref())
                     || {
                         let end = read_record_at(&resolved.root, "binding_end", &identity)?;
@@ -3475,14 +3493,13 @@ fn apply_clear_event(
             RecordIdentity::review(&resolved.address, &owner_key).path(&resolved.root, "review")
         })
         .transpose()?;
-    let decide = |current_binding: &Value| {
+    let decide = |selected: &ActivitySelection| {
+        let current_binding = selected.binding;
         let mut loaded_end: Option<Option<Value>> = None;
-        let identity = resolved.binding(&binding_id);
-        if let Some(history) =
-            turn_end_history(&resolved.root, &identity, event, observation, None, None)
-        {
+        if let Some(history) = &selected.end {
+            let identity = resolved.binding(&binding_id);
             // A replayed interrupt must not clear the next turn's activity.
-            if history == TurnEndHistory::Replay {
+            if history.repeats(None, None) {
                 let clear = read_record_at(&resolved.root, "activity_clear", &identity)?;
                 return Ok((replayed_end(clear.as_ref()), false));
             }
@@ -3492,7 +3509,7 @@ fn apply_clear_event(
                 .as_ref()
                 .is_some_and(|end| ends_binding(end, current_binding));
             loaded_end = Some(end);
-            if ended || history.superseded_by(activity.as_ref(), observation) {
+            if ended || history.superseded_by(activity.as_ref()) {
                 let ignored = LifecycleResult::new(Disposition::Ignored);
                 return Ok((Mutation::plan(ignored), false));
             }
