@@ -1013,7 +1013,7 @@ impl LifecycleObservation {
         key
     }
 
-    // The length-prefixed storage key, compared without allocating a string.
+    // Compare the parts directly. Only the public string key needs length prefixes.
     pub(crate) fn storage_key_parts(&self) -> [&str; 7] {
         let c = self.correlation.as_ref();
         let native = c.and_then(|c| match self.body {
