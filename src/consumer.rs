@@ -1,12 +1,9 @@
 //! Transient executable delivery. No content storage and no consumer output logging.
-use std::ffi::CString;
-use std::io::{ErrorKind, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use crate::hook_process;
 use crate::protocol::{AttentionError, Result, manifest};
 use serde::Serialize;
 use uuid::Uuid;
@@ -187,7 +184,7 @@ pub fn not_dispatched(executable: &str, reason: NotDispatchedReason) -> Delivery
 /// parses, and the delivery envelope carries prompt and reply content that must
 /// not return through a child's output. `docs/consumer-guide.md` says where a
 /// consumer puts its reasons instead.
-pub fn dispatch(executable: &str, bytes: &[u8], timeout: Duration) -> DeliveryOutcome {
+pub fn dispatch(executable: &str, mut bytes: &[u8], timeout: Duration) -> DeliveryOutcome {
     let mut outcome = DeliveryOutcome {
         executable: executable.into(),
         stage: DeliveryStage::NotStarted,
@@ -198,28 +195,9 @@ pub fn dispatch(executable: &str, bytes: &[u8], timeout: Duration) -> DeliveryOu
     let Some(deadline) = Instant::now().checked_add(timeout) else {
         return outcome;
     };
-    let Ok(program) = CString::new(executable) else {
+    let Some(mut command) = hook_process::command(executable, Stdio::null()) else {
         return outcome;
     };
-    let mut command = Command::new(executable);
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // execvp on macOS can fall back to a shell for ENOEXEC. The contract is a
-    // direct executable, so call execv after std has prepared child stdio.
-    //
-    // SAFETY: after fork the closure allocates nothing. It calls `execv` and,
-    // if that returns, reads errno; both are async-signal-safe. Its pointers
-    // are into `program`, which the closure owns, and a stack array ending in
-    // null.
-    unsafe {
-        command.pre_exec(move || {
-            let argv = [program.as_ptr(), std::ptr::null()];
-            libc::execv(program.as_ptr(), argv.as_ptr());
-            Err(std::io::Error::last_os_error())
-        });
-    }
     let Ok(mut child) = command.spawn() else {
         return outcome;
     };
@@ -229,16 +207,10 @@ pub fn dispatch(executable: &str, bytes: &[u8], timeout: Duration) -> DeliveryOu
         outcome.exit_code = terminate_child(&mut child);
         return outcome;
     };
-    let fd = stdin.as_raw_fd();
-    // SAFETY: `fcntl` with these commands takes no pointers, and `fd` stays
-    // open while `stdin` lives.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    // SAFETY: as for the call above.
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+    if !hook_process::nonblocking(&stdin) {
         outcome.exit_code = terminate_child(&mut child);
         return outcome;
     }
-    let mut offset = 0;
     let mut input = Some(stdin);
     loop {
         if Instant::now() >= deadline {
@@ -246,26 +218,10 @@ pub fn dispatch(executable: &str, bytes: &[u8], timeout: Duration) -> DeliveryOu
             outcome.exit_code = terminate_child(&mut child);
             return outcome;
         }
-        if let Some(writer) = &mut input {
-            match writer.write(&bytes[offset..]) {
-                Ok(0) => {
-                    outcome.exit_code = terminate_child(&mut child);
-                    return outcome;
-                }
-                Ok(count) => {
-                    offset += count;
-                    if offset == bytes.len() {
-                        input = None;
-                    }
-                }
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                Err(_) => {
-                    outcome.exit_code = terminate_child(&mut child);
-                    return outcome;
-                }
-            }
-        }
+        let Ok(wrote) = hook_process::write_input(&mut input, &mut bytes) else {
+            outcome.exit_code = terminate_child(&mut child);
+            return outcome;
+        };
         match child.try_wait() {
             Ok(Some(status)) => {
                 outcome.exit_code = status.code();
@@ -278,6 +234,7 @@ pub fn dispatch(executable: &str, bytes: &[u8], timeout: Duration) -> DeliveryOu
                 };
                 return outcome;
             }
+            Ok(None) if wrote => {}
             Ok(None) => std::thread::sleep(Duration::from_millis(2)),
             Err(_) => {
                 outcome.stage = DeliveryStage::Failed;

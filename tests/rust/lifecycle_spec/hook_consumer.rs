@@ -475,34 +475,27 @@ fn prompt_cli_opt_in_limits_and_rejection_do_not_leak_content() {
         "--include-reply",
         "--strict",
     ];
-    let output = hook(
-        &setup,
-        "claude",
-        &large,
-        std::slice::from_ref(&consumer),
-        &args,
-    );
+    let send = |setup: &Setup, input: &Value| {
+        hook(
+            setup,
+            "claude",
+            input,
+            std::slice::from_ref(&consumer),
+            &args,
+        )
+    };
+    let output = send(&setup, &large);
     assert!(output.status.success());
     let delivery = json_record(&sink);
     assert_eq!(delivery["prompt"], availability("too_large"));
     assert_eq!(delivery["reply"], availability("unsupported"));
     fs::remove_file(&sink).unwrap();
     large["prompt"] = json!("x".repeat(maximum));
-    assert!(
-        !hook(
-            &setup,
-            "claude",
-            &large,
-            std::slice::from_ref(&consumer),
-            &args
-        )
-        .status
-        .success()
-    );
+    assert!(!send(&setup, &large).status.success());
     assert!(!sink.exists());
     // A lifecycle file a newer writer wrote is refused, never overwritten.
     write_future_lifecycle(&setup);
-    let output = hook(&setup, "claude", &payload, &[consumer], &args);
+    let output = send(&setup, &payload);
     assert!(!output.status.success());
     assert!(!sink.exists());
     assert!(!String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC-PROMPT-SENTINEL"));
@@ -510,6 +503,12 @@ fn prompt_cli_opt_in_limits_and_rejection_do_not_leak_content() {
         &state_root(&setup.env).unwrap(),
         "SYNTHETIC-PROMPT-SENTINEL",
     );
+
+    // Distinguishable chunks expose a skipped or repeated short write.
+    let fresh = bound("claude");
+    large["prompt"] = json!((0..maximum / 16).map(|i| i.to_string()).collect::<String>());
+    assert!(send(&fresh, &large).status.success());
+    assert!(json_record(&sink)["prompt"]["text"] == large["prompt"]);
 }
 
 #[test]
