@@ -1076,10 +1076,7 @@ pub fn classify_tool(provider: &str, name: &str) -> (ToolClass, Option<QuestionM
 }
 
 fn invalid() -> AttentionError {
-    AttentionError::new(
-        DiagnosticCode::RecordInvalid,
-        "lifecycle evidence violates its contract",
-    )
+    AttentionError::invalid_record("lifecycle evidence violates its contract")
 }
 
 impl LifecycleSnapshot {

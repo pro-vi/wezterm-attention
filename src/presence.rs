@@ -964,10 +964,7 @@ mod pane_listing_tests {
         impl PaneLister for AlwaysFails {
             fn list(&self, _socket_path: &str) -> Result<Vec<PaneRow>> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                Err(AttentionError::new(
-                    DiagnosticCode::ProbeUnavailable,
-                    "socket is gone",
-                ))
+                Err(AttentionError::probe_unavailable("socket is gone"))
             }
         }
         let failing = AlwaysFails {

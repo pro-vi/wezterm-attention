@@ -65,10 +65,7 @@ pub fn parse_gui_window_ids(bytes: &[u8]) -> Result<BTreeSet<u64>> {
         window_id: u64,
     }
     let invalid = || {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "GUI inventory contains invalid pane or window identities",
-        )
+        AttentionError::invalid_record("GUI inventory contains invalid pane or window identities")
     };
     if bytes.len() > manifest()?.limits.max_json_bytes {
         return Err(invalid());
@@ -333,10 +330,7 @@ impl TurnFollowers for SpawnedFollowers {
             .and_then(|mut command| command.spawn())
             .map(drop)
             .map_err(|_| {
-                AttentionError::new(
-                    DiagnosticCode::ProbeUnavailable,
-                    "the turn follower could not be started",
-                )
+                AttentionError::probe_unavailable("the turn follower could not be started")
             })
     }
 }
@@ -1153,17 +1147,12 @@ pub fn wezterm_executable() -> Result<PathBuf> {
 
 pub fn parse_pane_rows(bytes: &[u8]) -> Result<Vec<PaneRow>> {
     if bytes.len() > manifest()?.limits.max_json_bytes {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "wezterm cli list exceeded its JSON bound",
         ));
     }
-    serde_json::from_slice::<Vec<PaneRow>>(bytes).map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "wezterm cli list returned malformed rows",
-        )
-    })
+    serde_json::from_slice::<Vec<PaneRow>>(bytes)
+        .map_err(|_| AttentionError::invalid_record("wezterm cli list returned malformed rows"))
 }
 
 impl PaneLister for WeztermPaneLister {
@@ -1715,8 +1704,7 @@ pub fn publication_bytes(address: &PaneAddress, launch_id: Option<&str>) -> Resu
             "launch_id": launch_id,
         });
         if parse_wire_value(&wire, manifest()?) != Verdict::Valid {
-            return Err(AttentionError::new(
-                DiagnosticCode::RecordInvalid,
+            return Err(AttentionError::invalid_record(
                 "outgoing publication does not match the wire manifest",
             ));
         }
@@ -1724,8 +1712,7 @@ pub fn publication_bytes(address: &PaneAddress, launch_id: Option<&str>) -> Resu
         bytes.extend(osc("WEZTERM_ATTENTION", &encoded));
     }
     if bytes.len() > 8192 {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "OSC publication exceeds its 8192-byte bound",
         ));
     }

@@ -202,6 +202,10 @@ impl LifecycleResult {
         result
     }
 
+    fn stale_claim(message: &str) -> Self {
+        Self::diagnosed(Disposition::Ignored, DiagnosticCode::ClaimStale, message)
+    }
+
     fn ignored_error(error: AttentionError) -> Self {
         let mut result = Self::new(Disposition::Ignored);
         result.diagnostic = Some(error.diagnostic);
@@ -266,9 +270,7 @@ impl ResolvedLaunch<'_> {
     /// pane now.
     fn lapsed(&self, current: Option<&Value>) -> Option<LifecycleResult> {
         if current != Some(&self.claim) {
-            return Some(LifecycleResult::diagnosed(
-                Disposition::Ignored,
-                DiagnosticCode::ClaimStale,
+            return Some(LifecycleResult::stale_claim(
                 "the pane's claim changed after this event was resolved",
             ));
         }
@@ -303,14 +305,14 @@ struct Mutation {
 }
 
 impl Mutation {
-    fn plain(result: LifecycleResult) -> Self {
-        Self {
+    fn plan(result: LifecycleResult) -> CommitPlan<Self> {
+        CommitPlan::reporting(Self {
             result,
             lifecycle_replacement: None,
             prompts_replacement: None,
             prompt_record_alone: false,
             prompts_before_lifecycle: false,
-        }
+        })
     }
 }
 
@@ -352,30 +354,20 @@ fn read_current(
     let binding_id = pointer
         .get("binding_id")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                "current binding pointer is invalid",
-            )
-        })?;
+        .ok_or_else(|| AttentionError::invalid_record("current binding pointer is invalid"))?;
     read_record_at(
         root,
         "binding",
         &RecordIdentity::binding(address, launch_id, binding_id),
     )?
     .map(Some)
-    .ok_or_else(|| {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "current binding record is missing",
-        )
-    })
+    .ok_or_else(|| AttentionError::invalid_record("current binding record is missing"))
 }
 
 fn event_provider(event: &ProviderEvent) -> Result<Provider> {
     event
         .provider
-        .ok_or_else(|| AttentionError::new(DiagnosticCode::RecordInvalid, "provider is missing"))
+        .ok_or_else(|| AttentionError::invalid_record("provider is missing"))
 }
 
 fn provider_name(event: &ProviderEvent) -> Result<&'static str> {
@@ -383,12 +375,10 @@ fn provider_name(event: &ProviderEvent) -> Result<&'static str> {
 }
 
 fn event_binding_id(event: &ProviderEvent, launch_id: &str) -> Result<String> {
-    let session = event.provider_session_id.as_deref().ok_or_else(|| {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "provider session id is missing",
-        )
-    })?;
+    let session = event
+        .provider_session_id
+        .as_deref()
+        .ok_or_else(|| AttentionError::invalid_record("provider session id is missing"))?;
     Ok(binding_id(provider_name(event)?, session, launch_id))
 }
 
@@ -518,12 +508,10 @@ fn binding_mutation(
     written_at: &str,
 ) -> Result<Mutation> {
     let provider = event_provider(event)?;
-    let session = event.provider_session_id.as_deref().ok_or_else(|| {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "binding event has no provider session",
-        )
-    })?;
+    let session = event
+        .provider_session_id
+        .as_deref()
+        .ok_or_else(|| AttentionError::invalid_record("binding event has no provider session"))?;
     with_lock(
         &session_registration_lock(&resolved.root, provider.as_str(), session),
         LOCK_TIMEOUT,
@@ -573,8 +561,7 @@ fn resume_review_source(
             let mut diagnostics = Vec::new();
             collect_binding_files(root, &mut files, &mut diagnostics);
             if !diagnostics.is_empty() {
-                return Err(AttentionError::new(
-                    DiagnosticCode::StatePermissions,
+                return Err(AttentionError::state_permissions(
                     "prior session bindings could not all be read",
                 ));
             }
@@ -718,10 +705,7 @@ impl ResumeReview {
                     .into_iter()
                     .next()
                     .ok_or_else(|| {
-                        AttentionError::new(
-                            DiagnosticCode::RecordInvalid,
-                            "user review replacement is missing",
-                        )
+                        AttentionError::invalid_record("user review replacement is missing")
                     })?
                     .value
             }
@@ -739,8 +723,7 @@ fn consume_review_before_replace(
     destination: &Replacement,
 ) -> Result<()> {
     if !removal_confined(root, source) || !removal_confined(root, &destination.path) {
-        return Err(AttentionError::new(
-            DiagnosticCode::StatePermissions,
+        return Err(AttentionError::state_permissions(
             "review carry path is outside the private state tree",
         ));
     }
@@ -839,18 +822,14 @@ fn binding_mutation_for_session(
     prior: Option<&ResumeReview>,
 ) -> Result<Mutation> {
     let provider = event_provider(event)?;
-    let session = event.provider_session_id.as_deref().ok_or_else(|| {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "binding event has no provider session",
-        )
-    })?;
-    let source = event.start_source.as_deref().ok_or_else(|| {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "binding event has no start source",
-        )
-    })?;
+    let session = event
+        .provider_session_id
+        .as_deref()
+        .ok_or_else(|| AttentionError::invalid_record("binding event has no provider session"))?;
+    let source = event
+        .start_source
+        .as_deref()
+        .ok_or_else(|| AttentionError::invalid_record("binding event has no start source"))?;
     let binding_id = binding_id(provider.as_str(), session, &resolved.launch_id);
     let binding_path = resolved
         .binding(&binding_id)
@@ -876,7 +855,7 @@ fn binding_mutation_for_session(
         &resolved.launch(),
         |pointer| {
             if let Some(lapsed) = resolved.lapsed_now()? {
-                return Ok(CommitPlan::reporting(Mutation::plain(lapsed)));
+                return Ok(Mutation::plan(lapsed));
             }
             let current = read_current(
                 &resolved.root,
@@ -892,21 +871,17 @@ fn binding_mutation_for_session(
             {
                 let current_order = current["observed_mono_ns"].as_str().unwrap_or("");
                 if observation < current_order {
-                    return Ok(CommitPlan::reporting(Mutation::plain(
-                        LifecycleResult::diagnosed(
-                            Disposition::Ignored,
-                            DiagnosticCode::BindingConflict,
-                            "older binding selection was ignored",
-                        ),
+                    return Ok(Mutation::plan(LifecycleResult::diagnosed(
+                        Disposition::Ignored,
+                        DiagnosticCode::BindingConflict,
+                        "older binding selection was ignored",
                     )));
                 }
                 if observation == current_order {
-                    return Ok(CommitPlan::reporting(Mutation::plain(
-                        LifecycleResult::diagnosed(
-                            Disposition::Conflict,
-                            DiagnosticCode::BindingConflict,
-                            "equal binding order names a different binding",
-                        ),
+                    return Ok(Mutation::plan(LifecycleResult::diagnosed(
+                        Disposition::Conflict,
+                        DiagnosticCode::BindingConflict,
+                        "equal binding order names a different binding",
                     )));
                 }
                 let current_id = current["binding_id"].as_str().unwrap_or("");
@@ -940,12 +915,10 @@ fn binding_mutation_for_session(
                         }
                     };
                 if matches!(source, "compact" | "reload") || !replace {
-                    return Ok(CommitPlan::reporting(Mutation::plain(
-                        LifecycleResult::diagnosed(
-                            Disposition::Conflict,
-                            DiagnosticCode::BindingConflict,
-                            "provider start cannot replace the active binding",
-                        ),
+                    return Ok(Mutation::plan(LifecycleResult::diagnosed(
+                        Disposition::Conflict,
+                        DiagnosticCode::BindingConflict,
+                        "provider start cannot replace the active binding",
                     )));
                 }
             }
@@ -1074,7 +1047,7 @@ fn binding_mutation_for_session(
             }
             Ok(CommitPlan {
                 replacements,
-                ..CommitPlan::reporting(Mutation::plain(result))
+                ..Mutation::plan(result)
             })
         },
         |mutation| {
@@ -1093,15 +1066,12 @@ fn activity_base(
     event: &ProviderEvent,
     binding_id: &str,
 ) -> Result<Value> {
-    let activity_type = event.activity_type.as_deref().ok_or_else(|| {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "provider activity type is missing",
-        )
-    })?;
+    let activity_type = event
+        .activity_type
+        .as_deref()
+        .ok_or_else(|| AttentionError::invalid_record("provider activity type is missing"))?;
     if !manifest()?.enums.activity_types.contains(activity_type) {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "provider activity type is invalid",
         ));
     }
@@ -1384,7 +1354,7 @@ fn replayed_end(record: Option<&Value>) -> CommitPlan<Mutation> {
     result.event_id = record
         .and_then(|r| r["event_id"].as_str())
         .map(str::to_owned);
-    CommitPlan::reporting(Mutation::plain(result))
+    Mutation::plan(result)
 }
 
 fn child_cleanup_transition<'a>(
@@ -1634,12 +1604,7 @@ fn append_observation(
         let snapshot_was_lost = matches!(found, Replacing::Missing | Replacing::MovedAside);
         let snapshot = match found {
             Replacing::Present(value) => serde_json::from_value::<LifecycleSnapshot>(value)
-                .map_err(|_| {
-                    AttentionError::new(
-                        DiagnosticCode::RecordInvalid,
-                        "lifecycle snapshot is invalid",
-                    )
-                })?,
+                .map_err(|_| AttentionError::invalid_record("lifecycle snapshot is invalid"))?,
             Replacing::Missing | Replacing::MovedAside => LifecycleSnapshot {
                 kind: kind.to_owned(),
                 schema: manifest()?.record_schema,
@@ -1860,7 +1825,7 @@ fn apply_observation(
         &resolved.launch(),
         |_| {
             if let Some(lapsed) = resolved.lapsed_now()? {
-                return Ok(CommitPlan::reporting(Mutation::plain(lapsed)));
+                return Ok(Mutation::plan(lapsed));
             }
             Ok(append_observation(
                 resolved,
@@ -1868,7 +1833,7 @@ fn apply_observation(
                 observation,
                 written_at,
                 None,
-                CommitPlan::reporting(Mutation::plain(LifecycleResult::new(Disposition::Applied))),
+                Mutation::plan(LifecycleResult::new(Disposition::Applied)),
             ))
         },
         |mutation| {
@@ -1987,13 +1952,10 @@ fn read_or_move_aside(
                 .unwrap_or("record");
             let aside = path.with_file_name(format!(".{name}.invalid.{}", Uuid::new_v4()));
             std::fs::rename(path, aside).map_err(|_| {
-                AttentionError::new(
-                    DiagnosticCode::ProbeUnavailable,
-                    format!(
-                        "invalid {} could not be moved aside",
-                        kind.replace('_', " ")
-                    ),
-                )
+                AttentionError::probe_unavailable(format!(
+                    "invalid {} could not be moved aside",
+                    kind.replace('_', " ")
+                ))
             })?;
             Ok(Replacing::MovedAside)
         }
@@ -2093,10 +2055,7 @@ fn plan_children_transitions(
     let started_again = matches!(found, Replacing::MovedAside);
     let mut set = match found {
         Replacing::Present(value) => ChildPresenceSet::deserialize(&value).map_err(|_| {
-            AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                "child presence set could not be decoded",
-            )
+            AttentionError::invalid_record("child presence set could not be decoded")
         })?,
         Replacing::Missing | Replacing::MovedAside => empty(),
     };
@@ -2133,10 +2092,7 @@ fn plan_children_transitions(
         set.revision = Uuid::new_v4().to_string();
         set.written_at_unix_ns = written_at.to_owned();
         let value = serde_json::to_value(&set).map_err(|_| {
-            AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                "child presence set could not be encoded",
-            )
+            AttentionError::invalid_record("child presence set could not be encoded")
         })?;
         within_read_bound(&value)?;
         replacements.push(Replacement::always(path, value));
@@ -2170,7 +2126,7 @@ fn commit_activity(
         &resolved.launch(),
         |pointer| {
             if let Some(lapsed) = resolved.lapsed_now()? {
-                return Ok(CommitPlan::reporting(Mutation::plain(lapsed)));
+                return Ok(Mutation::plan(lapsed));
             }
             let current = read_current(
                 &resolved.root,
@@ -2187,13 +2143,7 @@ fn commit_activity(
                 } else {
                     "activity event is not for the current binding"
                 };
-                return Ok(CommitPlan::reporting(Mutation::plain(
-                    LifecycleResult::diagnosed(
-                        Disposition::Ignored,
-                        DiagnosticCode::ClaimStale,
-                        message,
-                    ),
-                )));
+                return Ok(Mutation::plan(LifecycleResult::stale_claim(message)));
             };
             let (plan, refused) = decide(binding)?;
             if refused && let Some(evidence) = &resolved.evidence {
@@ -2428,7 +2378,7 @@ fn apply_activity(
             let prompt_asked = asked && event.is_lead_prompt;
             let (activity, written) = match (unseen, written) {
                 (Some(stop), Some(mut record))
-                    if result.disposition.as_str() == "applied"
+                    if result.disposition == Disposition::Applied
                         && (quiet_activity(&record)
                             || (prompt_asked && record["type"] == "thinking")) =>
                 {
@@ -2436,7 +2386,7 @@ fn apply_activity(
                     (Some(record.clone()), Some(record))
                 }
                 (_, None)
-                    if result.disposition.as_str() == "skipped"
+                    if result.disposition == Disposition::Skipped
                         && unclaimed
                         && event.source_event == "PreToolUse"
                         && activity.as_ref().is_some_and(|standing| {
@@ -2486,12 +2436,14 @@ fn apply_activity(
             // A Codex parent's stop ends the children it covers. The stop is
             // the lead's own activity, so a set it cannot change is reported
             // and the stop still applies.
-            if parent_stop && !matches!(result.disposition.as_str(), "ignored" | "conflict") {
+            if parent_stop
+                && !matches!(
+                    result.disposition,
+                    Disposition::Ignored | Disposition::Conflict
+                )
+            {
                 let surviving_activity = activity.as_ref().ok_or_else(|| {
-                    AttentionError::new(
-                        DiagnosticCode::RecordInvalid,
-                        "parent stop has no surviving activity",
-                    )
+                    AttentionError::invalid_record("parent stop has no surviving activity")
                 })?;
                 children_report = plan_children_beside_activity(
                     resolved,
@@ -2518,8 +2470,10 @@ fn apply_activity(
             // overwriting the standing activity.
             let post_tool_ignored =
                 event.source_event == "PostToolUse" && result.disposition == Disposition::Ignored;
-            let run_child_cleanup =
-                !matches!(result.disposition.as_str(), "ignored" | "conflict") || post_tool_ignored;
+            let run_child_cleanup = !matches!(
+                result.disposition,
+                Disposition::Ignored | Disposition::Conflict
+            ) || post_tool_ignored;
             if run_child_cleanup && let Some(transition) = child_cleanup {
                 children_report = plan_children_beside_activity(
                     resolved,
@@ -2558,7 +2512,7 @@ fn apply_activity(
             Ok((
                 CommitPlan {
                     replacements,
-                    ..CommitPlan::reporting(Mutation::plain(result))
+                    ..Mutation::plan(result)
                 },
                 refused,
             ))
@@ -2792,7 +2746,7 @@ pub fn apply_mark_activity(
                 .collect();
             Ok(CommitPlan {
                 replacements,
-                ..CommitPlan::reporting(Mutation::plain(result))
+                ..Mutation::plan(result)
             })
         },
         |_| Ok(()),
@@ -2901,18 +2855,16 @@ fn plan_flag(
             result.event_id = Some(event_id);
             Ok(CommitPlan {
                 replacements: vec![Replacement::always(path.to_owned(), record)],
-                ..CommitPlan::reporting(Mutation::plain(result))
+                ..Mutation::plan(result)
             })
         }
         FlagChange::Withdraw => Ok(CommitPlan {
             removals: vec![path.to_owned()],
-            ..CommitPlan::reporting(Mutation::plain(LifecycleResult::new(
-                if existing.is_some() {
-                    Disposition::Applied
-                } else {
-                    Disposition::Skipped
-                },
-            )))
+            ..Mutation::plan(LifecycleResult::new(if existing.is_some() {
+                Disposition::Applied
+            } else {
+                Disposition::Skipped
+            }))
         }),
     }
 }
@@ -2994,7 +2946,7 @@ pub fn apply_mark_clear(
             Ok(CommitPlan {
                 replacements,
                 removals,
-                ..CommitPlan::reporting(Mutation::plain(result))
+                ..Mutation::plan(result)
             })
         },
         |_| Ok(()),
@@ -3229,9 +3181,7 @@ pub fn acknowledge_activity(
                     }
             });
             if !shown {
-                return Ok(CommitPlan::reporting(Mutation::plain(
-                    LifecycleResult::new(Disposition::Ignored),
-                )));
+                return Ok(Mutation::plan(LifecycleResult::new(Disposition::Ignored)));
             }
             let ack_path = identity.path(root, "acknowledgement")?;
             // Never over an acknowledgement this version cannot read.
@@ -3240,7 +3190,7 @@ pub fn acknowledge_activity(
             {
                 let mut result = LifecycleResult::new(Disposition::Skipped);
                 result.event_id = existing["event_id"].as_str().map(str::to_owned);
-                return Ok(CommitPlan::reporting(Mutation::plain(result)));
+                return Ok(Mutation::plan(result));
             }
             let event_id = Uuid::new_v4().to_string();
             let record = json!({
@@ -3257,7 +3207,7 @@ pub fn acknowledge_activity(
             result.event_id = Some(event_id);
             Ok(CommitPlan {
                 replacements: vec![Replacement::always(ack_path, record)],
-                ..CommitPlan::reporting(Mutation::plain(result))
+                ..Mutation::plan(result)
             })
         },
         |_| Ok(()),
@@ -3272,9 +3222,10 @@ fn apply_child(
     written_at: &str,
 ) -> Result<LifecycleResult> {
     let binding_id = event_binding_id(event, &resolved.launch_id)?;
-    let agent_id = event.agent_id.as_deref().ok_or_else(|| {
-        AttentionError::new(DiagnosticCode::RecordInvalid, "child event has no agent id")
-    })?;
+    let agent_id = event
+        .agent_id
+        .as_deref()
+        .ok_or_else(|| AttentionError::invalid_record("child event has no agent id"))?;
     let self_killed = event.source_event == "PostToolUse"
         && event.stopped_child_ids.iter().any(|id| id == agent_id);
     let mut transitions = Vec::new();
@@ -3310,15 +3261,11 @@ fn apply_child(
         &resolved.binding(&binding_id),
         |binding| {
             if let Some(lapsed) = resolved.lapsed_now()? {
-                return Ok(CommitPlan::reporting(Mutation::plain(lapsed)));
+                return Ok(Mutation::plan(lapsed));
             }
             let Some(binding) = binding.as_ref() else {
-                return Ok(CommitPlan::reporting(Mutation::plain(
-                    LifecycleResult::diagnosed(
-                        Disposition::Ignored,
-                        DiagnosticCode::ClaimStale,
-                        "child event has no matching binding",
-                    ),
+                return Ok(Mutation::plan(LifecycleResult::stale_claim(
+                    "child event has no matching binding",
                 )));
             };
             let mut replacements = Vec::new();
@@ -3342,7 +3289,7 @@ fn apply_child(
                 None,
                 CommitPlan {
                     replacements,
-                    ..CommitPlan::reporting(Mutation::plain(result))
+                    ..Mutation::plan(result)
                 },
             ))
         },
@@ -3367,24 +3314,18 @@ fn apply_end(
         &identity,
         |binding| {
             if let Some(lapsed) = resolved.lapsed_now()? {
-                return Ok(CommitPlan::reporting(Mutation::plain(lapsed)));
+                return Ok(Mutation::plan(lapsed));
             }
             let Some(binding) = binding else {
-                return Ok(CommitPlan::reporting(Mutation::plain(
-                    LifecycleResult::diagnosed(
-                        Disposition::Ignored,
-                        DiagnosticCode::ClaimStale,
-                        "end event has no matching binding",
-                    ),
+                return Ok(Mutation::plan(LifecycleResult::stale_claim(
+                    "end event has no matching binding",
                 )));
             };
             if observation < binding["observed_mono_ns"].as_str().unwrap_or("") {
-                return Ok(CommitPlan::reporting(Mutation::plain(
-                    LifecycleResult::diagnosed(
-                        Disposition::Ignored,
-                        DiagnosticCode::BindingConflict,
-                        "end observation predates binding",
-                    ),
+                return Ok(Mutation::plan(LifecycleResult::diagnosed(
+                    Disposition::Ignored,
+                    DiagnosticCode::BindingConflict,
+                    "end observation predates binding",
                 )));
             }
             let existing = read_record(&end_path, Some("binding_end"), &identity)?;
@@ -3402,7 +3343,7 @@ fn apply_end(
                 if disposition != Disposition::Applied {
                     let mut result = LifecycleResult::new(disposition);
                     result.event_id = existing["event_id"].as_str().map(str::to_owned);
-                    return Ok(CommitPlan::reporting(Mutation::plain(result)));
+                    return Ok(Mutation::plan(result));
                 }
             }
             let event_id = Uuid::new_v4().to_string();
@@ -3422,7 +3363,7 @@ fn apply_end(
             result.event_id = Some(event_id);
             Ok(CommitPlan {
                 replacements: vec![Replacement::always(end_path.clone(), record)],
-                ..CommitPlan::reporting(Mutation::plain(result))
+                ..Mutation::plan(result)
             })
         },
         |mutation| {
@@ -3451,7 +3392,7 @@ fn apply_review_event(
         &RecordIdentity::pane(&resolved.address),
         |claim| {
             if let Some(lapsed) = resolved.lapsed(claim.as_ref()) {
-                return Ok(CommitPlan::reporting(Mutation::plain(lapsed)));
+                return Ok(Mutation::plan(lapsed));
             }
             let current = resolved.selected_binding()?;
             if current
@@ -3460,12 +3401,8 @@ fn apply_review_event(
                 .and_then(Value::as_str)
                 != Some(binding_id.as_str())
             {
-                return Ok(CommitPlan::reporting(Mutation::plain(
-                    LifecycleResult::diagnosed(
-                        Disposition::Ignored,
-                        DiagnosticCode::ClaimStale,
-                        "Pi review is not for the current binding",
-                    ),
+                return Ok(Mutation::plan(LifecycleResult::stale_claim(
+                    "Pi review is not for the current binding",
                 )));
             }
             review.plan(if clear {
@@ -3557,7 +3494,7 @@ fn apply_clear_event(
             loaded_end = Some(end);
             if ended || history.superseded_by(activity.as_ref(), observation) {
                 let ignored = LifecycleResult::new(Disposition::Ignored);
-                return Ok((CommitPlan::reporting(Mutation::plain(ignored)), false));
+                return Ok((Mutation::plan(ignored), false));
             }
         }
         let (mut result, replacement) = activity_clear_plan(
@@ -3570,7 +3507,10 @@ fn apply_clear_event(
         let mut replacements: Vec<_> = replacement.into_iter().collect();
         let mut refused = false;
         if let Some(in_flight) = event.in_flight_task_ids.as_deref()
-            && !matches!(result.disposition.as_str(), "ignored" | "conflict")
+            && !matches!(
+                result.disposition,
+                Disposition::Ignored | Disposition::Conflict
+            )
         {
             match plan_children_beside_activity(
                 resolved,
@@ -3611,7 +3551,7 @@ fn apply_clear_event(
             CommitPlan {
                 replacements,
                 removals,
-                ..CommitPlan::reporting(Mutation::plain(result))
+                ..Mutation::plan(result)
             },
             refused,
         ))
@@ -3632,9 +3572,7 @@ fn apply_clear_event(
 
 pub fn prompt_return(env: &BTreeMap<String, String>, observation: &str) -> Result<LifecycleResult> {
     let Some(resolved) = inherited_launch(env)? else {
-        return Ok(LifecycleResult::diagnosed(
-            Disposition::Ignored,
-            DiagnosticCode::ClaimStale,
+        return Ok(LifecycleResult::stale_claim(
             "prompt return has no matching claim",
         ));
     };
@@ -3693,26 +3631,20 @@ fn clear_at_prompt(resolved: &ResolvedLaunch, observation: &str) -> Result<Lifec
         &launch,
         |pointer| {
             if read_claim(root, address)?.as_ref() != Some(claim) {
-                return Ok(CommitPlan::reporting(Mutation::plain(
-                    LifecycleResult::diagnosed(
-                        Disposition::Ignored,
-                        DiagnosticCode::ClaimStale,
-                        "prompt return has no matching claim",
-                    ),
+                return Ok(Mutation::plan(LifecycleResult::stale_claim(
+                    "prompt return has no matching claim",
                 )));
             }
             let current = read_current(root, pointer, address, launch_id)?;
             let Some(current) = current else {
-                return Ok(CommitPlan::reporting(Mutation::plain(
-                    LifecycleResult::new(Disposition::Applied),
-                )));
+                return Ok(Mutation::plan(LifecycleResult::new(Disposition::Applied)));
             };
             let binding_id = current["binding_id"].as_str().unwrap_or("");
             let (result, replacement) =
                 activity_clear_plan(root, address, launch_id, binding_id, observation)?;
             Ok(CommitPlan {
                 replacements: replacement.into_iter().collect(),
-                ..CommitPlan::reporting(Mutation::plain(result))
+                ..Mutation::plan(result)
             })
         },
         |_| Ok(()),
@@ -3808,7 +3740,7 @@ fn apply_provider_event_with_request(
     let mut evidence = cell.borrow_mut();
     if result
         .as_ref()
-        .is_ok_and(|r| matches!(r.disposition.as_str(), "ignored" | "conflict"))
+        .is_ok_and(|r| matches!(r.disposition, Disposition::Ignored | Disposition::Conflict))
     {
         let p = &mut evidence.persistence;
         for value in [&mut p.native_state, &mut p.activity, &mut p.lifecycle] {
@@ -3911,10 +3843,7 @@ fn apply_provider_event_inner(
         return Ok(result);
     }
     if !crate::protocol::ns20_text(observation) {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "observation is invalid",
-        ));
+        return Err(AttentionError::invalid_record("observation is invalid"));
     }
     let mut resolved = match resolve_launch(event, env, ports) {
         Ok(resolved) => resolved,
@@ -4207,11 +4136,7 @@ fn follower_launch(
     launch_id: &str,
 ) -> Result<std::result::Result<ResolvedLaunch<'static>, LifecycleResult>> {
     let Some(claim) = read_claim(root, address)? else {
-        return Ok(Err(LifecycleResult::diagnosed(
-            Disposition::Ignored,
-            DiagnosticCode::ClaimStale,
-            "the pane has no claim",
-        )));
+        return Ok(Err(LifecycleResult::stale_claim("the pane has no claim")));
     };
     Ok(Ok(ResolvedLaunch {
         evidence: None,
@@ -4247,9 +4172,7 @@ fn follower_refusal(
     } else {
         return None;
     };
-    Some(CommitPlan::reporting(Mutation::plain(
-        LifecycleResult::diagnosed(Disposition::Ignored, DiagnosticCode::ClaimStale, message),
-    )))
+    Some(Mutation::plan(LifecycleResult::stale_claim(message)))
 }
 
 /// The lead's lifecycle snapshot of the binding `identity` names, as a
@@ -4258,12 +4181,7 @@ fn followed_snapshot(root: &Path, identity: &RecordIdentity) -> Result<Option<Li
     read_record_at(root, "lifecycle_snapshot", identity)?
         .map(serde_json::from_value::<LifecycleSnapshot>)
         .transpose()
-        .map_err(|_| {
-            AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                "lifecycle snapshot is invalid",
-            )
-        })
+        .map_err(|_| AttentionError::invalid_record("lifecycle snapshot is invalid"))
 }
 
 /// Record the end of a Codex lead turn that ended on a model error, from
@@ -4360,9 +4278,7 @@ pub(crate) fn record_codex_turn_failure(
                     just_after(iter::once(last.observed_mono_ns.as_str()))?,
                 ))
             }) else {
-                return Ok(CommitPlan::reporting(Mutation::plain(
-                    LifecycleResult::new(Disposition::Skipped),
-                )));
+                return Ok(Mutation::plan(LifecycleResult::new(Disposition::Skipped)));
             };
             // Current while the record the end follows is the newest that names
             // a turn.
@@ -4375,7 +4291,7 @@ pub(crate) fn record_codex_turn_failure(
                     &after_turn,
                     &written_at,
                     None,
-                    CommitPlan::reporting(Mutation::plain(turn_end_superseded())),
+                    Mutation::plan(turn_end_superseded()),
                 ));
             }
             let turn_stamps = || {
@@ -4428,7 +4344,7 @@ pub(crate) fn record_codex_turn_failure(
                         .map(|record| Replacement::always(activity_path.clone(), record))
                         .into_iter()
                         .collect(),
-                    ..CommitPlan::reporting(Mutation::plain(result))
+                    ..Mutation::plan(result)
                 },
             ))
         },
@@ -5045,11 +4961,7 @@ pub(crate) fn record_prompt_turn_interrupt(
             if let Some(refused) = follower_refusal(&resolved, &binding_id, host, ports) {
                 return Ok(refused);
             }
-            let skipped = || {
-                Ok(CommitPlan::reporting(Mutation::plain(
-                    LifecycleResult::new(Disposition::Skipped),
-                )))
-            };
+            let skipped = || Ok(Mutation::plan(LifecycleResult::new(Disposition::Skipped)));
             let prompt_read = read_latest_prompt(root, &identity);
             if !prompt_read.as_reference().is_some_and(|latest| {
                 latest.observation_id == turn.observation_id
@@ -5138,7 +5050,7 @@ pub(crate) fn record_prompt_turn_interrupt(
                 None,
                 CommitPlan {
                     replacements: clear.into_iter().collect(),
-                    ..CommitPlan::reporting(Mutation::plain(result))
+                    ..Mutation::plan(result)
                 },
             ))
         },
@@ -5228,7 +5140,7 @@ pub(crate) fn record_agy_user_wait(
                 result.event_id = event_id.map(str::to_owned);
                 Ok(CommitPlan {
                     replacements,
-                    ..CommitPlan::reporting(Mutation::plain(result))
+                    ..Mutation::plan(result)
                 })
             };
             let skipped = |event_id| reporting(Disposition::Skipped, event_id, Vec::new());
@@ -5286,7 +5198,7 @@ pub(crate) fn record_agy_user_wait(
                     })?;
                     return Ok(CommitPlan {
                         replacements,
-                        ..CommitPlan::reporting(Mutation::plain(result))
+                        ..Mutation::plan(result)
                     });
                 }
                 AgyUserWait::Asked {
@@ -5359,13 +5271,13 @@ pub(crate) fn record_agy_user_wait(
             if !accepted(&result) {
                 // Covered, as by a newer activity or a clear: the follower asks
                 // again, the child's mark with it.
-                return Ok(CommitPlan::reporting(Mutation::plain(result)));
+                return Ok(Mutation::plan(result));
             }
             replacements
                 .extend(written.map(|record| Replacement::always(activity_path.clone(), record)));
             Ok(CommitPlan {
                 replacements,
-                ..CommitPlan::reporting(Mutation::plain(result))
+                ..Mutation::plan(result)
             })
         },
         |mutation| apply_observed_outputs(&resolved, &binding_id, mutation),
@@ -5919,8 +5831,7 @@ mod lifecycle_write_tests {
             LOCK_TIMEOUT,
             || {
                 apply_observed_outputs_with(&resolved, binding_id, &mutation, |_| {
-                    Err(AttentionError::new(
-                        DiagnosticCode::StatePermissions,
+                    Err(AttentionError::state_permissions(
                         "synthetic snapshot write failure",
                     ))
                 })
@@ -5957,8 +5868,7 @@ mod lifecycle_write_tests {
                 apply_observed_outputs_with(&resolved, binding_id, &mutation, |write| {
                     writes += 1;
                     if writes == 2 {
-                        return Err(AttentionError::new(
-                            DiagnosticCode::StatePermissions,
+                        return Err(AttentionError::state_permissions(
                             "synthetic prompt record write failure",
                         ));
                     }
@@ -6020,8 +5930,7 @@ mod lifecycle_write_tests {
             LOCK_TIMEOUT,
             || {
                 apply_observed_outputs_with(&resolved, binding_id, &fresh_stop_mutation, |_| {
-                    Err(AttentionError::new(
-                        DiagnosticCode::StatePermissions,
+                    Err(AttentionError::state_permissions(
                         "synthetic fresh stop lifecycle failure",
                     ))
                 })
@@ -6090,8 +5999,7 @@ mod lifecycle_write_tests {
             LOCK_TIMEOUT,
             || {
                 apply_observed_outputs_with(&resolved, binding_id, &heal_mutation, |_| {
-                    Err(AttentionError::new(
-                        DiagnosticCode::StatePermissions,
+                    Err(AttentionError::state_permissions(
                         "synthetic guard heal failure",
                     ))
                 })
@@ -6108,8 +6016,7 @@ mod lifecycle_write_tests {
                 apply_observed_outputs_with(&resolved, binding_id, &heal_mutation, |write| {
                     writes += 1;
                     if writes == 2 {
-                        return Err(AttentionError::new(
-                            DiagnosticCode::StatePermissions,
+                        return Err(AttentionError::state_permissions(
                             "synthetic lifecycle write failure",
                         ));
                     }

@@ -119,10 +119,7 @@ fn audit_state(root: &Path) -> (Vec<Value>, Vec<Diagnostic>) {
     let mut records = Vec::new();
     for path in files {
         let Some((kind, identity)) = RecordIdentity::locate(root, &path) else {
-            let error = AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                "unknown v2 state file is uninspected",
-            );
+            let error = AttentionError::invalid_record("unknown v2 state file is uninspected");
             diagnostics.push(naming_record(root, &path, error).diagnostic);
             continue;
         };
@@ -137,12 +134,8 @@ fn audit_state(root: &Path) -> (Vec<Value>, Vec<Diagnostic>) {
 }
 
 fn runtime_manifest_bytes() -> Result<Option<Vec<u8>>> {
-    let executable = std::env::current_exe().map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
-            "current executable path is unavailable",
-        )
-    })?;
+    let executable = std::env::current_exe()
+        .map_err(|_| AttentionError::probe_unavailable("current executable path is unavailable"))?;
     // Resolve the link before walking ancestors. macOS returns the symlink from
     // `current_exe()`, so a link on PATH would otherwise search the link's own
     // parents -- finding nothing, or worse, an unrelated `protocol/v2.json` that
@@ -154,22 +147,13 @@ fn runtime_manifest_bytes() -> Result<Option<Vec<u8>>> {
     }) else {
         return Ok(None);
     };
-    let file = fs::File::open(path).map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
-            "installed manifest is unreadable",
-        )
-    })?;
+    let file = fs::File::open(path)
+        .map_err(|_| AttentionError::probe_unavailable("installed manifest is unreadable"))?;
     let maximum = manifest()?.limits.max_json_bytes;
-    let bytes = read_bounded(file, maximum).map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
-            "installed manifest is unreadable",
-        )
-    })?;
+    let bytes = read_bounded(file, maximum)
+        .map_err(|_| AttentionError::probe_unavailable("installed manifest is unreadable"))?;
     if bytes.len() > maximum {
-        return Err(AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
+        return Err(AttentionError::probe_unavailable(
             "installed manifest exceeds its size bound",
         ));
     }

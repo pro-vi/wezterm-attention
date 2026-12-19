@@ -1093,8 +1093,7 @@ pub(crate) fn check_lifecycle_provider(record: &Value, provider: Option<&str>) -
     if record["provider"].as_str() == provider {
         Ok(())
     } else {
-        Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        Err(AttentionError::invalid_record(
             "lifecycle provider differs from selected binding",
         ))
     }
@@ -2254,8 +2253,7 @@ pub fn read_tab_publications(root: &Path) -> Result<(Vec<TabPublication>, Vec<Di
     // `read_dir` follows a symlink, and sweep deletes by the paths read here,
     // so a linked directory would aim the collection outside the state root.
     if fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "tab publication directory is a symlink",
         ));
     }
@@ -2265,8 +2263,7 @@ pub fn read_tab_publications(root: &Path) -> Result<(Vec<TabPublication>, Vec<Di
             return Ok((windows, diagnostics));
         }
         Err(_) => {
-            return Err(AttentionError::new(
-                DiagnosticCode::ProbeUnavailable,
+            return Err(AttentionError::probe_unavailable(
                 "tab publication directory could not be enumerated",
             ));
         }
@@ -2387,8 +2384,7 @@ fn tab_publication(
     incarnation: Option<&str>,
     limits: &crate::protocol::Limits,
 ) -> Result<TabPublication> {
-    let invalid =
-        || AttentionError::new(DiagnosticCode::RecordInvalid, "tab publication is invalid");
+    let invalid = || AttentionError::invalid_record("tab publication is invalid");
     // Any later schema is refused as one, whatever else it holds.
     let schema = value
         .get("schema")

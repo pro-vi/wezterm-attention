@@ -136,8 +136,7 @@ impl ClaimWrite {
         if current.get("address")
             != Some(&serde_json::to_value(&self.address).map_err(AttentionError::record_json)?)
         {
-            return Err(AttentionError::new(
-                DiagnosticCode::RecordInvalid,
+            return Err(AttentionError::invalid_record(
                 "claim interior address mismatches its path",
             ));
         }
@@ -296,16 +295,12 @@ pub fn claim_launch_at_tty(
                             .get("observed_mono_ns")
                             .and_then(Value::as_str)
                             .ok_or_else(|| {
-                                AttentionError::new(
-                                    DiagnosticCode::RecordInvalid,
-                                    "claim order is invalid",
-                                )
+                                AttentionError::invalid_record("claim order is invalid")
                             })?;
                         if observation.as_str() < current_order {
                             (Disposition::Ignored, current, false)
                         } else if observation == current_order {
-                            return Err(AttentionError::new(
-                                DiagnosticCode::RecordInvalid,
+                            return Err(AttentionError::invalid_record(
                                 "equal claim order has different content",
                             ));
                         } else {
@@ -503,8 +498,7 @@ pub fn publish_realm(
 ) -> Result<PublishReport> {
     if let Some(exclusions) = exclusions {
         if !crate::protocol::hex64_text(&exclusions.incarnation_id) {
-            return Err(AttentionError::new(
-                DiagnosticCode::RecordInvalid,
+            return Err(AttentionError::invalid_record(
                 "publication exclusions require a 64-character lowercase hex incarnation id",
             ));
         }
@@ -621,10 +615,7 @@ impl ClaimMode {
         match ClaimOwner::of(claim) {
             Ok(None) => Ok(Self::Shell),
             Ok(Some(owner)) => Ok(Self::SelfOwned(owner)),
-            Err(()) => Err(AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                "claim owner is invalid",
-            )),
+            Err(()) => Err(AttentionError::invalid_record("claim owner is invalid")),
         }
     }
 }
@@ -635,7 +626,7 @@ pub(crate) fn claim_launch_id(claim: &Value) -> Result<String> {
         .get("launch_id")
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .ok_or_else(|| AttentionError::new(DiagnosticCode::RecordInvalid, "claim has no launch id"))
+        .ok_or_else(|| AttentionError::invalid_record("claim has no launch id"))
 }
 
 fn parent_unverified(message: &str) -> AttentionError {
@@ -725,12 +716,8 @@ fn read_host_terminal(
             "this hook's parent belongs to another user",
         ));
     }
-    let unknown = || {
-        AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
-            "the agent's controlling terminal could not be read",
-        )
-    };
+    let unknown =
+        || AttentionError::probe_unavailable("the agent's controlling terminal could not be read");
     let (terminal, foreground_group) = match hook.terminal {
         ControllingTerminal::Device(device) => (device, hook.terminal_foreground_group),
         ControllingTerminal::Unknown => return Err(unknown()),
@@ -756,10 +743,7 @@ fn read_owner(
 ) -> Result<(ClaimOwner, HostReading)> {
     let reading = read_host(processes, asserted_host(env)?)?;
     let boot_session_id = processes.boot_session().ok_or_else(|| {
-        AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
-            "the boot session id could not be read",
-        )
+        AttentionError::probe_unavailable("the boot session id could not be read")
     })?;
     let owner = ClaimOwner {
         pid: reading.parent_pid,
@@ -910,10 +894,7 @@ impl HostProof {
         let reading = read_host_terminal(ports.processes, asserted_host(env)?)?
             .ok_or_else(detached_session)?;
         let boot_session_id = ports.processes.boot_session().ok_or_else(|| {
-            AttentionError::new(
-                DiagnosticCode::ProbeUnavailable,
-                "the boot session id could not be read",
-            )
+            AttentionError::probe_unavailable("the boot session id could not be read")
         })?;
         let (tty_path, tty_fingerprint) = recorded_terminal(claim)?;
         if ports.processes.terminal_device(&tty_path) != Some(reading.terminal) {
@@ -995,9 +976,7 @@ pub(crate) fn recorded_terminal(claim: &Value) -> Result<(String, String)> {
             .get(field)
             .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| {
-                AttentionError::new(DiagnosticCode::RecordInvalid, "claim has no terminal")
-            })
+            .ok_or_else(|| AttentionError::invalid_record("claim has no terminal"))
     };
     Ok((recorded("tty_path")?, recorded("tty_fingerprint")?))
 }
@@ -1157,8 +1136,7 @@ fn claim_for_host(
                             ));
                         }
                         OwnerState::Unknown => {
-                            return Err(AttentionError::new(
-                                DiagnosticCode::ProbeUnavailable,
+                            return Err(AttentionError::probe_unavailable(
                                 "whether the agent holding the pane's claim still runs could not be read",
                             ));
                         }
