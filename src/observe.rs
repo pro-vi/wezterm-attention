@@ -517,7 +517,7 @@ fn events_between(
     cursor: &ObserveCursor,
     state: &State,
     filters: &ObserveFilters,
-    latest_prompt: Option<&PromptReference>,
+    mut latest_prompt: Option<&PromptReference>,
 ) -> Vec<ObserveEvent> {
     let seen: BTreeSet<&str> = cursor
         .pools
@@ -525,7 +525,6 @@ fn events_between(
         .flat_map(|pool| pool.seen.iter().map(String::as_str))
         .collect();
     let mut events: Vec<(u8, ObserveEvent)> = Vec::new();
-    let mut prompt_ids = BTreeSet::new();
     if let Some(snapshot) = &state.lead {
         for item in snapshot.lead_observations() {
             if seen.contains(item.observation_id.as_str()) {
@@ -571,7 +570,7 @@ fn events_between(
                     .as_ref()
                     .is_none_or(|latest| latest.observation_id != item.observation_id)
             {
-                prompt_ids.insert(item.observation_id.as_str());
+                latest_prompt = latest_prompt.filter(|p| p.observation_id != item.observation_id);
                 events.push((0, base("prompt")));
             }
             if filters.request
@@ -606,7 +605,6 @@ fn events_between(
             .latest_prompt
             .as_ref()
             .is_none_or(|known| known.observation_id != latest.observation_id)
-        && !prompt_ids.contains(latest.observation_id.as_str())
         && !seen.contains(latest.observation_id.as_str())
     {
         events.push((

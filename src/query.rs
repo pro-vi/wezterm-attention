@@ -1837,11 +1837,13 @@ fn assemble_bindings(
                 .is_err()
         });
         read_all(elsewhere, &mut read, &mut diagnostics, true);
-        read.sort_by(|left, right| left.path.cmp(&right.path));
     }
     read.retain(|candidate| {
         candidate.admitted || sessions.contains(&session_key(&candidate.binding))
     });
+    if socket_scoped {
+        read.sort_by(|left, right| left.path.cmp(&right.path));
+    }
     listings.list_together(
         root,
         read.iter()

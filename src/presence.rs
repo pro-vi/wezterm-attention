@@ -186,9 +186,8 @@ fn reported(evidence: PaneEvidence, diagnostics: &mut Vec<Diagnostic>) -> (PaneP
     }
 }
 
-/// Takes earlier reads from the same assembly when available. A pane can skip
-/// the socket identity check before the look if the last pane confirmed it.
-/// The check after the look still runs, since the look may take a new listing.
+/// A socket confirmed earlier in this assembly needs only the check
+/// after listing, which can observe a change of incarnation.
 fn pane_evidence(
     root: &Path,
     address: &PaneAddress,
