@@ -1732,20 +1732,7 @@ fn hooks_publish_clears_the_activity_of_an_exited_agent_that_claimed_the_pane() 
     let binding = thinking_agent(&setup);
     // The fake agent started under another boot session than this machine's,
     // so the real process reader proves it gone.
-    let mut master = 0;
-    let mut slave = 0;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let (master, slave) = crate::pty::open_pty();
     let stdin = unsafe { fs::File::from_raw_fd(libc::dup(slave)) };
     let output = rust_command(&setup)
         .env_remove("WEZTERM_ATTENTION_LAUNCH_ID")

@@ -1,5 +1,7 @@
 #[path = "support/executables.rs"]
 mod executables;
+#[path = "support/pty.rs"]
+mod pty;
 #[path = "support/trusted_scratch.rs"]
 mod trusted_scratch;
 
@@ -16,6 +18,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pty::open_pty;
 use serde_json::{Value, json};
 use trusted_scratch::TrustedScratch;
 use uuid::Uuid;
@@ -352,26 +355,6 @@ fn publish_socket(
         environment,
         runtime,
     )
-}
-
-#[track_caller]
-fn open_pty() -> (libc::c_int, libc::c_int) {
-    let (mut master, mut slave) = (0, 0);
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0,
-        "open disposable pty: {}",
-        std::io::Error::last_os_error()
-    );
-    (master, slave)
 }
 
 fn fill_tty_output_queue(fd: libc::c_int) -> usize {

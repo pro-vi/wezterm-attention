@@ -113,18 +113,6 @@ fn hold_hook(setup: &Setup, payload: &Value, check: &Path, extra: &[&str]) -> st
     event_hook(setup, provider, name, &flags, payload)
 }
 
-fn event_hook(
-    setup: &Setup,
-    provider: &str,
-    name: &str,
-    flags: &[&str],
-    payload: &Value,
-) -> std::process::Output {
-    let mut arguments = vec!["hooks", "event", provider, name];
-    arguments.extend_from_slice(flags);
-    run_hook(setup, &arguments, payload)
-}
-
 #[track_caller]
 fn assert_hook_success(output: &std::process::Output) {
     assert!(

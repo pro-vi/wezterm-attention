@@ -704,19 +704,7 @@ pub(super) mod real_processes {
         pub(in super::super) fn new() -> Self {
             let scratch = Scratch::new();
             let socket = UnixListener::bind(scratch.0.join("mux.sock")).expect("bind socket");
-            let (mut master, mut slave) = (0, 0);
-            assert_eq!(
-                unsafe {
-                    libc::openpty(
-                        &mut master,
-                        &mut slave,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                },
-                0
-            );
+            let (master, slave) = crate::pty::open_pty();
             drain(master);
             let tty_path = wezterm_attention::wezterm::tty_path_from_fd(slave).expect("tty path");
             let wezterm = scratch.0.join("wezterm");

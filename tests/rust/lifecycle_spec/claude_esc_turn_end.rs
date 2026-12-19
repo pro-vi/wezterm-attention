@@ -500,7 +500,6 @@ fn lead_prompt(env: &BTreeMap<String, String>) -> ProviderEvent {
     )
 }
 
-/// With `CLAUDE_CONFIG_DIR` set, the status file is in that directory.
 #[test]
 fn a_claude_prompt_follows_the_status_file_in_its_configuration_directory() {
     let setup = Setup::new();

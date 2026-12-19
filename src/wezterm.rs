@@ -1725,6 +1725,10 @@ pub fn tty_path_from_fd(fd: libc::c_int) -> Result<String> {
 }
 
 #[cfg(test)]
+#[path = "../tests/rust/support/pty.rs"]
+mod pty;
+
+#[cfg(test)]
 mod tests {
     use crate::protocol::DiagnosticCode;
     use std::fs::OpenOptions;
@@ -2319,19 +2323,7 @@ mod tests {
         );
         traced.wait().expect("reap the traced sleeper");
 
-        let (mut master, mut slave) = (0, 0);
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
+        let (master, slave) = super::pty::open_pty();
         let mut attached = sleeper_in_its_own_session(Some(slave), false);
         let pid = i32::try_from(attached.id()).expect("pid");
         let facts = agrees_with_proc_pidinfo(pid);
@@ -2378,20 +2370,7 @@ mod tests {
     #[test]
     fn only_a_character_device_names_a_terminal_device() {
         use super::{ProcessInspector, SystemProcessInspector};
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
+        let (master, slave) = super::pty::open_pty();
         let path = tty_path_from_fd(slave).expect("tty path");
         let device = SystemProcessInspector.terminal_device(&path);
         use std::os::unix::fs::MetadataExt;
@@ -2411,34 +2390,8 @@ mod tests {
 
     #[test]
     fn write_revalidates_the_descriptor_returned_by_open() {
-        let mut first_master = 0;
-        let mut first_slave = 0;
-        let mut second_master = 0;
-        let mut second_slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut first_master,
-                    &mut first_slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut second_master,
-                    &mut second_slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
+        let (first_master, first_slave) = super::pty::open_pty();
+        let (second_master, second_slave) = super::pty::open_pty();
         let first_path = tty_path_from_fd(first_slave).expect("first tty path");
         let second_path = tty_path_from_fd(second_slave).expect("second tty path");
         let expected = tty_fingerprint(&first_path).expect("first fingerprint");

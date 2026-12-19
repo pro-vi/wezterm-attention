@@ -39,26 +39,7 @@ fn hook(
     for consumer in consumers {
         command.arg("--consumer").arg(consumer);
     }
-    command
-        .args(extra)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(payload).unwrap())
-        .unwrap();
-    child.wait_with_output().unwrap()
-}
-
-#[track_caller]
-fn read_delivery(path: &Path) -> Value {
-    let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-    serde_json::from_slice(&bytes)
-        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+    run_with_json(command.args(extra), payload)
 }
 
 fn apply(setup: &Setup, event: &ProviderEvent, order: &str) -> HookOutcome {
@@ -155,7 +136,7 @@ fn admitted_content_is_transient_scoped_and_runs_after_locks_release() {
                     && !diagnostics.contains("CHILD-OUTPUT")
                     && !diagnostics.contains("CHILD-ERROR")
             );
-            let delivery = read_delivery(&sink);
+            let delivery = json_record(&sink);
             assert_eq!(
                 delivery[content],
                 json!({"availability":"available", "text":text})
@@ -478,7 +459,7 @@ fn prompt_cli_opt_in_limits_and_rejection_do_not_leak_content() {
         assert!(output.status.success());
         assert!(output.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC-PROMPT-SENTINEL"));
-        let delivery = read_delivery(&sink);
+        let delivery = json_record(&sink);
         assert_eq!(delivery["prompt"], expected);
         fs::remove_file(&sink).unwrap();
     }
@@ -502,7 +483,7 @@ fn prompt_cli_opt_in_limits_and_rejection_do_not_leak_content() {
         &args,
     );
     assert!(output.status.success());
-    let delivery = read_delivery(&sink);
+    let delivery = json_record(&sink);
     assert_eq!(delivery["prompt"], availability("too_large"));
     assert_eq!(delivery["reply"], availability("unsupported"));
     fs::remove_file(&sink).unwrap();

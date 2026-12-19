@@ -25,8 +25,7 @@ fn prompt_path(setup: &Setup, provider: &str) -> PathBuf {
 }
 
 fn prompt_record(setup: &Setup, provider: &str) -> Value {
-    serde_json::from_slice(&fs::read(prompt_path(setup, provider)).expect("prompts.json"))
-        .expect("prompts JSON")
+    json_record(&prompt_path(setup, provider))
 }
 
 fn prompt_ids(lifecycle: &Value) -> Vec<String> {

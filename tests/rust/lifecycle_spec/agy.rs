@@ -183,9 +183,7 @@ fn agy_hook_cli(
     payload: &Value,
     extra: &[&str],
 ) -> std::process::Output {
-    let mut args = vec!["hooks", "event", "agy", event_name];
-    args.extend_from_slice(extra);
-    run_hook(setup, &args, payload)
+    event_hook(setup, "agy", event_name, extra, payload)
 }
 
 #[track_caller]

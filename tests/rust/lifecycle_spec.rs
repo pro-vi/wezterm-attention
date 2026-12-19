@@ -31,6 +31,9 @@ use wezterm_attention::wezterm::{
 #[path = "support/executables.rs"]
 mod executables;
 
+#[path = "support/pty.rs"]
+mod pty;
+
 #[path = "support/snapshot_fixtures.rs"]
 mod snapshot_fixtures;
 
@@ -949,10 +952,40 @@ fn tool_post_failure_and_future_snapshot_preserve_badge_identity() {
     );
     assert_eq!(result.disposition, "partial");
     assert_eq!(
+        result.diagnostic.unwrap().code,
+        DiagnosticCode::FutureSchema
+    );
+    assert_eq!(
         fs::read(directory.join("lifecycle.json")).unwrap(),
         future_bytes
     );
     assert_eq!(fs::read(directory.join("activity.json")).unwrap(), badge);
+}
+
+#[test]
+fn a_stop_cannot_quarantine_an_unreadable_history() {
+    let setup = Setup::started("claude", "read-error");
+    setup.apply_hook("claude", "UserPromptSubmit", "read-error", json!({}), 300);
+    let path = setup
+        .binding_dir("claude", "read-error")
+        .join("lifecycle.json");
+    let original = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("retained"), &original).unwrap();
+    let result = setup.apply_hook(
+        "claude",
+        "Stop",
+        "read-error",
+        json!({"stop_hook_active":false}),
+        400,
+    );
+    assert_eq!(result.disposition, "partial");
+    assert_eq!(
+        result.diagnostic.unwrap().code,
+        DiagnosticCode::ProbeUnavailable
+    );
+    assert_eq!(fs::read(path.join("retained")).unwrap(), original);
 }
 
 #[test]
@@ -1094,19 +1127,7 @@ fn actual_pi_runner_dispatches_through_the_real_writer() {
     // Pi runs on the terminal the pane's shell claimed from, as Pi started
     // from a claiming shell does: the writer it starts is checked against
     // that terminal in the kernel's process table.
-    let (mut master, mut slave) = (0, 0);
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let (master, slave) = pty::open_pty();
     let mut name = [0_u8; 1024];
     assert_eq!(
         unsafe { libc::ttyname_r(slave, name.as_mut_ptr().cast(), name.len()) },
@@ -1633,6 +1654,21 @@ fn write_agy_child_link(
 #[track_caller]
 fn run_hook(setup: &Setup, arguments: &[&str], payload: &Value) -> Output {
     run_with_json(rust_command(setup).args(arguments), payload)
+}
+
+fn event_hook(
+    setup: &Setup,
+    provider: &str,
+    name: &str,
+    flags: &[&str],
+    payload: &Value,
+) -> Output {
+    run_with_json(
+        rust_command(setup)
+            .args(["hooks", "event", provider, name])
+            .args(flags),
+        payload,
+    )
 }
 
 fn payload(provider: &str, event: &str, session: &str, patch: Value) -> Value {
@@ -2833,20 +2869,7 @@ fn hook_observation_is_captured_before_waiting_for_stdin() {
 fn prompt_return_failure_does_not_block_tty_publication() {
     let setup = Setup::started("claude", "session-a");
     write_foreign_pointer(&setup);
-    let mut master = 0;
-    let mut slave = 0;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let (master, slave) = pty::open_pty();
     let stdin = unsafe { fs::File::from_raw_fd(libc::dup(slave)) };
     let output = rust_command(&setup)
         .args(["hooks", "publish", "--json"])

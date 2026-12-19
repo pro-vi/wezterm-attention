@@ -385,9 +385,7 @@ local function write_json_path(path, value)
   write_json_file(path, value)
 end
 
---- Write the shared fixture's state tree, optionally under another pane's
---- address. Create the directories together, then write the records in the
---- order given by the fixture.
+--- A new realm or pane must keep the fixture's incarnation in the paths.
 local function materialize_state_case(address)
   local original_realm = protocol_fixture.wire_sample.address.realm_id
   local paths, directories, seen = {}, {}, {}
@@ -2256,7 +2254,7 @@ test("a thinking pane animates from the wall clock", function()
   local samples = protocol_fixture.record_samples
   local pane_root = fixture_pane_dir()
   local activity_path = fixture_binding_dir() .. "/activity.json"
-  local activity = decode_json(encode_json(samples.activity))
+  local activity = copy_json(samples.activity)
   activity.type = "thinking"
   write_json_path(activity_path, activity)
   -- The fixture's review flag outranks thinking; this is about the spinner.
@@ -2517,7 +2515,7 @@ test("a pane's published identity is bounded before it is read", function()
 end)
 
 test("a v2 identity naming another pane is refused in a local pane", function()
-  local wire = decode_json(encode_json(protocol_fixture.wire_sample))
+  local wire = copy_json(protocol_fixture.wire_sample)
   local foreign = internal.resolve_pane_read(mux_pane(4299, { attention = wire }))
   assert(foreign.kind == "invalid", "a local pane printed pane 42's identity and was believed")
   local own = internal.resolve_pane_read(mux_pane(tonumber(wire.address.pane_id), { attention = wire }))
@@ -3609,7 +3607,7 @@ test("count-only keeps the default colors", function()
   local review_path = fixture_pane_dir() .. "/reviews/" .. samples.review.owner_key .. ".json"
   os.remove(review_path)
   local binding_dir = fixture_binding_dir()
-  local clear = decode_json(encode_json(samples.activity_clear))
+  local clear = copy_json(samples.activity_clear)
   clear.observed_mono_ns = "00000000004000000000"
   write_json_path(binding_dir .. "/activity-clear.json", clear)
   -- The fixture's session has ended, and an ended session has no children
@@ -4492,7 +4490,7 @@ end)
 
 test("activity TTL uses written Unix time while event order stays monotonic", function()
   local samples = protocol_fixture.record_samples
-  local activity = decode_json(encode_json(samples.activity))
+  local activity = copy_json(samples.activity)
   activity.ttl_ms = 600000
   local activity_path = fixture_binding_dir() .. "/activity.json"
   write_json_path(activity_path, activity)
@@ -4519,7 +4517,7 @@ end)
 test("a renewed thinking activity stays shown past its first write and sends no new view", function()
   materialize_state_case()
   local samples = protocol_fixture.record_samples
-  local activity = decode_json(encode_json(samples.activity))
+  local activity = copy_json(samples.activity)
   activity.type = "thinking"
   activity.ttl_ms = 30000
   activity.written_at_unix_ns = "00000000010000000000"
@@ -4549,7 +4547,7 @@ test("a record written after the poll's clock sample is fresh, not clock skew", 
   materialize_state_case()
   local samples = protocol_fixture.record_samples
   local activity_path = fixture_binding_dir() .. "/activity.json"
-  local activity = decode_json(encode_json(samples.activity))
+  local activity = copy_json(samples.activity)
   activity.ttl_ms = 600000
   activity.written_at_unix_ns = "00000000610000000005"
   write_json_path(activity_path, activity)
@@ -4573,7 +4571,7 @@ test("an activity clear watermark hides older activity and permits newer activit
   materialize_state_case()
   local samples = protocol_fixture.record_samples
   local binding_dir = fixture_binding_dir()
-  local clear = decode_json(encode_json(samples.activity_clear))
+  local clear = copy_json(samples.activity_clear)
   clear.observed_mono_ns = "00000000004000000000"
   write_json_path(binding_dir .. "/activity-clear.json", clear)
 
@@ -4584,7 +4582,7 @@ test("an activity clear watermark hides older activity and permits newer activit
     fixture_now, { dir = test_dir, glob = wezterm.glob })
   assert(hidden.activity_type == nil, "the clear watermark must hide an older activity")
 
-  local newer = decode_json(encode_json(samples.activity))
+  local newer = copy_json(samples.activity)
   newer.event_id = "00000000-0000-4000-8000-000000000013"
   newer.observed_mono_ns = "00000000005000000000"
   write_json_path(binding_dir .. "/activity.json", newer)
@@ -4611,7 +4609,7 @@ test("a newer same-binding confirmation reopens an older end snapshot", function
   materialize_state_case()
   local samples = protocol_fixture.record_samples
   local binding_path = fixture_binding_dir() .. "/binding.json"
-  local binding = decode_json(encode_json(samples.binding))
+  local binding = copy_json(samples.binding)
   binding.observed_mono_ns = "00000000005000000000"
   binding.event_id = "00000000-0000-4000-8000-000000000014"
   write_json_path(binding_path, binding)
@@ -4629,10 +4627,10 @@ test("an end naming its binding event ends it though its stamp is older, as afte
   local bindings = fixture_binding_dir()
   -- The monotonic clock restarts at boot: an end written after a reboot
   -- carries a smaller stamp than the binding recorded before it.
-  local binding = decode_json(encode_json(samples.binding))
+  local binding = copy_json(samples.binding)
   binding.observed_mono_ns = "00000000005000000000"
   write_json_path(bindings .. "/binding.json", binding)
-  local ending = decode_json(encode_json(samples.binding_end))
+  local ending = copy_json(samples.binding_end)
   ending.binding_event_id = binding.event_id
   write_json_path(bindings .. "/end.json", ending)
   local function phase(pane_id)
@@ -4765,7 +4763,7 @@ test("an invalid or future identity is diagnosed and shows nothing", function()
   assert(#malformed_errors == 1 and malformed_errors[1]:find("record_invalid", 1, true),
     "malformed identity must be diagnosed distinctly")
 
-  local future = decode_json(encode_json(protocol_fixture.wire_sample))
+  local future = copy_json(protocol_fixture.wire_sample)
   future.wire = 3
   local future_pane = { id = 7783, domain = "unix", published = 7781, attention = future }
   attention.poll(window_double({ tabs = { { future_pane } }, focused = false }))
@@ -4776,7 +4774,7 @@ test("an invalid or future identity is diagnosed and shows nothing", function()
 end)
 
 test("a core interior-address mismatch makes the v2 view invalid", function()
-  local mismatched_wire = decode_json(encode_json(protocol_fixture.wire_sample))
+  local mismatched_wire = copy_json(protocol_fixture.wire_sample)
   mismatched_wire.address.pane_id = "43"
   local bad_claim_path = fixture_pane_dir(mismatched_wire.address) .. "/claim.json"
   write_json_path(bad_claim_path, protocol_fixture.record_samples.claim)
@@ -4795,9 +4793,9 @@ test("a core interior-address mismatch makes the v2 view invalid", function()
 end)
 
 test("a future core record stays visible as future schema", function()
-  local future_wire = decode_json(encode_json(protocol_fixture.wire_sample))
+  local future_wire = copy_json(protocol_fixture.wire_sample)
   future_wire.address.pane_id = "44"
-  local future_claim = decode_json(encode_json(protocol_fixture.record_samples.claim))
+  local future_claim = copy_json(protocol_fixture.record_samples.claim)
   future_claim.schema = 4
   future_claim.address.pane_id = "44"
   local claim_path = fixture_pane_dir(future_wire.address) .. "/claim.json"
@@ -4987,7 +4985,7 @@ test("cache recovery never crosses a launch identity boundary", function()
   } } }, focused = false })
   attention.poll(original_window, fixture_poll_options())
 
-  local next_wire = decode_json(encode_json(original_wire))
+  local next_wire = copy_json(original_wire)
   next_wire.launch_id = "00000000-0000-4000-8000-000000000020"
   local claim_path = fixture_pane_dir(next_wire.address) .. "/claim.json"
   local next_window = window_double({ tabs = { { {
@@ -5037,18 +5035,18 @@ end)
 
 test("an unbound launch reads and applies its exact acknowledgement", function()
   local samples = protocol_fixture.record_samples
-  local wire = decode_json(encode_json(protocol_fixture.wire_sample))
+  local wire = copy_json(protocol_fixture.wire_sample)
   wire.address.pane_id = "45"
   wire.launch_id = "00000000-0000-4000-8000-000000000021"
-  local claim = decode_json(encode_json(samples.claim))
+  local claim = copy_json(samples.claim)
   claim.address.pane_id = wire.address.pane_id
   claim.launch_id = wire.launch_id
-  local activity = decode_json(encode_json(samples.activity))
+  local activity = copy_json(samples.activity)
   activity.address.pane_id = wire.address.pane_id
   activity.launch_id = wire.launch_id
   activity.target = { kind = "launch" }
   activity.event_id = "00000000-0000-4000-8000-000000000022"
-  local acknowledgement = decode_json(encode_json(samples.acknowledgement))
+  local acknowledgement = copy_json(samples.acknowledgement)
   acknowledgement.address.pane_id = wire.address.pane_id
   acknowledgement.launch_id = wire.launch_id
   acknowledgement.target = { kind = "launch" }
@@ -5104,7 +5102,7 @@ end
 
 test("a fresh binding pointer prevents recovery of an older binding", function()
   local window, key, _, launch_root = seed_record_recovery(9011)
-  local pointer = decode_json(encode_json(protocol_fixture.record_samples.current_binding))
+  local pointer = copy_json(protocol_fixture.record_samples.current_binding)
   local old_binding_id = pointer.binding_id
   pointer.binding_id = string.rep("a", 64)
   write_json_path(launch_root .. "/current-binding.json", pointer)
@@ -5124,11 +5122,11 @@ end)
 test("fresh acknowledgement and stopped child survive an unrelated review read failure", function()
   local window, key, pane_root, _, records_root = seed_record_recovery(9012)
   local samples = protocol_fixture.record_samples
-  local stopped = decode_json(encode_json(samples.child_presence_set))
+  local stopped = copy_json(samples.child_presence_set)
   stopped.revision = "00000000-0000-4000-8000-000000000030"
   stopped.live = {}
   write_child_set(records_root .. "/children.json", stopped)
-  local acknowledgement = decode_json(encode_json(samples.acknowledgement))
+  local acknowledgement = copy_json(samples.acknowledgement)
   acknowledgement.activity_event_id = samples.activity.event_id
   write_json_path(records_root .. "/ack.json", acknowledgement)
 
@@ -5387,8 +5385,8 @@ test("Alt+B uses full addresses and clearing leaves other owners and activity", 
   assert(not path_exists(pane_b_root .. "/reviews/" .. user_key .. ".json"),
     "a same-number pane in another realm must not be flagged")
 
-  local other = decode_json(encode_json(samples.review))
-  other.address = decode_json(encode_json(wire_b.address))
+  local other = copy_json(samples.review)
+  other.address = copy_json(wire_b.address)
   other.owner_id = "pi-bus"
   other.owner_key = internal.sha256(other.owner_id)
   other.event_id = "00000000-0000-4000-8000-000000000041"
@@ -5874,7 +5872,7 @@ test("lifecycle facts reach the cached reader without changing the badge", funct
   end
   view.lifecycle.observations[1].actor.kind = "mutated"
   assert(reloaded.get_attention_view(pane).lifecycle.observations[1].actor.kind == "lead")
-  local ack = decode_json(encode_json(samples.acknowledgement))
+  local ack = copy_json(samples.acknowledgement)
   ack.activity_event_id = samples.activity.event_id
   write_json_path(binding_dir .. "/ack.json", ack)
   -- Reopened, so its children count, and then its children stop: the writer's
@@ -5882,7 +5880,7 @@ test("lifecycle facts reach the cached reader without changing the badge", funct
   os.remove(binding_dir .. "/end.json")
   reloaded.poll(window, fixture_poll_options())
   assert(reloaded.get_attention_view(pane).subagents == 2, "precondition: the set's children count")
-  local stopped = decode_json(encode_json(samples.child_presence_set))
+  local stopped = copy_json(samples.child_presence_set)
   stopped.live = {}
   write_child_set(binding_dir .. "/children.json", stopped)
   local ok, failure = call_with_denied_open(binding_dir .. "/lifecycle.json", "Permission denied", reloaded.poll, window, { now_unix_ns = "00000000000000000000", call_after = function() end })
@@ -5904,8 +5902,8 @@ test("lifecycle facts reach the cached reader without changing the badge", funct
   assert(#reloaded.get_attention_view(pane).lifecycle.observations == 2)
   local next_id = string.rep("e", 64)
   local launch_dir = assert(binding_dir:match("^(.*)/bindings/[^/]+$"))
-  local next_binding = decode_json(encode_json(samples.binding)); next_binding.binding_id = next_id
-  local next_pointer = decode_json(encode_json(samples.current_binding)); next_pointer.binding_id = next_id
+  local next_binding = copy_json(samples.binding); next_binding.binding_id = next_id
+  local next_pointer = copy_json(samples.current_binding); next_pointer.binding_id = next_id
   write_json_path(launch_dir .. "/bindings/" .. next_id .. "/binding.json", next_binding)
   write_json_path(launch_dir .. "/current-binding.json", next_pointer)
   local denied = launch_dir .. "/bindings/" .. next_id .. "/lifecycle.json"
@@ -5921,12 +5919,12 @@ end)
 test("question publication, tool return, and badge dismissal stay independent", function()
   local wire = materialize_v2_fixture(9971)
   local samples = protocol_fixture.record_samples
-  local binding = decode_json(encode_json(samples.binding))
+  local binding = copy_json(samples.binding)
   binding.address, binding.provider = wire.address, "codex"
   local directory = fixture_binding_dir(wire, binding.binding_id)
   write_json_path(directory .. "/binding.json", binding)
   os.remove(directory .. "/end.json")
-  local children = decode_json(encode_json(samples.child_presence_set))
+  local children = copy_json(samples.child_presence_set)
   children.address, children.provider = wire.address, "codex"
   write_child_set(directory .. "/children.json", children)
   local fixture = read_lifecycle_fixture()
@@ -6090,13 +6088,13 @@ test("twenty full lifecycle panes keep polling and getter work bounded", functio
     for _, entry in ipairs(protocol_fixture.state_case.files) do
       paths[#paths + 1] = test_dir .. "/" .. entry.path:gsub("/panes/42/", "/panes/" .. id .. "/", 1)
     end
-    local snapshot = decode_json(encode_json(fixture.by_id.tool_preflight))
+    local snapshot = copy_json(fixture.by_id.tool_preflight)
     snapshot.address, snapshot.launch_id = wire.address, wire.launch_id
     snapshot.binding_id, snapshot.provider = protocol_fixture.record_samples.binding.binding_id, "claude"
     snapshot.pools.requests.observations, snapshot.pools.general.observations = {}, {}
     for member = 1, 64 do
       for _, pool in ipairs({ "requests", "general" }) do
-        local item = decode_json(encode_json(fixture.by_id.tool_preflight.pools.general.observations[1]))
+        local item = copy_json(fixture.by_id.tool_preflight.pools.general.observations[1])
         item.observation_id = string.format("00000000-0000-4000-8000-%012d", member + (pool == "requests" and 1000 or 2000))
         item.observed_mono_ns = string.format("%020d", member)
         item.correlation = { tool_call_id = pool .. member }
@@ -6154,7 +6152,7 @@ test("an unchanged record is not parsed again, and a changed one is", function()
   local fixture = read_lifecycle_fixture()
   local id = 11101
   local wire = materialize_v2_fixture(id)
-  local snapshot = decode_json(encode_json(fixture.by_id.tool_preflight))
+  local snapshot = copy_json(fixture.by_id.tool_preflight)
   snapshot.address, snapshot.launch_id = wire.address, wire.launch_id
   snapshot.binding_id, snapshot.provider = protocol_fixture.record_samples.binding.binding_id, "claude"
   -- The harness encoder writes an empty table as {}, which is not an
@@ -6162,7 +6160,7 @@ test("an unchanged record is not parsed again, and a changed one is", function()
   snapshot.pools.requests.observations, snapshot.pools.general.observations = {}, {}
   for member = 1, 2 do
     for _, pool in ipairs({ "requests", "general" }) do
-      local item = decode_json(encode_json(fixture.by_id.tool_preflight.pools.general.observations[1]))
+      local item = copy_json(fixture.by_id.tool_preflight.pools.general.observations[1])
       item.observation_id = string.format("00000000-0000-4000-8000-%012d", member + (pool == "requests" and 100 or 200))
       item.observed_mono_ns = string.format("%020d", member)
       item.correlation = { tool_call_id = pool .. member }
@@ -6209,14 +6207,14 @@ test("the children's lifecycle evidence reaches the view unless lifecycle.json c
   local id = 11102
   local wire = materialize_v2_fixture(id)
   local function snapshot_of(kind, actor, first_id)
-    local snapshot = decode_json(encode_json(fixture.by_id.tool_preflight))
+    local snapshot = copy_json(fixture.by_id.tool_preflight)
     snapshot.kind = kind
     snapshot.address, snapshot.launch_id = wire.address, wire.launch_id
     snapshot.binding_id, snapshot.provider = protocol_fixture.record_samples.binding.binding_id, "claude"
     -- The harness encoder writes an empty table as {}, which is not an
     -- observation array, so both pools always hold something.
     for index, pool in ipairs({ "requests", "general" }) do
-      local item = decode_json(encode_json(fixture.by_id.tool_preflight.pools.general.observations[1]))
+      local item = copy_json(fixture.by_id.tool_preflight.pools.general.observations[1])
       item.observation_id = string.format("00000000-0000-4000-8000-%012d", first_id + index)
       item.observed_mono_ns = string.format("%020d", first_id + index)
       item.correlation = { tool_call_id = kind .. pool }
@@ -6247,7 +6245,7 @@ test("the children's lifecycle evidence reaches the view unless lifecycle.json c
     parses = 0
     instance.poll(window, options)
     assert(parses == 0, "two unchanged snapshots were parsed again: " .. parses .. " parses")
-    local item = decode_json(encode_json(children.pools.general.observations[1]))
+    local item = copy_json(children.pools.general.observations[1])
     item.observation_id = "00000000-0000-4000-8000-000000000299"
     item.observed_mono_ns = string.format("%020d", 299)
     item.correlation = { tool_call_id = "later" }
@@ -6285,7 +6283,7 @@ test("the children's lifecycle evidence reaches the view unless lifecycle.json c
     end)
     assert(corrupt.availability == "invalid" and #corrupt.observations == 0
       and #corrupt.diagnostics == 1, "children's evidence was shown beside a corrupt lifecycle.json")
-    local newer = decode_json(encode_json(lead))
+    local newer = copy_json(lead)
     newer.schema = newer.schema + 1
     local future = lead_poll(function(path) write_json_path(path, newer) end)
     assert(future.availability == "unsupported" and #future.observations == 0
@@ -6300,8 +6298,8 @@ end)
 test("a stray children's lifecycle file beside a provider without sub-agents is not read", function()
   local id = 11177
   local wire = materialize_v2_fixture(id)
-  local binding = decode_json(encode_json(protocol_fixture.record_samples.binding))
-  binding.address = decode_json(encode_json(wire.address))
+  local binding = copy_json(protocol_fixture.record_samples.binding)
+  binding.address = copy_json(wire.address)
   binding.provider = "pi"
   local binding_dir = fixture_binding_dir(wire, binding.binding_id)
   write_json_path(binding_dir .. "/binding.json", binding)
@@ -6396,7 +6394,7 @@ test("GUI callback has per-window baselines and detached lifecycle updates", fun
   local w2 = window_double({window_id=13012,tabs={{{id=13012,domain="mux",attention=wire}}},focused=false})
   local options = fixture_poll_options()
   instance.apply_to_config({}, {auto_poll=false,dir=test_dir,review_key=false,settled_title_fallback=false,on_view_change=function(message)
-    messages[#messages+1] = decode_json(encode_json(message))
+    messages[#messages+1] = copy_json(message)
     if message.view then message.view.provider="mutated"; message.scope.address.pane_id="mutated" end
     instance.poll(w1,options) -- reentrant delivery cannot recurse or mutate the baseline
   end})
@@ -6483,7 +6481,7 @@ test("GUI callback preserves binding targets through unavailable reads and repla
   assert(ok, problem)
   assert(messages[#messages].kind=="updated" and messages[#messages].scope.target.binding_id==samples.binding.binding_id)
   instance.poll(window,options); assert(messages[#messages].kind=="updated")
-  local pointer=decode_json(encode_json(samples.current_binding));pointer.address=wire.address;pointer.binding_id=string.rep("b",64)
+  local pointer=copy_json(samples.current_binding);pointer.address=wire.address;pointer.binding_id=string.rep("b",64)
   local count=#messages;write_json_path(launch.."/current-binding.json",pointer);instance.poll(window,options)
   assert(#messages==count+2 and messages[count+1].kind=="scope_lost" and messages[count+2].kind=="initial")
   assert(messages[count+2].scope.target.binding_id==pointer.binding_id and messages[count+2].view.provider==nil
@@ -6492,7 +6490,7 @@ test("GUI callback preserves binding targets through unavailable reads and repla
   assert(messages[#messages].kind=="initial" and messages[#messages].scope.target.kind=="launch")
   pointer.binding_id=samples.binding.binding_id;write_json_path(launch.."/current-binding.json",pointer);instance.poll(window,options)
   assert(messages[#messages].kind=="initial" and messages[#messages].scope.target.kind=="binding")
-  local ended=decode_json(encode_json(samples.binding_end));ended.address=wire.address;ended.observed_mono_ns="00000000009000000000"
+  local ended=copy_json(samples.binding_end);ended.address=wire.address;ended.observed_mono_ns="00000000009000000000"
   write_json_path(launch.."/bindings/"..pointer.binding_id.."/end.json",ended);instance.poll(window,options)
   assert(messages[#messages].kind=="updated" and messages[#messages].view.binding_phase=="ended")
   assert(messages[#messages].view.provider_session_id==samples.binding.provider_session_id

@@ -10,7 +10,13 @@ pub(crate) fn all() -> &'static Value {
             serde_json::from_str(include_str!("../../fixtures/lifecycle/observations.json"))
                 .unwrap();
         let fields = fixtures["snapshot_fields"].take();
+        let mut ids = std::collections::BTreeSet::new();
         for case in fixtures["cases"].as_array_mut().unwrap() {
+            let id = case["id"].as_str().unwrap();
+            assert!(
+                ids.insert(id.to_owned()),
+                "duplicate lifecycle fixture {id}"
+            );
             let value = case["value"].as_object_mut().unwrap();
             for (key, field) in fields.as_object().unwrap() {
                 assert!(

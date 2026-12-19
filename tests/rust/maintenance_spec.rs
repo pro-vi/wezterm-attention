@@ -30,6 +30,9 @@ use wezterm_attention::wezterm::{
     Clock, PaneLister, PaneRow, Presence, ProcessProbe, RuntimePorts, TtyWriter,
 };
 
+#[path = "support/pty.rs"]
+mod pty;
+
 #[path = "maintenance_spec/bindings_socket.rs"]
 mod bindings_socket;
 

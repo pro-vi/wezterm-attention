@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use pty::open_pty;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[path = "support/executables.rs"]
 mod executables;
+#[path = "support/pty.rs"]
+mod pty;
 #[path = "support/trusted_scratch.rs"]
 mod trusted_scratch;
 
@@ -199,31 +202,20 @@ fn spawn_with_pipes(command: &mut Command) -> std::io::Result<Child> {
         .spawn()
 }
 
+#[track_caller]
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn repo_file(path: &str) -> String {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join(path)
         .to_string_lossy()
         .into_owned()
-}
-
-#[track_caller]
-fn open_pty() -> (libc::c_int, libc::c_int) {
-    let (mut master, mut slave) = (0, 0);
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0,
-        "open disposable pty: {}",
-        std::io::Error::last_os_error()
-    );
-    (master, slave)
 }
 
 fn count_named_files(root: &Path, name: &str) -> usize {
@@ -304,11 +296,7 @@ fn zsh_explicit_claim_uses_selected_ids_and_clears_inherited_id_on_failure() {
         .args(["-f", "-c", &script])
         .output()
         .expect("run zsh");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let selected = String::from_utf8(output.stdout).expect("stdout");
     assert!(
         selected
@@ -352,11 +340,7 @@ fn bash_automatic_claim_preserves_debug_trap_and_keeps_pending_publication_id() 
         .args(["--noprofile", "--norc", "-c", &script])
         .output()
         .expect("run bash");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert!(
         String::from_utf8_lossy(&output.stdout)
             .contains("SELECTED=00000000-0000-4000-8000-000000000202")
@@ -707,11 +691,7 @@ fn installed_default_shim_claims_without_python_on_path() {
         libc::close(master);
         libc::close(slave);
     }
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let envelope: Value = serde_json::from_slice(&output.stdout).expect("claim envelope");
     assert_eq!(envelope["result"]["publication"], "published");
     assert_eq!(count_named_files(&state, "claim.json"), 1);
@@ -753,11 +733,7 @@ fn installer_creates_libexec_in_a_fresh_checkout() {
         .env("PATH", format!("{}:/usr/bin:/bin", tools.to_string_lossy()))
         .output()
         .expect("run installer");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert!(scratch.0.join("libexec/attention-rs").is_file());
 }
 
@@ -821,11 +797,7 @@ fn selective_publication_writes_only_selected_terminals_and_discards_stale_exclu
             command.args(["--except-pane", id]);
         }
         let output = command.output().expect("publish");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         let envelope: Value = serde_json::from_slice(&output.stdout).expect("publish envelope");
         assert_eq!(envelope["complete"], true);
         assert_eq!(envelope["result"]["skipped"], 0);
@@ -1271,11 +1243,7 @@ fn lua_tab_publication_round_trips_identity() {
         )
         .output()
         .unwrap();
-    assert!(
-        encoded.status.success(),
-        "{}",
-        String::from_utf8_lossy(&encoded.stderr)
-    );
+    assert_success(&encoded);
     let (windows, diagnostics) = wezterm_attention::query::read_tab_publications(&state).unwrap();
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(

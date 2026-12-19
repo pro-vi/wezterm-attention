@@ -720,6 +720,7 @@ def main() -> int:
     lifecycle = load_json(ROOT / "tests/fixtures/lifecycle/observations.json")
     cases = lifecycle["cases"]
     fields = lifecycle["snapshot_fields"]
+    assert len({case["id"] for case in cases}) == len(cases), "duplicate lifecycle fixture id"
     for case in cases:
         assert fields.keys().isdisjoint(case["value"]), case["id"]
         actual = parse_record({**fields, **case["value"]}, manifest)

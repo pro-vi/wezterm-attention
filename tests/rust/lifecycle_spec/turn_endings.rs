@@ -13,10 +13,6 @@ fn prompted_session(provider: &str, session: &str) -> Setup {
     setup
 }
 
-fn read(path: PathBuf) -> Value {
-    serde_json::from_slice(&fs::read(path).expect("record exists")).expect("record JSON")
-}
-
 // Claude sends StopFailure instead of Stop when an API error (rate limit,
 // overload, billing) ends the turn. No Stop follows, so the prompt's thinking
 // would otherwise stay on the tab; the user has to act, which is notify.
@@ -32,7 +28,10 @@ fn a_failed_claude_turn_asks_for_the_user_and_keeps_its_observation() {
     assert_eq!(failure.action, ProviderAction::Activity);
     assert_eq!(setup.apply(&failure, &mono(400)).disposition, "applied");
     let directory = setup.binding_dir("claude", "failed");
-    assert_eq!(read(directory.join("activity.json"))["type"], "notify");
+    assert_eq!(
+        json_record(&directory.join("activity.json"))["type"],
+        "notify"
+    );
     let raw = fs::read_to_string(directory.join("lifecycle.json")).unwrap();
     assert!(raw.contains("attempt_outcome"), "{raw}");
 
@@ -60,8 +59,8 @@ fn an_interrupted_codex_turn_clears_its_activity_and_keeps_its_observation() {
     assert_eq!(interrupt.action, ProviderAction::Clear);
     assert_eq!(setup.apply(&interrupt, &mono(400)).disposition, "applied");
     let directory = setup.binding_dir("codex", "interrupted");
-    let activity = read(directory.join("activity.json"));
-    let clear = read(directory.join("activity-clear.json"));
+    let activity = json_record(&directory.join("activity.json"));
+    let clear = json_record(&directory.join("activity-clear.json"));
     assert!(
         activity["observed_mono_ns"].as_str() <= clear["observed_mono_ns"].as_str(),
         "the prompt's thinking is hidden"
@@ -82,7 +81,10 @@ fn an_interrupted_codex_turn_clears_its_activity_and_keeps_its_observation() {
 
     let next = event("codex", "UserPromptSubmit", "interrupted", json!({}));
     setup.apply(&next, &mono(500));
-    assert_eq!(read(directory.join("activity.json"))["type"], "thinking");
+    assert_eq!(
+        json_record(&directory.join("activity.json"))["type"],
+        "thinking"
+    );
 }
 
 // A sub-agent blocked on a permission prompt is waiting for the user just as
@@ -101,7 +103,7 @@ fn a_child_waiting_for_permission_asks_for_the_user() {
         );
         let directory = setup.binding_dir(provider, SESSION);
         assert_eq!(
-            read(directory.join("activity.json"))["type"],
+            json_record(&directory.join("activity.json"))["type"],
             "notify",
             "{provider}"
         );
@@ -277,7 +279,7 @@ fn assert_stop_superseded(setup: &Setup, provider: &str, session: &str, at: u64)
         "thinking",
         "{provider}"
     );
-    let lifecycle = read(setup.binding_dir(provider, session).join("lifecycle.json"));
+    let lifecycle = json_record(&setup.binding_dir(provider, session).join("lifecycle.json"));
     let order = mono(at);
     let end = lifecycle["pools"]["general"]["observations"]
         .as_array()
@@ -289,7 +291,7 @@ fn assert_stop_superseded(setup: &Setup, provider: &str, session: &str, at: u64)
 }
 
 fn newest_pooled(setup: &Setup, provider: &str, session: &str) -> Value {
-    let mut lifecycle = read(setup.binding_dir(provider, session).join("lifecycle.json"));
+    let mut lifecycle = json_record(&setup.binding_dir(provider, session).join("lifecycle.json"));
     lifecycle["pools"]["general"]["observations"]
         .as_array_mut()
         .unwrap()
@@ -493,10 +495,13 @@ fn a_pi_end_delivered_again_after_newer_records_is_still_a_repeat() {
         400,
     );
     let directory = setup.binding_dir("pi", "settled");
-    assert_eq!(read(directory.join("activity.json"))["type"], "thinking");
+    assert_eq!(
+        json_record(&directory.join("activity.json"))["type"],
+        "thinking"
+    );
     apply("agent_settled", settled, 500);
     assert_eq!(
-        read(directory.join("activity.json"))["type"],
+        json_record(&directory.join("activity.json"))["type"],
         "thinking",
         "the repeated end does not overwrite the newer activity"
     );
