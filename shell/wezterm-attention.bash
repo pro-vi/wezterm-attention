@@ -179,9 +179,11 @@ _wezterm_attention_add_prompt_command() {
   case "${PROMPT_COMMAND[*]:-}" in
     *_wezterm_attention_prompt_command*) return 0 ;;
   esac
-  # Prepending to an installed bash-preexec (d866eeef) makes it rebuild
-  # the prompt on the next command. Use its hooks when it loaded first.
-  if [ -n "${bash_preexec_imported:-}${__bp_imported:-}" ]; then
+  # Only a live bash-preexec dispatcher can run a precmd callback. Its
+  # import flag survives an rc file replacing PROMPT_COMMAND. Prepending
+  # to its installed prompt makes d866eeef rebuild the whole command.
+  if [ -n "${bash_preexec_imported:-}${__bp_imported:-}" ] &&
+    [[ "${PROMPT_COMMAND[*]:-}" == *'__bp_precmd_invoke_cmd "$_"'* ]]; then
     local hook
     for hook in "${precmd_functions[@]:-}"; do
       [ "$hook" != wezterm_attention_precmd ] || return 0
