@@ -171,7 +171,7 @@ pub(crate) fn reader_presence(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> (PanePresence, bool) {
     reported(
-        pane_evidence(root, address, panes, processes, diagnostics),
+        pane_evidence(root, address, panes, processes, None, diagnostics),
         diagnostics,
     )
 }
@@ -186,42 +186,31 @@ fn reported(evidence: PaneEvidence, diagnostics: &mut Vec<Diagnostic>) -> (PaneP
     }
 }
 
-pub(crate) fn pane_evidence(
+/// Takes earlier reads from the same assembly when available. A pane can skip
+/// the socket identity check before the look if the last pane confirmed it.
+/// The check after the look still runs, since the look may take a new listing.
+fn pane_evidence(
     root: &Path,
     address: &PaneAddress,
     panes: Option<&dyn PaneLister>,
     processes: Option<&dyn ProcessProbe>,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> PaneEvidence {
-    pane_evidence_within(
-        root,
-        address,
-        panes,
-        processes,
-        &KnownServers::default(),
-        diagnostics,
-    )
-}
-
-/// [`pane_evidence`], taking from `known` what an earlier pane of the same
-/// assembly read about its server: the recorded socket, and that the socket
-/// carried the incarnation after a look, so this pane's look needs no read
-/// before it. The read after it is never skipped: a look can take a listing
-/// the earlier pane did not, the process listing among them.
-fn pane_evidence_within(
-    root: &Path,
-    address: &PaneAddress,
-    panes: Option<&dyn PaneLister>,
-    processes: Option<&dyn ProcessProbe>,
-    known: &KnownServers,
+    known: Option<&KnownServers>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> PaneEvidence {
     let unavailable = || PaneEvidence::Observed(PanePresence::Unavailable);
     let Some(panes) = panes else {
         return unavailable();
     };
-    let socket_path = match known.recorded_socket(root, &address.realm_id, &address.incarnation_id)
-    {
+    let PaneAddress {
+        realm_id,
+        incarnation_id,
+        ..
+    } = address;
+    let recorded = match known {
+        Some(known) => known.recorded_socket(root, realm_id, incarnation_id),
+        None => recorded_socket(root, realm_id, incarnation_id),
+    };
+    let socket_path = match recorded {
         Ok(Some(socket_path)) => socket_path,
         Ok(None) => return unavailable(),
         Err(error) => {
@@ -230,7 +219,7 @@ fn pane_evidence_within(
         }
     };
     let socket_path = socket_path.as_str();
-    if !known.confirmed(address)
+    if !known.is_some_and(|known| known.confirmed(address))
         && let Some(evidence) =
             evidence_unless_current(socket_path, address, processes, diagnostics)
     {
@@ -244,7 +233,9 @@ fn pane_evidence_within(
     let mut found = Vec::new();
     match evidence_unless_current(socket_path, address, processes, &mut found) {
         None => {
-            known.confirm(address);
+            if let Some(known) = known {
+                known.confirm(address);
+            }
             evidence
         }
         Some(state) => {
@@ -717,12 +708,12 @@ impl<'a> AssemblyListings<'a> {
         address: &PaneAddress,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> (PanePresence, bool) {
-        let evidence = pane_evidence_within(
+        let evidence = pane_evidence(
             root,
             address,
             self.panes(),
             self.processes(),
-            &self.servers,
+            Some(&self.servers),
             diagnostics,
         );
         reported(evidence, diagnostics)

@@ -24,8 +24,11 @@ use crate::observations::{
     RequestKind,
 };
 use crate::protocol::{AttentionError, Diagnostic, DiagnosticCode, Provider, QuestionMode, Result};
-use crate::query::PaneScope;
-use crate::records::{RecordIdentity, RecordRead, read_record_typed_at};
+use crate::query::{
+    PaneScope, RecordFacet, ScopeSelection, ScopeSelectionError, binding_changed,
+    check_lifecycle_provider, launch_changed,
+};
+use crate::records::{FileRecords, RecordIdentity, read_record_typed_at};
 
 /// How often a blocking observe re-reads the record files.
 const POLL: Duration = Duration::from_millis(100);
@@ -99,6 +102,27 @@ pub struct ObserveEvent {
     /// For a question request: whether the agent waits for the answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question_mode: Option<QuestionMode>,
+}
+
+impl ObserveEvent {
+    /// A prompt or answer from the prompt record, without a pooled source event.
+    fn from_prompt_record(event: &str, observation_id: &str, observed_mono_ns: &str) -> Self {
+        Self {
+            event: event.to_owned(),
+            observation_id: observation_id.to_owned(),
+            kind: "prompt_submitted".to_owned(),
+            source_event: None,
+            observed_mono_ns: observed_mono_ns.to_owned(),
+            actor: Actor::Lead,
+            turn_id: None,
+            tool_call_id: None,
+            question_index: None,
+            error_code: None,
+            request_kind: None,
+            tool_name: None,
+            question_mode: None,
+        }
+    }
 }
 
 /// How an observe ended, as `result.outcome` spells it.
@@ -250,8 +274,7 @@ struct State {
     prompts: Option<LeadPrompts>,
 }
 
-enum Read {
-    State(Box<State>),
+enum ReadFailure {
     Replaced {
         relation: &'static str,
         current_binding_id: Option<String>,
@@ -260,168 +283,93 @@ enum Read {
     Unavailable(Vec<Diagnostic>),
 }
 
-fn read_failed(read: &RecordRead, facet: &str) -> Option<Diagnostic> {
-    match read {
-        RecordRead::Present(_) | RecordRead::Missing => None,
-        RecordRead::Unavailable(error)
-        | RecordRead::Invalid(error)
-        | RecordRead::Unsupported(error) => {
-            Some(error.diagnostic.clone().with("facet", facet.to_owned()))
-        }
+impl ReadFailure {
+    fn lifecycle(error: AttentionError) -> Self {
+        Self::Unavailable(vec![error.diagnostic.with("facet", "lifecycle")])
     }
 }
 
-fn read_state(root: &Path, scope: &PaneScope) -> Read {
-    let address = scope.address();
-    let claim = read_record_typed_at(root, "claim", &RecordIdentity::pane(address));
-    if let Some(diagnostic) = read_failed(&claim, "claim") {
-        return Read::Unavailable(vec![diagnostic]);
-    }
-    if claim.record().and_then(|r| r["launch_id"].as_str()) != Some(scope.launch_id()) {
-        return Read::Replaced {
-            relation: "launch_changed",
-            current_binding_id: None,
-            diagnostic: Diagnostic::new(
-                DiagnosticCode::ClaimStale,
-                "requested launch is no longer current",
-            )
-            .with("facet", "claim"),
-        };
-    }
-    let pointer = read_record_typed_at(
-        root,
-        "current_binding",
-        &RecordIdentity::launch(address, scope.launch_id()),
-    );
-    if let Some(diagnostic) = read_failed(&pointer, "binding_selection") {
-        return Read::Unavailable(vec![diagnostic]);
-    }
-    let Some(selected) = pointer
-        .record()
-        .and_then(|r| r["binding_id"].as_str())
-        .map(str::to_owned)
-    else {
-        return Read::Unavailable(vec![
+fn read_state(root: &Path, scope: &PaneScope) -> std::result::Result<State, ReadFailure> {
+    use ReadFailure::{Replaced, Unavailable};
+    let selection = match ScopeSelection::read(&FileRecords, root, scope) {
+        Ok(selection) => selection,
+        Err(ScopeSelectionError::Read(read)) => return Err(Unavailable(read.diagnostics)),
+        Err(ScopeSelectionError::NoClaim | ScopeSelectionError::LaunchChanged) => {
+            return Err(Replaced {
+                relation: "launch_changed",
+                current_binding_id: None,
+                diagnostic: launch_changed(),
+            });
+        }
+    };
+    let Some(selected) = selection.selected() else {
+        return Err(Unavailable(vec![
             Diagnostic::new(
                 DiagnosticCode::IdentityUnpublished,
                 "no binding is selected for the requested launch",
             )
             .with("facet", "binding_selection"),
-        ]);
+        ]));
     };
-    if scope
-        .binding_id()
-        .is_some_and(|expected| expected != selected)
-    {
-        return Read::Replaced {
+    if selection.binding_changed(scope) {
+        return Err(Replaced {
             relation: "binding_changed",
-            current_binding_id: Some(selected),
-            diagnostic: Diagnostic::new(
-                DiagnosticCode::ClaimStale,
-                "requested binding is no longer current",
-            )
-            .with("facet", "binding_selection"),
-        };
+            current_binding_id: Some(selected.to_owned()),
+            diagnostic: binding_changed(),
+        });
     }
-    let identity = RecordIdentity::binding(address, scope.launch_id(), &selected);
-    let binding = read_record_typed_at(root, "binding", &identity);
-    if let Some(diagnostic) = read_failed(&binding, "binding") {
-        return Read::Unavailable(vec![diagnostic]);
-    }
-    let Some(binding_record) = binding.record() else {
-        return Read::Unavailable(vec![
-            Diagnostic::new(
-                DiagnosticCode::RecordInvalid,
-                "selected binding record is absent",
-            )
-            .with("facet", "binding"),
-        ]);
+    let identity = RecordIdentity::binding(scope.address(), scope.launch_id(), selected);
+    let binding = RecordFacet::selected_binding(&FileRecords, root, &identity);
+    let Some(binding_record) = binding.record else {
+        return Err(Unavailable(binding.diagnostics));
     };
-    let Some(provider) = binding_record
-        .get("provider")
-        .and_then(|value| value.as_str())
+    let Some(provider) = binding_record["provider"]
+        .as_str()
         .and_then(Provider::parse)
     else {
-        return Read::Unavailable(vec![
+        return Err(Unavailable(vec![
             Diagnostic::new(
                 DiagnosticCode::RecordInvalid,
                 "selected binding names no supported provider",
             )
             .with("facet", "binding"),
-        ]);
+        ]));
     };
-    let snapshot = |kind: &str| -> std::result::Result<Option<LifecycleSnapshot>, Diagnostic> {
-        let read = read_record_typed_at(root, kind, &identity);
-        if let Some(diagnostic) = read_failed(&read, "lifecycle") {
-            return Err(diagnostic);
-        }
-        let Some(record) = read.record() else {
-            return Ok(None);
-        };
-        if record["provider"].as_str() != Some(provider.as_str()) {
-            return Err(Diagnostic::new(
-                DiagnosticCode::RecordInvalid,
-                "lifecycle provider differs from selected binding",
-            )
-            .with("facet", "lifecycle"));
-        }
-        serde_json::from_value(record.clone())
-            .map(Some)
-            .map_err(|error| {
-                AttentionError::record_json(error)
-                    .diagnostic
-                    .with("facet", "lifecycle")
-            })
+
+    let read_lifecycle = |kind| {
+        read_record_typed_at(root, kind, &identity)
+            .into_result()
+            .map_err(ReadFailure::lifecycle)
     };
-    let lead = match snapshot("lifecycle_snapshot") {
-        Ok(snapshot) => snapshot,
-        Err(diagnostic) => return Read::Unavailable(vec![diagnostic]),
-    };
-    let prompts_read = read_record_typed_at(root, "lead_prompts", &identity);
-    if let Some(diagnostic) = read_failed(&prompts_read, "lifecycle") {
-        return Read::Unavailable(vec![diagnostic]);
-    }
-    let prompts = match prompts_read.record() {
-        Some(record) => match serde_json::from_value::<LeadPrompts>(record.clone()) {
-            Ok(prompts) => Some(prompts),
-            Err(error) => {
-                return Read::Unavailable(vec![
-                    AttentionError::record_json(error)
-                        .diagnostic
-                        .with("facet", "lifecycle"),
-                ]);
-            }
-        },
-        None => None,
-    };
-    // The records are separate files, not a transaction: re-read the two
-    // that select this binding, so a replacement between the first reads
-    // and these cannot be assembled into one answer.
-    let claim_again = read_record_typed_at(root, "claim", &RecordIdentity::pane(address));
-    let pointer_again = read_record_typed_at(
-        root,
-        "current_binding",
-        &RecordIdentity::launch(address, scope.launch_id()),
-    );
-    if read_failed(&claim_again, "claim").is_some()
-        || read_failed(&pointer_again, "binding_selection").is_some()
-        || claim_again.record() != claim.record()
-        || pointer_again.record() != pointer.record()
-    {
-        return Read::Unavailable(vec![
+    let lead = read_lifecycle("lifecycle_snapshot")?
+        .map(|record| {
+            check_lifecycle_provider(&record, Some(provider.as_str()))?;
+            serde_json::from_value(record).map_err(AttentionError::record_json)
+        })
+        .transpose()
+        .map_err(ReadFailure::lifecycle)?;
+    let prompts = read_lifecycle("lead_prompts")?
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(AttentionError::record_json)
+        .map_err(ReadFailure::lifecycle)?;
+
+    let after = ScopeSelection::reread(&FileRecords, root, scope);
+    if after.failed() || !selection.same_records(&after) {
+        return Err(Unavailable(vec![
             Diagnostic::new(
                 DiagnosticCode::ClaimStale,
                 "scope changed or became unavailable during observation",
             )
             .with("facet", "scope"),
-        ]);
+        ]));
     }
-    Read::State(Box::new(State {
-        binding_id: selected,
+    Ok(State {
+        binding_id: selected.to_owned(),
         provider,
         lead,
         prompts,
-    }))
+    })
 }
 
 /// The lead's two pools, under their view names. Only the lead's
@@ -486,8 +434,9 @@ fn cursor_of(state: &State, scope: &PaneScope, filters: &ObserveFilters) -> Obse
                 prompts
                     .answers
                     .iter()
-                    .map(|answer| answer.observed_mono_ns.clone())
-                    .max(),
+                    .map(|answer| answer.observed_mono_ns.as_str())
+                    .max()
+                    .map(str::to_owned),
             )
         }
         None => (vec![], None),
@@ -568,57 +517,49 @@ fn events_between(
     cursor: &ObserveCursor,
     state: &State,
     filters: &ObserveFilters,
+    latest_prompt: Option<&PromptReference>,
 ) -> Vec<ObserveEvent> {
     let seen: BTreeSet<&str> = cursor
         .pools
         .values()
         .flat_map(|pool| pool.seen.iter().map(String::as_str))
         .collect();
-    let mut events: Vec<(String, String, u8, ObserveEvent)> = Vec::new();
-    let mut prompt_ids: BTreeSet<String> = BTreeSet::new();
+    let mut events: Vec<(u8, ObserveEvent)> = Vec::new();
+    let mut prompt_ids = BTreeSet::new();
     if let Some(snapshot) = &state.lead {
         for item in snapshot.lead_observations() {
             if seen.contains(item.observation_id.as_str()) {
                 continue;
             }
-            let base = |event: &str, rank: u8| {
-                (
-                    item.observed_mono_ns.clone(),
-                    item.observation_id.clone(),
-                    rank,
-                    ObserveEvent {
-                        event: event.to_owned(),
-                        observation_id: item.observation_id.clone(),
-                        kind: item.body.kind().to_owned(),
-                        source_event: Some(item.source_event.clone()),
-                        observed_mono_ns: item.observed_mono_ns.clone(),
-                        actor: item.actor.clone(),
-                        turn_id: item.turn_id().map(str::to_owned),
-                        tool_call_id: None,
-                        question_index: None,
-                        request_kind: None,
-                        tool_name: None,
-                        question_mode: None,
-                        error_code: match &item.body {
-                            ObservationBody::AttemptOutcome { error_code, .. } => {
-                                error_code.clone()
-                            }
-                            ObservationBody::PromptSubmitted { .. }
-                            | ObservationBody::ToolPreflight { .. }
-                            | ObservationBody::ToolResult { .. }
-                            | ObservationBody::ApprovalRequested { .. }
-                            | ObservationBody::AutomaticDenial { .. }
-                            | ObservationBody::ResponseFinished { .. }
-                            | ObservationBody::RunSettled
-                            | ObservationBody::UserInterrupt
-                            | ObservationBody::ElicitationRequested { .. }
-                            | ObservationBody::ElicitationActionSelected { .. }
-                            | ObservationBody::Notice { .. }
-                            | ObservationBody::CompactionAttempted { .. }
-                            | ObservationBody::CompactionSucceeded { .. } => None,
-                        },
-                    },
-                )
+            let base = |event: &str| ObserveEvent {
+                event: event.to_owned(),
+                observation_id: item.observation_id.clone(),
+                kind: item.body.kind().to_owned(),
+                source_event: Some(item.source_event.clone()),
+                observed_mono_ns: item.observed_mono_ns.clone(),
+                actor: item.actor.clone(),
+                turn_id: item.turn_id().map(str::to_owned),
+                tool_call_id: None,
+                question_index: None,
+                request_kind: None,
+                tool_name: None,
+                question_mode: None,
+                error_code: match &item.body {
+                    ObservationBody::AttemptOutcome { error_code, .. } => error_code.clone(),
+                    ObservationBody::PromptSubmitted { .. }
+                    | ObservationBody::ToolPreflight { .. }
+                    | ObservationBody::ToolResult { .. }
+                    | ObservationBody::ApprovalRequested { .. }
+                    | ObservationBody::AutomaticDenial { .. }
+                    | ObservationBody::ResponseFinished { .. }
+                    | ObservationBody::RunSettled
+                    | ObservationBody::UserInterrupt
+                    | ObservationBody::ElicitationRequested { .. }
+                    | ObservationBody::ElicitationActionSelected { .. }
+                    | ObservationBody::Notice { .. }
+                    | ObservationBody::CompactionAttempted { .. }
+                    | ObservationBody::CompactionSucceeded { .. } => None,
+                },
             };
             // A prompt the cursor already names as its latest — reported
             // through the prompt record in an earlier, torn read — is not
@@ -630,18 +571,18 @@ fn events_between(
                     .as_ref()
                     .is_none_or(|latest| latest.observation_id != item.observation_id)
             {
-                prompt_ids.insert(item.observation_id.clone());
-                events.push(base("prompt", 0));
+                prompt_ids.insert(item.observation_id.as_str());
+                events.push((0, base("prompt")));
             }
             if filters.request
                 && let Some(opened) = item.opened_request(state.provider)
             {
-                let mut request = base("request", 1);
-                request.3.tool_call_id = item.tool_call_id().map(str::to_owned);
-                request.3.tool_name = opened.tool_name.map(str::to_owned);
-                request.3.request_kind = Some(opened.kind);
-                request.3.question_mode = opened.question_mode;
-                events.push(request);
+                let mut request = base("request");
+                request.tool_call_id = item.tool_call_id().map(str::to_owned);
+                request.tool_name = opened.tool_name.map(str::to_owned);
+                request.request_kind = Some(opened.kind);
+                request.question_mode = opened.question_mode;
+                events.push((1, request));
             }
             // A blocking question is answered by its own tool result, not by
             // a later prompt, so the prompt record never names it.
@@ -650,43 +591,31 @@ fn events_between(
                 && let Some(call) = item.tool_call_id()
                 && filters.call.as_deref().is_none_or(|wanted| wanted == call)
             {
-                let mut answer = base("answer", 1);
-                answer.3.tool_call_id = Some(call.to_owned());
-                events.push(answer);
+                let mut answer = base("answer");
+                answer.tool_call_id = Some(call.to_owned());
+                events.push((1, answer));
             }
             if filters.turn_end && item.ends_turn(state.provider) {
-                events.push(base("turn_end", 2));
+                events.push((2, base("turn_end")));
             }
         }
     }
     if filters.prompt
-        && let Some(latest) = latest_prompt(state)
+        && let Some(latest) = latest_prompt
         && cursor
             .latest_prompt
             .as_ref()
             .is_none_or(|known| known.observation_id != latest.observation_id)
-        && !prompt_ids.contains(&latest.observation_id)
+        && !prompt_ids.contains(latest.observation_id.as_str())
         && !seen.contains(latest.observation_id.as_str())
     {
         events.push((
-            latest.observed_mono_ns.clone(),
-            latest.observation_id.clone(),
             0,
-            ObserveEvent {
-                event: "prompt".to_owned(),
-                observation_id: latest.observation_id.clone(),
-                kind: "prompt_submitted".to_owned(),
-                source_event: None,
-                observed_mono_ns: latest.observed_mono_ns.clone(),
-                actor: Actor::Lead,
-                turn_id: None,
-                tool_call_id: None,
-                question_index: None,
-                error_code: None,
-                request_kind: None,
-                tool_name: None,
-                question_mode: None,
-            },
+            ObserveEvent::from_prompt_record(
+                "prompt",
+                &latest.observation_id,
+                &latest.observed_mono_ns,
+            ),
         ));
     }
     if filters.answer
@@ -705,29 +634,27 @@ fn events_between(
                 continue;
             }
             events.push((
-                answer.observed_mono_ns.clone(),
-                answer.observation_id.clone(),
                 1,
                 ObserveEvent {
-                    event: "answer".to_owned(),
-                    observation_id: answer.observation_id.clone(),
-                    kind: "prompt_submitted".to_owned(),
-                    source_event: None,
-                    observed_mono_ns: answer.observed_mono_ns.clone(),
-                    actor: Actor::Lead,
-                    turn_id: None,
                     tool_call_id: Some(answer.tool_call_id.clone()),
                     question_index: Some(answer.question_index),
-                    error_code: None,
-                    request_kind: None,
-                    tool_name: None,
-                    question_mode: None,
+                    ..ObserveEvent::from_prompt_record(
+                        "answer",
+                        &answer.observation_id,
+                        &answer.observed_mono_ns,
+                    )
                 },
             ));
         }
     }
-    events.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
-    events.into_iter().map(|(_, _, _, event)| event).collect()
+    events.sort_by(|(a_rank, a), (b_rank, b)| {
+        (&a.observed_mono_ns, &a.observation_id, a_rank).cmp(&(
+            &b.observed_mono_ns,
+            &b.observation_id,
+            b_rank,
+        ))
+    });
+    events.into_iter().map(|(_, event)| event).collect()
 }
 
 /// Observe one scope: a baseline without `since`, otherwise the events
@@ -741,11 +668,11 @@ pub fn observe(
     since: Option<&ObserveCursor>,
     timeout: Duration,
 ) -> Result<ObserveAnswer> {
-    let pinned = |state: &State| {
+    let pinned = |binding_id: &str| {
         PaneScope::new(
             scope.address().clone(),
             scope.launch_id().to_owned(),
-            Some(state.binding_id.clone()),
+            Some(binding_id.to_owned()),
         )
     };
     let answer = |outcome: ObserveOutcome,
@@ -770,31 +697,19 @@ pub fn observe(
     // before the replacement's own records are read and can mask it as
     // an unavailable read. A baseline pins this from its first state.
     let mut read_scope = match since {
-        Some(cursor) => PaneScope::new(
-            scope.address().clone(),
-            scope.launch_id().to_owned(),
-            Some(cursor.binding_id.clone()),
-        )?,
+        Some(cursor) => pinned(&cursor.binding_id)?,
         None => scope.clone(),
     };
     loop {
-        match read_state(root, &read_scope) {
-            Read::Replaced {
+        let state = match read_state(root, &read_scope) {
+            Err(ReadFailure::Replaced {
                 relation,
                 current_binding_id,
                 diagnostic,
-            } => {
-                let state_scope = match &working {
-                    Some(cursor) => PaneScope::new(
-                        scope.address().clone(),
-                        scope.launch_id().to_owned(),
-                        Some(cursor.binding_id.clone()),
-                    )?,
-                    None => scope.clone(),
-                };
+            }) => {
                 let mut result = answer(
                     ObserveOutcome::BindingReplaced,
-                    state_scope,
+                    read_scope,
                     working.as_ref().map(|cursor| cursor.provider.clone()),
                     vec![],
                     None,
@@ -804,93 +719,68 @@ pub fn observe(
                 result.current_binding_id = current_binding_id;
                 return Ok(result);
             }
-            Read::Unavailable(diagnostics) => {
-                let cursor = match &working {
-                    Some(cursor) => Some(cursor.encode()?),
-                    None => None,
-                };
+            Err(ReadFailure::Unavailable(diagnostics)) => {
+                let cursor = working.as_ref().map(ObserveCursor::encode).transpose()?;
                 return Ok(answer(
                     ObserveOutcome::Unavailable,
-                    read_scope.clone(),
+                    read_scope,
                     working.as_ref().map(|cursor| cursor.provider.clone()),
                     vec![],
                     cursor,
                     diagnostics,
                 ));
             }
-            Read::State(state) => {
-                read_scope = pinned(&state)?;
-                let current = cursor_of(&state, scope, filters);
-                match &working {
-                    None => {
-                        if timeout.is_zero() {
-                            return Ok(answer(
-                                ObserveOutcome::Baseline,
-                                pinned(&state)?,
-                                Some(state.provider.as_str().to_owned()),
-                                vec![],
-                                Some(current.encode()?),
-                                vec![],
-                            ));
-                        }
-                        working = Some(current);
-                    }
-                    Some(cursor) => {
-                        if gap_between(cursor, &state) {
-                            return Ok(answer(
-                                ObserveOutcome::Gap,
-                                pinned(&state)?,
-                                Some(state.provider.as_str().to_owned()),
-                                vec![],
-                                None,
-                                vec![
-                                    Diagnostic::new(
-                                        DiagnosticCode::RecordInvalid,
-                                        "lifecycle retention moved past the cursor; take a new baseline",
-                                    )
-                                    .with("facet", "lifecycle"),
-                                ],
-                            ));
-                        }
-                        let events = events_between(cursor, &state, filters);
-                        if !events.is_empty() {
-                            return Ok(answer(
-                                ObserveOutcome::Events,
-                                pinned(&state)?,
-                                Some(state.provider.as_str().to_owned()),
-                                events,
-                                Some(current.encode()?),
-                                vec![],
-                            ));
-                        }
-                        working = Some(current);
-                    }
-                }
-            }
+            Ok(state) => state,
+        };
+        if read_scope.binding_id().is_none() {
+            read_scope = pinned(&state.binding_id)?;
         }
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            let (state_scope, provider, cursor) = match &working {
-                Some(cursor) => (
-                    PaneScope::new(
-                        scope.address().clone(),
-                        scope.launch_id().to_owned(),
-                        Some(cursor.binding_id.clone()),
-                    )?,
-                    Some(cursor.provider.clone()),
-                    Some(cursor.encode()?),
-                ),
-                None => (scope.clone(), None, None),
-            };
+        if working
+            .as_ref()
+            .is_some_and(|cursor| gap_between(cursor, &state))
+        {
             return Ok(answer(
-                ObserveOutcome::Timeout,
-                state_scope,
-                provider,
+                ObserveOutcome::Gap,
+                read_scope,
+                Some(state.provider.as_str().to_owned()),
                 vec![],
-                cursor,
+                None,
+                vec![
+                    Diagnostic::new(
+                        DiagnosticCode::RecordInvalid,
+                        "lifecycle retention moved past the cursor; take a new baseline",
+                    )
+                    .with("facet", "lifecycle"),
+                ],
+            ));
+        }
+        let current = cursor_of(&state, scope, filters);
+        let events = working
+            .as_ref()
+            .map(|cursor| events_between(cursor, &state, filters, current.latest_prompt.as_ref()))
+            .unwrap_or_default();
+        let elapsed = started.elapsed();
+        let outcome = if working.is_none() && timeout.is_zero() {
+            Some(ObserveOutcome::Baseline)
+        } else if !events.is_empty() {
+            Some(ObserveOutcome::Events)
+        } else if elapsed >= timeout {
+            Some(ObserveOutcome::Timeout)
+        } else {
+            None
+        };
+        if let Some(outcome) = outcome {
+            let cursor = current.encode()?;
+            return Ok(answer(
+                outcome,
+                read_scope,
+                Some(current.provider),
+                events,
+                Some(cursor),
                 vec![],
             ));
         }
+        working = Some(current);
         std::thread::sleep(POLL.min(timeout - elapsed));
     }
 }

@@ -11,8 +11,8 @@ use crate::claude_status::{self, Reading};
 use crate::identity::{PaneAddress, marker_address, socket_identity};
 use crate::launch::{ClaimOwner, OwnerState, owner_state};
 use crate::presence::{
-    FailedListingOncePerSocket, ListOncePerSocket, PaneEvidence, PanePresence,
-    ProbeOncePerAssembly, kept_history_code, pane_evidence, reader_presence, recorded_socket,
+    FailedListingOncePerSocket, ListOncePerSocket, PanePresence, ProbeOncePerAssembly,
+    kept_history_code, reader_presence, recorded_socket,
 };
 use crate::protocol::{
     AttentionError, Diagnostic, DiagnosticCode, EMBEDDED_MANIFEST, Result, elapsed_beyond,
@@ -990,15 +990,14 @@ fn absence_presence(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> SweepPresence {
     let before = diagnostics.len();
-    let presence = match pane_evidence(root, address, Some(panes), processes, diagnostics) {
-        PaneEvidence::Observed(presence) => SweepPresence::Observed(presence),
-        PaneEvidence::KeptHistory { diagnostic } => {
-            diagnostics.push(diagnostic);
-            SweepPresence::KeptHistory
-        }
-    };
+    let (presence, kept_history) =
+        reader_presence(root, address, Some(panes), processes, diagnostics);
     name_pane(&mut diagnostics[before..], address, binding_id);
-    presence
+    if kept_history {
+        SweepPresence::KeptHistory
+    } else {
+        SweepPresence::Observed(presence)
+    }
 }
 
 /// Names the pane and binding each diagnostic is about.
