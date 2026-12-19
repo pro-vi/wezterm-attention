@@ -5820,11 +5820,7 @@ mod lifecycle_write_tests {
             &samples["current_binding"],
         )
         .unwrap();
-        let cases: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/lifecycle/observations.json"
-        ))
-        .unwrap();
-        let mut snapshot = cases["cases"][1]["value"].clone();
+        let mut snapshot = crate::snapshot_fixtures::sample("tool_preflight").clone();
         snapshot["provider"] = json!("claude");
         crate::protocol::validate_record(&snapshot, Some("lifecycle_snapshot")).unwrap();
         let path = binding.path(&root, "lifecycle_snapshot").unwrap();

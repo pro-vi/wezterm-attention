@@ -31,6 +31,9 @@ use wezterm_attention::wezterm::{
 #[path = "support/executables.rs"]
 mod executables;
 
+#[path = "support/snapshot_fixtures.rs"]
+mod snapshot_fixtures;
+
 #[path = "lifecycle_spec/hook_consumer.rs"]
 mod hook_consumer;
 
@@ -666,8 +669,7 @@ fn same_claim_event_reaches_snapshot() {
 
 #[test]
 fn lifecycle_manifest_and_typed_union_agree() {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../fixtures/lifecycle/observations.json")).unwrap();
+    let fixture = crate::snapshot_fixtures::all();
     let protocol = wezterm_attention::protocol::manifest().unwrap();
     let mut kinds = BTreeSet::new();
     for case in fixture["raw_cases"].as_array().unwrap() {
@@ -722,13 +724,12 @@ fn lifecycle_manifest_and_typed_union_agree() {
 
 #[test]
 fn observation_pools_preserve_each_other_and_fence_evicted_receipts() {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../fixtures/lifecycle/observations.json")).unwrap();
     let mut snapshot: LifecycleSnapshot =
-        serde_json::from_value(fixture["cases"][14]["value"].clone()).unwrap();
+        serde_json::from_value(crate::snapshot_fixtures::sample("blocking-tool_preflight").clone())
+            .unwrap();
     let request_pool = snapshot.pools.requests.clone();
     let generic: LifecycleSnapshot =
-        serde_json::from_value(fixture["cases"][1]["value"].clone()).unwrap();
+        serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone()).unwrap();
     let template = generic.pools.general.observations[0].clone();
     for index in 0..130 {
         let mut item = template.clone();
@@ -873,10 +874,8 @@ fn lifecycle_raw_read_is_bounded_before_decode() {
 
 #[test]
 fn same_key_order_conflict_and_equal_time_eviction() {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../fixtures/lifecycle/observations.json")).unwrap();
     let mut snapshot: LifecycleSnapshot =
-        serde_json::from_value(fixture["cases"][1]["value"].clone()).unwrap();
+        serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone()).unwrap();
     let mut item = snapshot.pools.general.observations.remove(0);
     item.correlation = Some(wezterm_attention::observations::NativeCorrelation {
         tool_call_id: Some("stable".into()),
@@ -1253,11 +1252,10 @@ fn byte_pressure_is_pool_local_with_maximal_valid_metadata() {
     use wezterm_attention::observations::{
         Actor, NativeCorrelation, ObservationBody, ResultSurface, ToolClass,
     };
-    let cases: Value =
-        serde_json::from_str(include_str!("../fixtures/lifecycle/observations.json")).unwrap();
     for requests in [false, true] {
         let mut snapshot: LifecycleSnapshot =
-            serde_json::from_value(cases["cases"][1]["value"].clone()).unwrap();
+            serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone())
+                .unwrap();
         snapshot.provider = wezterm_attention::protocol::Provider::Claude;
         let mut item = snapshot.pools.general.observations[0].clone();
         item.source_version = Some("v".repeat(256));

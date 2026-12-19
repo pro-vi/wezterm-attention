@@ -455,17 +455,13 @@ fn inspector_cli_validates_scope_before_io_and_uses_public_shapes() {
 #[test]
 fn rust_and_installed_lua_share_relation_cases_and_retention_floors() {
     let setup = Setup::new();
-    let fixtures: Value =
-        serde_json::from_str(include_str!("../../fixtures/lifecycle/observations.json")).unwrap();
+    let fixtures = crate::snapshot_fixtures::all();
     let relations: Value =
         serde_json::from_str(include_str!("../../fixtures/lifecycle/relations.json")).unwrap();
     let snapshots = fixtures["cases"].as_array().unwrap();
     let snapshot_for = |id: &Value| -> LifecycleSnapshot {
-        let case = snapshots
-            .iter()
-            .find(|case| case["id"] == *id)
-            .unwrap_or_else(|| panic!("missing lifecycle fixture {id}"));
-        serde_json::from_value(case["value"].clone()).unwrap()
+        let value = crate::snapshot_fixtures::sample(id.as_str().unwrap());
+        serde_json::from_value(value.clone()).unwrap()
     };
     let mut cases = Vec::new();
     for case in snapshots.iter().filter(|case| case["expected"] == "valid") {

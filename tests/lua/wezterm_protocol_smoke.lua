@@ -26,7 +26,7 @@ end
   local fixture = read_json(root .. "/tests/fixtures/v2/protocol-cases.json")
   local protocol_api = dofile(root .. "/plugin/protocol.lua")({ wezterm = wezterm, protocol_path = root .. "/protocol/v2.json" })
   local lifecycle_file = assert(io.open(root .. "/tests/fixtures/lifecycle/observations.json", "r"))
-  local lifecycle_cases = assert(protocol_api.decode_json(lifecycle_file:read("*a")))
+  local lifecycle_cases = fixtures.lifecycle_cases(assert(protocol_api.decode_json(lifecycle_file:read("*a"))))
   lifecycle_file:close()
   for _, case in ipairs(lifecycle_cases.cases) do
     local parsed, problem = protocol_api.parse_v2_record(case.value, case.value.kind)

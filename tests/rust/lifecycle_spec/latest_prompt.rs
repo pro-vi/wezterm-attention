@@ -434,18 +434,9 @@ fn no_answer_or_question_text_reaches_a_record() {
 fn the_record_keeps_the_newest_answers() {
     let protocol = wezterm_attention::protocol::manifest().unwrap();
     let limit = protocol.limits.lifecycle_pool_max_count;
-    let fixture: Value =
-        serde_json::from_str(include_str!("../../fixtures/lifecycle/observations.json")).unwrap();
-    let snapshot: LifecycleSnapshot = serde_json::from_value(
-        fixture["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["id"] == "prompt_submitted")
-            .unwrap()["value"]
-            .clone(),
-    )
-    .unwrap();
+    let snapshot: LifecycleSnapshot =
+        serde_json::from_value(crate::snapshot_fixtures::sample("prompt_submitted").clone())
+            .unwrap();
     let template = snapshot.pools.general.observations[0].clone();
     let mut record = LeadPrompts::empty(
         snapshot.address.clone(),

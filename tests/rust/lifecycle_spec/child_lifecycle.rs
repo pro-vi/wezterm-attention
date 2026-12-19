@@ -264,9 +264,7 @@ fn snapshot_of(
     general_floor: Option<u64>,
     requests_floor: Option<u64>,
 ) -> LifecycleSnapshot {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../../fixtures/lifecycle/observations.json")).unwrap();
-    let mut value = fixture["cases"][1]["value"].clone();
+    let mut value = crate::snapshot_fixtures::sample("tool_preflight").clone();
     value["kind"] = json!(kind);
     value["pools"]["general"] = json!({"observations":[]});
     value["pools"]["requests"] = json!({"observations":[]});

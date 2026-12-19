@@ -1484,12 +1484,10 @@ mod tests {
 
     #[test]
     fn borrowed_keys_preserve_namespaces_and_public_encoding() {
-        let fixtures: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/lifecycle/observations.json"
-        ))
-        .unwrap();
+        let fixtures = crate::snapshot_fixtures::all();
         let snapshot: LifecycleSnapshot =
-            serde_json::from_value(fixtures["cases"][1]["value"].clone()).unwrap();
+            serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone())
+                .unwrap();
         let original = snapshot.pools.general.observations[0].clone();
         assert_eq!(
             original.storage_key(),
@@ -1557,12 +1555,9 @@ mod tests {
 
     #[test]
     fn a_candidate_evicted_by_its_own_insertion_is_not_reported_stored() {
-        let fixtures: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/lifecycle/observations.json"
-        ))
-        .unwrap();
         let mut snapshot: LifecycleSnapshot =
-            serde_json::from_value(fixtures["cases"][1]["value"].clone()).unwrap();
+            serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone())
+                .unwrap();
         let template = snapshot.pools.general.observations[0].clone();
         snapshot.pools.general.observations.clear();
         let maximum = manifest().unwrap().limits.lifecycle_pool_max_count;

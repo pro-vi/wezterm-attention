@@ -1,4 +1,15 @@
 {
+  "snapshot_fields": {
+    "address": {
+      "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "pane_id": "42"
+    },
+    "launch_id": "00000000-0000-4000-8000-000000000001",
+    "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "snapshot_id": "00000000-0000-4000-8000-000000000002",
+    "written_at_unix_ns": "00000000000000001000"
+  },
   "cases": [
     {
       "id": "prompt_submitted",
@@ -6,16 +17,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -43,16 +45,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -82,16 +75,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -122,16 +106,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -159,16 +134,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -198,16 +164,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -235,16 +192,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "pi",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -272,16 +220,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -310,16 +249,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -347,16 +277,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -385,16 +306,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -423,16 +335,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -461,16 +364,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -498,16 +392,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -535,16 +420,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -575,16 +451,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -616,16 +483,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -656,16 +514,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -697,16 +546,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -737,16 +577,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -778,16 +609,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -819,16 +641,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -861,16 +674,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -902,16 +706,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -944,16 +739,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -985,16 +771,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -1040,16 +817,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -1083,16 +851,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -1125,16 +884,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 4,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": [
@@ -1166,16 +916,7 @@
       "value": {
         "kind": "child_lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1207,16 +948,7 @@
       "value": {
         "kind": "child_lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1245,16 +977,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1300,16 +1023,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1355,16 +1069,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1409,16 +1114,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1459,16 +1155,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1514,16 +1201,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1581,16 +1259,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1636,16 +1305,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1690,16 +1350,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1745,16 +1396,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1800,16 +1442,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1855,16 +1488,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "codex",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1910,16 +1534,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -1965,16 +1580,7 @@
       "value": {
         "kind": "lifecycle_snapshot",
         "schema": 3,
-        "address": {
-          "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-          "pane_id": "42"
-        },
-        "launch_id": "00000000-0000-4000-8000-000000000001",
-        "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "provider": "claude",
-        "snapshot_id": "00000000-0000-4000-8000-000000000002",
-        "written_at_unix_ns": "00000000000000001000",
         "pools": {
           "requests": {
             "observations": []
@@ -2012,20 +1618,20 @@
       },
       "expected": "record_invalid"
     },
-    {"id":"quiet_turn_claude","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"claude","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"response_finished","observation_id":"00000000-0000-4000-8000-000000000015","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[{"name":"jev","executable":"/opt/example/check","stage":"completed","elapsed_ms":240,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}},"expected":"valid"},
-    {"id":"quiet_turn_codex","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"codex","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"response_finished","observation_id":"00000000-0000-4000-8000-000000000015","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[{"name":"jev","executable":"/opt/example/check","stage":"completed","elapsed_ms":240,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}},"expected":"valid"},
-    {"id":"quiet_turn_mismatched_held","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"claude","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"response_finished","observation_id":"00000000-0000-4000-8000-000000000015","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":true,"hold_checks":[{"name":"jev","executable":"/opt/example/check","stage":"completed","elapsed_ms":240,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}},"expected":"record_invalid"},
-    {"id":"quiet_turn_stale_note","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"claude","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"response_finished","observation_id":"00000000-0000-4000-8000-000000000015","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[{"name":"jev","executable":"/opt/example/check","stage":"evidence_changed","elapsed_ms":240,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}},"expected":"record_invalid"},
-    {"id":"codex_errored_turn_end","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"codex","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"attempt_outcome","outcome":"failed","observation_id":"00000000-0000-4000-8000-000000000017","source_event":"task_complete","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"correlation":{"turn_id":"turn-1"},"error_code":"server_overloaded","turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
-    {"id":"codex_attempt_outcome_from_a_hook","expected":"record_invalid","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"codex","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"attempt_outcome","outcome":"failed","observation_id":"00000000-0000-4000-8000-000000000017","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"correlation":{"turn_id":"turn-1"},"error_code":"server_overloaded","turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
-    {"id":"codex_unsafe_error_code","expected":"record_invalid","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"codex","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"attempt_outcome","outcome":"failed","observation_id":"00000000-0000-4000-8000-000000000017","source_event":"task_complete","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"correlation":{"turn_id":"turn-1"},"error_code":"server\u0007overloaded","turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
-    {"id":"claude_status_interrupt","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"claude","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"user_interrupt","observation_id":"00000000-0000-4000-8000-000000000019","source_event":"session_status","source_version":"2.1.300","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
-    {"id":"claude_interrupt_from_a_hook","expected":"record_invalid","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"claude","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"user_interrupt","observation_id":"00000000-0000-4000-8000-000000000019","source_event":"Interrupt","source_version":"2.1.300","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
-    {"id":"quiet_turn_agy","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"agy","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"response_finished","observation_id":"00000000-0000-4000-8000-000000000015","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[{"name":"wezpup","executable":"/opt/example/check","stage":"completed","elapsed_ms":12,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}}},
-    {"id":"quiet_turn_agy_attempt_outcome_invalid","expected":"record_invalid","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"agy","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"attempt_outcome","outcome":"failed","error_code":"ERROR","observation_id":"00000000-0000-4000-8000-000000000016","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[{"name":"wezpup","executable":"/opt/example/check","stage":"completed","elapsed_ms":12,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}}},
-    {"id":"agy_status_interrupt","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"agy","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"user_interrupt","observation_id":"00000000-0000-4000-8000-000000000020","source_event":"agy_status","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
-    {"id":"agy_stop_interrupt","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"agy","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"user_interrupt","observation_id":"00000000-0000-4000-8000-000000000021","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
-    {"id":"agy_error_stop","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"address":{"realm_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","incarnation_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","pane_id":"42"},"launch_id":"00000000-0000-4000-8000-000000000001","binding_id":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","provider":"agy","snapshot_id":"00000000-0000-4000-8000-000000000002","written_at_unix_ns":"00000000000000001000","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"attempt_outcome","outcome":"failed","error_code":"ERROR","observation_id":"00000000-0000-4000-8000-000000000022","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}}
+    {"id":"quiet_turn_claude","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"claude","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"response_finished","observation_id":"00000000-0000-4000-8000-000000000015","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[{"name":"jev","executable":"/opt/example/check","stage":"completed","elapsed_ms":240,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}},"expected":"valid"},
+    {"id":"quiet_turn_codex","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"codex","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"response_finished","observation_id":"00000000-0000-4000-8000-000000000015","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[{"name":"jev","executable":"/opt/example/check","stage":"completed","elapsed_ms":240,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}},"expected":"valid"},
+    {"id":"quiet_turn_mismatched_held","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"claude","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"response_finished","observation_id":"00000000-0000-4000-8000-000000000015","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":true,"hold_checks":[{"name":"jev","executable":"/opt/example/check","stage":"completed","elapsed_ms":240,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}},"expected":"record_invalid"},
+    {"id":"quiet_turn_stale_note","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"claude","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"response_finished","observation_id":"00000000-0000-4000-8000-000000000015","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[{"name":"jev","executable":"/opt/example/check","stage":"evidence_changed","elapsed_ms":240,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}},"expected":"record_invalid"},
+    {"id":"codex_errored_turn_end","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"codex","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"attempt_outcome","outcome":"failed","observation_id":"00000000-0000-4000-8000-000000000017","source_event":"task_complete","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"correlation":{"turn_id":"turn-1"},"error_code":"server_overloaded","turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
+    {"id":"codex_attempt_outcome_from_a_hook","expected":"record_invalid","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"codex","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"attempt_outcome","outcome":"failed","observation_id":"00000000-0000-4000-8000-000000000017","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"correlation":{"turn_id":"turn-1"},"error_code":"server_overloaded","turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
+    {"id":"codex_unsafe_error_code","expected":"record_invalid","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"codex","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"attempt_outcome","outcome":"failed","observation_id":"00000000-0000-4000-8000-000000000017","source_event":"task_complete","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"correlation":{"turn_id":"turn-1"},"error_code":"server\u0007overloaded","turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
+    {"id":"claude_status_interrupt","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"claude","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"user_interrupt","observation_id":"00000000-0000-4000-8000-000000000019","source_event":"session_status","source_version":"2.1.300","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
+    {"id":"claude_interrupt_from_a_hook","expected":"record_invalid","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"claude","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"user_interrupt","observation_id":"00000000-0000-4000-8000-000000000019","source_event":"Interrupt","source_version":"2.1.300","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
+    {"id":"quiet_turn_agy","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"agy","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"response_finished","observation_id":"00000000-0000-4000-8000-000000000015","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[{"name":"wezpup","executable":"/opt/example/check","stage":"completed","elapsed_ms":12,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}}},
+    {"id":"quiet_turn_agy_attempt_outcome_invalid","expected":"record_invalid","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"agy","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"attempt_outcome","outcome":"failed","error_code":"ERROR","observation_id":"00000000-0000-4000-8000-000000000016","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[{"name":"wezpup","executable":"/opt/example/check","stage":"completed","elapsed_ms":12,"check_id":"11111111-1111-4111-8111-111111111111","exit_code":0,"note":{"quiet":true,"answer":"wezpup_submitted"}}]}}]}}}},
+    {"id":"agy_status_interrupt","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"agy","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"user_interrupt","observation_id":"00000000-0000-4000-8000-000000000020","source_event":"agy_status","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
+    {"id":"agy_stop_interrupt","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"agy","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"user_interrupt","observation_id":"00000000-0000-4000-8000-000000000021","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}},
+    {"id":"agy_error_stop","expected":"valid","value":{"kind":"lifecycle_snapshot","schema":3,"provider":"agy","pools":{"requests":{"observations":[]},"general":{"observations":[{"kind":"attempt_outcome","outcome":"failed","error_code":"ERROR","observation_id":"00000000-0000-4000-8000-000000000022","source_event":"Stop","observed_mono_ns":"00000000000000000500","written_at_unix_ns":"00000000000000001000","actor":{"kind":"lead"},"turn_end":{"status":"recorded","held":false,"hold_checks":[]}}]}}}}
   ],
   "raw_cases": [
     {

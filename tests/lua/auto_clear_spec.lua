@@ -315,7 +315,7 @@ local function read_json_fixture(path)
 end
 
 local function read_lifecycle_fixture()
-  return read_json_fixture(repo_root .. "/tests/fixtures/lifecycle/observations.json")
+  return fixtures.lifecycle_cases(read_json_fixture(repo_root .. "/tests/fixtures/lifecycle/observations.json"))
 end
 
 local protocol_fixture = read_json_fixture(
@@ -5839,10 +5839,10 @@ test("lifecycle facts reach the cached reader without changing the badge", funct
   materialize_state_case()
   local samples = protocol_fixture.record_samples
   local fixture = read_lifecycle_fixture()
-  local snapshot = fixture.cases[2].value
+  local snapshot = fixture.by_id.tool_preflight
   snapshot.address, snapshot.launch_id = samples.claim.address, samples.claim.launch_id
   snapshot.binding_id, snapshot.provider = samples.binding.binding_id, samples.binding.provider
-  snapshot.pools.requests.observations = fixture.cases[4].value.pools.requests.observations
+  snapshot.pools.requests.observations = fixture.by_id.approval_requested.pools.requests.observations
   local binding_dir = fixture_binding_dir(snapshot, snapshot.binding_id)
   write_json_path(binding_dir .. "/lifecycle.json", snapshot)
   local reloaded = load_test_plugin({ review_key = false })
@@ -5930,9 +5930,9 @@ test("question publication, tool return, and badge dismissal stay independent", 
   children.address, children.provider = wire.address, "codex"
   write_child_set(directory .. "/children.json", children)
   local fixture = read_lifecycle_fixture()
-  local snapshot = fixture.cases[18].value -- nonblocking tool result, without Pre
+  local snapshot = fixture.by_id["nonblocking-tool_result"] -- nonblocking tool result, without Pre
   snapshot.address, snapshot.launch_id, snapshot.binding_id = wire.address, wire.launch_id, binding.binding_id
-  snapshot.pools.general = fixture.cases[1].value.pools.general
+  snapshot.pools.general = fixture.by_id.prompt_submitted.pools.general
   local post = snapshot.pools.requests.observations[1]
   post.correlation = { tool_call_id = "question-q1", turn_id = "turn-1" }
   local reloaded = load_test_plugin({ review_key = false,
@@ -5966,7 +5966,7 @@ test("question publication, tool return, and badge dismissal stay independent", 
   assert(#view.lifecycle.requests[1].request_observation_ids == 0)
   assert(view.lifecycle.requests[1].publication_observation_ids[1] == post.observation_id)
   assert(#view.lifecycle.requests[1].relations == 0 and #view.lifecycle.requests[1].result_observation_ids == 0)
-  local pre = fixture.cases[17].value.pools.requests.observations[1]
+  local pre = fixture.by_id["nonblocking-tool_preflight"].pools.requests.observations[1]
   pre.correlation = post.correlation
   pre.observed_mono_ns = "00000000000000000600"
   snapshot.pools.requests.observations[2] = pre
@@ -6090,13 +6090,13 @@ test("twenty full lifecycle panes keep polling and getter work bounded", functio
     for _, entry in ipairs(protocol_fixture.state_case.files) do
       paths[#paths + 1] = test_dir .. "/" .. entry.path:gsub("/panes/42/", "/panes/" .. id .. "/", 1)
     end
-    local snapshot = decode_json(encode_json(fixture.cases[2].value))
+    local snapshot = decode_json(encode_json(fixture.by_id.tool_preflight))
     snapshot.address, snapshot.launch_id = wire.address, wire.launch_id
     snapshot.binding_id, snapshot.provider = protocol_fixture.record_samples.binding.binding_id, "claude"
     snapshot.pools.requests.observations, snapshot.pools.general.observations = {}, {}
     for member = 1, 64 do
       for _, pool in ipairs({ "requests", "general" }) do
-        local item = decode_json(encode_json(fixture.cases[2].value.pools.general.observations[1]))
+        local item = decode_json(encode_json(fixture.by_id.tool_preflight.pools.general.observations[1]))
         item.observation_id = string.format("00000000-0000-4000-8000-%012d", member + (pool == "requests" and 1000 or 2000))
         item.observed_mono_ns = string.format("%020d", member)
         item.correlation = { tool_call_id = pool .. member }
@@ -6154,7 +6154,7 @@ test("an unchanged record is not parsed again, and a changed one is", function()
   local fixture = read_lifecycle_fixture()
   local id = 11101
   local wire = materialize_v2_fixture(id)
-  local snapshot = decode_json(encode_json(fixture.cases[2].value))
+  local snapshot = decode_json(encode_json(fixture.by_id.tool_preflight))
   snapshot.address, snapshot.launch_id = wire.address, wire.launch_id
   snapshot.binding_id, snapshot.provider = protocol_fixture.record_samples.binding.binding_id, "claude"
   -- The harness encoder writes an empty table as {}, which is not an
@@ -6162,7 +6162,7 @@ test("an unchanged record is not parsed again, and a changed one is", function()
   snapshot.pools.requests.observations, snapshot.pools.general.observations = {}, {}
   for member = 1, 2 do
     for _, pool in ipairs({ "requests", "general" }) do
-      local item = decode_json(encode_json(fixture.cases[2].value.pools.general.observations[1]))
+      local item = decode_json(encode_json(fixture.by_id.tool_preflight.pools.general.observations[1]))
       item.observation_id = string.format("00000000-0000-4000-8000-%012d", member + (pool == "requests" and 100 or 200))
       item.observed_mono_ns = string.format("%020d", member)
       item.correlation = { tool_call_id = pool .. member }
@@ -6209,14 +6209,14 @@ test("the children's lifecycle evidence reaches the view unless lifecycle.json c
   local id = 11102
   local wire = materialize_v2_fixture(id)
   local function snapshot_of(kind, actor, first_id)
-    local snapshot = decode_json(encode_json(fixture.cases[2].value))
+    local snapshot = decode_json(encode_json(fixture.by_id.tool_preflight))
     snapshot.kind = kind
     snapshot.address, snapshot.launch_id = wire.address, wire.launch_id
     snapshot.binding_id, snapshot.provider = protocol_fixture.record_samples.binding.binding_id, "claude"
     -- The harness encoder writes an empty table as {}, which is not an
     -- observation array, so both pools always hold something.
     for index, pool in ipairs({ "requests", "general" }) do
-      local item = decode_json(encode_json(fixture.cases[2].value.pools.general.observations[1]))
+      local item = decode_json(encode_json(fixture.by_id.tool_preflight.pools.general.observations[1]))
       item.observation_id = string.format("00000000-0000-4000-8000-%012d", first_id + index)
       item.observed_mono_ns = string.format("%020d", first_id + index)
       item.correlation = { tool_call_id = kind .. pool }
@@ -6353,7 +6353,7 @@ end)
 test("lifecycle snapshot grammar agrees with the shared fixture", function()
   local api = dofile(repo_root .. "/plugin/protocol.lua")({ wezterm = wezterm, protocol_path = repo_root .. "/protocol/v2.json" })
   local file = assert(io.open(repo_root .. "/tests/fixtures/lifecycle/observations.json", "r"))
-  local fixture = assert(api.decode_json(file:read("*a")))
+  local fixture = fixtures.lifecycle_cases(assert(api.decode_json(file:read("*a"))))
   file:close()
   for _, case in ipairs(fixture.cases) do
     local parsed, problem = api.parse_v2_record(case.value, case.value.kind)
@@ -6384,7 +6384,7 @@ test("GUI callback has per-window baselines and detached lifecycle updates", fun
   local wire = materialize_v2_fixture(13001, string.rep("c",64))
   local samples = protocol_fixture.record_samples
   local dir = fixture_binding_dir(wire)
-  local snapshot = read_lifecycle_fixture().cases[2].value
+  local snapshot = read_lifecycle_fixture().by_id.tool_preflight
   snapshot.address, snapshot.launch_id, snapshot.binding_id, snapshot.provider = wire.address, wire.launch_id, samples.binding.binding_id, samples.binding.provider
   local function write_snapshot()
     local raw = encode_json(snapshot):gsub('"observations":{}', '"observations":[]')

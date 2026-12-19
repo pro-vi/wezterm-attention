@@ -1891,11 +1891,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("attention-prepared-{}", uuid::Uuid::new_v4()));
         let path = root.join("lifecycle.json");
-        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/lifecycle/observations.json"
-        ))
-        .unwrap();
-        let mut value = fixtures["cases"][1]["value"].clone();
+        let mut value = crate::snapshot_fixtures::sample("tool_preflight").clone();
         let prepared = PreparedRecordWrite::new(path.clone(), &value).unwrap();
         assert!(!root.exists(), "preparation must not touch the filesystem");
         value["schema"] = serde_json::json!("invalid");
@@ -1904,7 +1900,7 @@ mod tests {
         prepared.apply().unwrap();
         let stored: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(stored, fixtures["cases"][1]["value"]);
+        assert_eq!(&stored, crate::snapshot_fixtures::sample("tool_preflight"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
