@@ -1,51 +1,32 @@
+use super::child_presence::{facts_for, mono};
 use super::*;
+use wezterm_attention::lifecycle::LifecycleResult;
 use wezterm_attention::observations::{AnsweredQuestion, LeadPrompts, PromptReference};
-use wezterm_attention::query::{PaneFacts, PaneScope, read_pane_facts_with_ports};
-use wezterm_attention::records::FileRecords;
 
 const SESSION: &str = "prompts";
 
 fn started(provider: &str) -> Setup {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            provider,
-            "SessionStart",
-            SESSION,
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    setup
+    Setup::started(provider, SESSION)
 }
 
-fn facts(setup: &Setup, provider: &str) -> PaneFacts {
-    let launch_id = &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
-    let scope = PaneScope::new(
-        pane_address(&setup.env).unwrap().0,
-        launch_id.clone(),
-        Some(binding_id(provider, SESSION, launch_id)),
+fn apply_prompt(setup: &Setup, provider: &str, patch: Value, at: u64) -> LifecycleResult {
+    setup.apply(
+        &event(provider, "UserPromptSubmit", SESSION, patch),
+        &mono(at),
     )
-    .unwrap();
-    read_pane_facts_with_ports(
-        &state_root(&setup.env).unwrap(),
-        &scope,
-        &FileRecords,
-        &setup.clock,
-        Some(&setup.panes),
-        None,
-    )
-    .unwrap()
 }
 
 fn lifecycle(setup: &Setup, provider: &str) -> Value {
-    serde_json::to_value(facts(setup, provider).lifecycle).unwrap()
+    serde_json::to_value(facts_for(setup, provider, SESSION).lifecycle).unwrap()
+}
+
+fn prompt_path(setup: &Setup, provider: &str) -> PathBuf {
+    setup.binding_dir(provider, SESSION).join("prompts.json")
 }
 
 fn prompt_record(setup: &Setup, provider: &str) -> Value {
-    let path = setup.binding_dir(provider, SESSION).join("prompts.json");
-    serde_json::from_slice(&fs::read(path).expect("prompts.json")).expect("prompts JSON")
+    serde_json::from_slice(&fs::read(prompt_path(setup, provider)).expect("prompts.json"))
+        .expect("prompts JSON")
 }
 
 fn prompt_ids(lifecycle: &Value) -> Vec<String> {
@@ -61,10 +42,7 @@ fn prompt_ids(lifecycle: &Value) -> Vec<String> {
 #[test]
 fn the_latest_prompt_outlives_its_eviction_from_the_general_pool() {
     let setup = started("claude");
-    setup.apply(
-        &event("claude", "UserPromptSubmit", SESSION, json!({})),
-        "00000000000000000300",
-    );
+    apply_prompt(&setup, "claude", json!({}), 300);
     let prompt = prompt_ids(&lifecycle(&setup, "claude"));
     assert_eq!(prompt.len(), 1);
     for index in 0..70 {
@@ -97,14 +75,8 @@ fn the_latest_prompt_outlives_its_eviction_from_the_general_pool() {
 #[test]
 fn a_prompt_delivered_late_leaves_the_newer_latest_prompt() {
     let setup = started("claude");
-    setup.apply(
-        &event("claude", "UserPromptSubmit", SESSION, json!({})),
-        "00000000000000000500",
-    );
-    setup.apply(
-        &event("claude", "UserPromptSubmit", SESSION, json!({})),
-        "00000000000000000400",
-    );
+    apply_prompt(&setup, "claude", json!({}), 500);
+    apply_prompt(&setup, "claude", json!({}), 400);
     let view = lifecycle(&setup, "claude");
     assert_eq!(prompt_ids(&view).len(), 2);
     assert_eq!(
@@ -120,12 +92,9 @@ fn a_prompt_delivered_late_leaves_the_newer_latest_prompt() {
 #[test]
 fn an_invalid_prompt_record_is_moved_aside_and_started_again() {
     let setup = started("claude");
-    let directory = setup.binding_dir("claude", SESSION);
-    fs::write(directory.join("prompts.json"), b"{not json").unwrap();
-    let result = setup.apply(
-        &event("claude", "UserPromptSubmit", SESSION, json!({})),
-        "00000000000000000300",
-    );
+    let path = prompt_path(&setup, "claude");
+    fs::write(&path, b"{not json").unwrap();
+    let result = apply_prompt(&setup, "claude", json!({}), 300);
     let diagnostic = serde_json::to_value(result.diagnostic.expect("restart reported")).unwrap();
     assert_eq!(diagnostic["code"], "record_invalid");
     assert_eq!(
@@ -136,7 +105,7 @@ fn an_invalid_prompt_record_is_moved_aside_and_started_again() {
         prompt_record(&setup, "claude")["latest"]["observed_mono_ns"],
         "00000000000000000300"
     );
-    let aside = fs::read_dir(&directory)
+    let aside = fs::read_dir(path.parent().unwrap())
         .unwrap()
         .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
         .filter(|name| name.starts_with(".prompts.json.invalid."))
@@ -147,12 +116,9 @@ fn an_invalid_prompt_record_is_moved_aside_and_started_again() {
 #[test]
 fn a_prompt_record_that_cannot_be_read_is_reported_and_the_prompt_still_recorded() {
     let setup = started("claude");
-    let path = setup.binding_dir("claude", SESSION).join("prompts.json");
+    let path = prompt_path(&setup, "claude");
     fs::create_dir_all(&path).unwrap();
-    let result = setup.apply(
-        &event("claude", "UserPromptSubmit", SESSION, json!({})),
-        "00000000000000000300",
-    );
+    let result = apply_prompt(&setup, "claude", json!({}), 300);
     assert!(
         result.diagnostic.is_some(),
         "the unreadable record is reported"
@@ -170,84 +136,65 @@ fn a_prompt_record_that_cannot_be_read_is_reported_and_the_prompt_still_recorded
 #[test]
 fn inspect_reports_an_unusable_prompt_record_and_keeps_the_pooled_prompt() {
     let setup = started("claude");
-    setup.apply(
-        &event("claude", "UserPromptSubmit", SESSION, json!({})),
-        "00000000000000000300",
-    );
-    let path = setup.binding_dir("claude", SESSION).join("prompts.json");
+    apply_prompt(&setup, "claude", json!({}), 300);
+    let path = prompt_path(&setup, "claude");
     let valid = prompt_record(&setup, "claude");
-    let codes = |setup: &Setup| -> Vec<Value> {
-        let view = lifecycle(setup, "claude");
+    for (field, value, code) in [
+        ("answers", json!("none"), "record_invalid"),
+        ("schema", json!(999), "future_schema"),
+    ] {
+        let mut record = valid.clone();
+        record[field] = value;
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let view = lifecycle(&setup, "claude");
         assert_eq!(view["availability"], "available");
         assert_eq!(
             view["latest_prompt"]["observed_mono_ns"],
             "00000000000000000300"
         );
-        view["diagnostics"]
+        let codes: Vec<_> = view["diagnostics"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|diagnostic| diagnostic["code"].clone())
-            .collect()
-    };
-    let mut invalid = valid.clone();
-    invalid["answers"] = json!("none");
-    fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
-    assert_eq!(codes(&setup), [json!("record_invalid")]);
-    let mut newer = valid;
-    newer["schema"] = json!(999);
-    fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
-    assert_eq!(codes(&setup), [json!("future_schema")]);
+            .map(|diagnostic| &diagnostic["code"])
+            .collect();
+        assert_eq!(codes, [&json!(code)], "{field}");
+    }
     // A record a newer writer wrote is left as it is.
-    setup.apply(
-        &event("claude", "UserPromptSubmit", SESSION, json!({})),
-        "00000000000000000400",
-    );
+    apply_prompt(&setup, "claude", json!({}), 400);
     assert_eq!(prompt_record(&setup, "claude")["schema"], 999);
 }
 
 /// Codex publishes question call `call` in turn `turn`.
 fn ask(setup: &Setup, call: &str, turn: &str, at: u64) {
+    let mut patch = json!({
+        "tool_name":"request_user_input_async", "tool_use_id":call, "turn_id":turn
+    });
     setup.apply(
-        &event(
-            "codex",
-            "PreToolUse",
-            SESSION,
-            json!({"tool_name":"request_user_input_async","tool_use_id":call,"turn_id":turn}),
-        ),
-        &format!("{at:020}"),
+        &event("codex", "PreToolUse", SESSION, patch.clone()),
+        &mono(at),
     );
+    patch["tool_response"] = json!("{\"accepted\":true}");
     setup.apply(
-        &event(
-            "codex",
-            "PostToolUse",
-            SESSION,
-            json!({"tool_name":"request_user_input_async","tool_use_id":call,"turn_id":turn,
-                   "tool_response":"{\"accepted\":true}"}),
-        ),
-        &format!("{:020}", at + 1),
+        &event("codex", "PostToolUse", SESSION, patch),
+        &mono(at + 1),
     );
+}
+
+fn wrap_reply(items: Value) -> String {
+    format!("<send_user_message_question_reply>\n{items}\n</send_user_message_question_reply>")
 }
 
 /// The wrapper Codex 0.162.0 submits for an answer to question `index` of
 /// call `call`.
 fn reply(call: &str, index: u64, answer: &str) -> String {
     let id = json!(["request_user_input_async", call, index]).to_string();
-    let items = json!([{"answer":answer,"question":"Which one?","questionItemId":id}]);
-    format!("<send_user_message_question_reply>\n{items}\n</send_user_message_question_reply>")
+    wrap_reply(json!([{"answer":answer,"question":"Which one?","questionItemId":id}]))
 }
 
 /// Submits `prompt` with turn id `turn`.
 fn submit_in(setup: &Setup, provider: &str, prompt: &str, turn: &str, at: u64) {
-    setup.apply(
-        &event(
-            provider,
-            "UserPromptSubmit",
-            SESSION,
-            json!({"prompt":prompt,"turn_id":turn}),
-        ),
-        &format!("{at:020}"),
-    );
+    apply_prompt(setup, provider, json!({"prompt":prompt,"turn_id":turn}), at);
 }
 
 /// Submits `prompt` as the start of turn `turn-<at>` and returns the latest
@@ -381,10 +328,7 @@ fn text_that_is_not_a_codex_answer_answers_nothing() {
     let setup = started("codex");
     ask(&setup, "call_question", "turn-a", 300);
     let wrapped = reply("call_question", 0, "yes");
-    let bare = format!(
-        "<send_user_message_question_reply>\n{}\n</send_user_message_question_reply>",
-        json!([{"answer":"no","question":"Q","questionItemId":"call_question"}])
-    );
+    let bare = wrap_reply(json!([{"answer":"no","question":"Q","questionItemId":"call_question"}]));
     for (at, prompt) in [
         // Text follows the wrapper.
         (400, format!("{wrapped}\nand one more thing")),
@@ -420,9 +364,6 @@ fn one_prompt_names_at_most_a_pool_of_questions_and_only_labels() {
         .unwrap()
         .limits
         .lifecycle_pool_max_count;
-    let wrap = |items: Value| {
-        format!("<send_user_message_question_reply>\n{items}\n</send_user_message_question_reply>")
-    };
     let item = |call: &str, index: usize| {
         json!({"answer":"a","question":"q",
                "questionItemId":json!(["request_user_input_async", call, index]).to_string()})
@@ -436,7 +377,7 @@ fn one_prompt_names_at_most_a_pool_of_questions_and_only_labels() {
         )
         .answered_questions
     };
-    let many = parse(wrap(Value::Array(
+    let many = parse(wrap_reply(Value::Array(
         (0..limit + 1)
             .map(|index| item("call_many", index))
             .collect(),
@@ -444,15 +385,15 @@ fn one_prompt_names_at_most_a_pool_of_questions_and_only_labels() {
     assert_eq!(many.len(), limit);
     let other_tool =
         json!({"questionItemId":json!(["send_user_message_async", "call_x", 0]).to_string()});
-    assert!(parse(wrap(json!([other_tool]))).is_empty());
+    assert!(parse(wrap_reply(json!([other_tool]))).is_empty());
     let beyond = json!({"questionItemId":json!(["request_user_input_async", "call_x", 1_000_001]).to_string()});
-    assert!(parse(wrap(json!([beyond]))).is_empty());
+    assert!(parse(wrap_reply(json!([beyond]))).is_empty());
     let long = "c".repeat(4096);
-    assert!(parse(wrap(json!([item(&long, 0)]))).is_empty());
+    assert!(parse(wrap_reply(json!([item(&long, 0)]))).is_empty());
     let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
-    assert!(parse(wrap(json!([{"questionItemId":nested}]))).is_empty());
+    assert!(parse(wrap_reply(json!([{"questionItemId":nested}]))).is_empty());
     assert_eq!(
-        parse(wrap(json!([item("call_one", 2)]))),
+        parse(wrap_reply(json!([item("call_one", 2)]))),
         [AnsweredQuestion {
             tool_call_id: "call_one".into(),
             question_index: 2,

@@ -5,8 +5,7 @@ use super::*;
 // its action, so a start, a stop or a badge is not lost to a long model name.
 #[test]
 fn a_bad_optional_field_is_dropped_and_the_event_kept() {
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     let payload = payload(
         "claude",
         "SessionStart",

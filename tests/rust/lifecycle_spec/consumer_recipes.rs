@@ -3,8 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn public_checkpoint_inspector_restore_and_reply_sink_recipes_execute() {
-    let mut setup = Setup::new();
-    setup.claim();
+    let mut setup = Setup::claimed();
     setup.apply(
         &event(
             "claude",

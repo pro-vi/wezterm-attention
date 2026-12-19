@@ -9,18 +9,7 @@ const LAUNCH: &str = "00000000-0000-4000-8000-000000000401";
 const OTHER_LAUNCH: &str = "00000000-0000-4000-8000-000000000499";
 
 fn bound() -> Setup {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "claude",
-            "SessionStart",
-            "plugin",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    setup
+    Setup::started("claude", "plugin")
 }
 
 /// `attention plugin <action>` for the pane the setup claimed, as the plugin
@@ -64,10 +53,6 @@ fn mute_path(setup: &Setup) -> PathBuf {
     pane_dir(&state_root(&setup.env).unwrap(), &address).join("mute.json")
 }
 
-fn read_json(path: &std::path::Path) -> Value {
-    serde_json::from_slice(&fs::read(path).expect("record")).expect("record JSON")
-}
-
 /// The current activity's event id, after a Stop.
 fn stopped(setup: &Setup, observation: &str) -> String {
     setup.apply(
@@ -79,7 +64,7 @@ fn stopped(setup: &Setup, observation: &str) -> String {
         ),
         observation,
     );
-    let activity = read_json(&setup.binding_dir("claude", "plugin").join("activity.json"));
+    let activity = json_record(&setup.binding_dir("claude", "plugin").join("activity.json"));
     assert_eq!(activity["type"], "stop");
     activity["event_id"].as_str().expect("event id").to_owned()
 }
@@ -92,7 +77,7 @@ fn the_plugin_sets_and_clears_the_users_review_on_the_pane_it_names() {
     assert_eq!(response["command"], "plugin set-review");
     assert_eq!(response["status"], "ok");
     assert_eq!(response["result"]["disposition"], "applied");
-    let review = read_json(&review_path(&setup, "user"));
+    let review = json_record(&review_path(&setup, "user"));
     assert_eq!(review["owner_id"], "user");
     assert_eq!(review["event_id"], response["result"]["event_id"]);
 
@@ -254,7 +239,7 @@ fn the_plugin_sets_and_clears_the_users_mute_on_the_pane_it_names() {
     assert_eq!(response["command"], "plugin set-mute");
     assert_eq!(response["result"]["disposition"], "applied");
     let (address, _) = pane_address(&setup.env).unwrap();
-    let mute = read_json(&mute_path(&setup));
+    let mute = json_record(&mute_path(&setup));
     assert_eq!(mute["kind"], "mute");
     assert_eq!(mute["address"], json!(address));
     assert_eq!(mute["event_id"], response["result"]["event_id"]);
@@ -374,11 +359,11 @@ fn the_plugin_acknowledges_the_activity_the_user_saw() {
     assert_eq!(response["command"], "plugin acknowledge");
     assert_eq!(response["result"]["disposition"], "applied");
     let directory = setup.binding_dir("claude", "plugin");
-    let ack = read_json(&directory.join("ack.json"));
+    let ack = json_record(&directory.join("ack.json"));
     assert_eq!(ack["activity_event_id"], event_id.as_str());
     assert_eq!(
         ack["target"],
-        read_json(&directory.join("activity.json"))["target"]
+        json_record(&directory.join("activity.json"))["target"]
     );
     assert_eq!(ack["event_id"], response["result"]["event_id"]);
     // The UTC time the acknowledgement was written.
@@ -563,7 +548,7 @@ fn the_plugin_never_writes_over_a_record_it_cannot_read() {
 
     let event_id = stopped(&setup, "00000000000000000300");
     let ack = setup.binding_dir("claude", "plugin").join("ack.json");
-    let activity = read_json(&setup.binding_dir("claude", "plugin").join("activity.json"));
+    let activity = json_record(&setup.binding_dir("claude", "plugin").join("activity.json"));
     let ack_bytes = future(json!({
         "kind": "acknowledgement", "address": address, "launch_id": LAUNCH,
         "target": activity["target"], "activity_event_id": "00000000-0000-4000-8000-000000000502",
@@ -616,7 +601,7 @@ fn the_plugin_sets_and_clears_review_without_launch_id_and_preserves_it_across_c
     let (code, response) = run_unclaimed("set-review", &address.realm_id);
     assert_eq!(code, 0, "{response}");
     assert_eq!(response["result"]["disposition"], "applied");
-    let saved = read_json(&review_path(&setup, "user"));
+    let saved = json_record(&review_path(&setup, "user"));
     assert_eq!(saved["owner_id"], "user");
     assert_eq!(saved["event_id"], response["result"]["event_id"]);
     assert!(
@@ -639,7 +624,7 @@ fn the_plugin_sets_and_clears_review_without_launch_id_and_preserves_it_across_c
         &event("agy", "SessionStart", "agy-1", json!({})),
         "00000000000000000200",
     );
-    let after_claim = read_json(&review_path(&setup, "user"));
+    let after_claim = json_record(&review_path(&setup, "user"));
     assert_eq!(after_claim["event_id"], kept_event_id);
 
     // Setting without --launch-id still works if a claim arrived after the plugin read unclaimed.

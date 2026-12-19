@@ -28,18 +28,7 @@ fn review_path(setup: &Setup, source: &str) -> PathBuf {
 }
 
 fn bound() -> Setup {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "claude",
-            "SessionStart",
-            "marks",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    setup
+    Setup::started("claude", "marks")
 }
 
 // `mark clear --source X` withdraws everything X published: its review, and
@@ -198,8 +187,7 @@ pub(super) fn launch_activity_path(setup: &Setup) -> PathBuf {
 // `mark clear` withdraws it from the same place, so neither reader shows it.
 #[test]
 fn mark_clear_withdraws_a_launch_activity_before_any_binding() {
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     mark(&setup, "thinking", "build", "00000000000000000300");
     assert_eq!(
         rust_activity(&setup),
@@ -218,8 +206,7 @@ fn mark_clear_withdraws_a_launch_activity_before_any_binding() {
 // The launch has one activity slot too. A source clears only what it wrote.
 #[test]
 fn mark_clear_leaves_another_sources_launch_activity() {
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     mark(&setup, "thinking", "build", "00000000000000000300");
     mark(&setup, "notify", "deploy", "00000000000000000350");
     let result = apply_mark_clear(&setup.env, "build", "00000000000000000400").unwrap();

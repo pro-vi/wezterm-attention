@@ -56,8 +56,7 @@ fn c1_controls_are_refused_by_every_writer_text_check() {
         );
         assert_eq!(config.config_dir, None, "{control:?}");
 
-        let setup = Setup::new();
-        setup.claim();
+        let setup = Setup::claimed();
         let label = format!("ready{control}");
         let mark = apply_mark_activity(
             &setup.env,

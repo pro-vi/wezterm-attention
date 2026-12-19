@@ -2,9 +2,12 @@
 //! the binding's `host.json` and `inspect` reports in its `host` facet after
 //! checking it again.
 
-use super::self_claim::{apply_as, launch_of, setup_launch_dir, start, start_agent, stored_claim};
+use super::self_claim::{
+    apply_as, binding_dir, change_boot_session, launch_of, reuse_agent_pid, start, start_agent,
+    stored_claim,
+};
 use super::*;
-use wezterm_attention::host::{HostCheckPorts, HostFacet};
+use wezterm_attention::host::HostCheckPorts;
 use wezterm_attention::query::{
     BindingFilter, BindingHealth, PaneFacts, PaneScope, ReaderConfidence,
     read_bindings_for_socket_timed, read_bindings_timed, read_pane_facts_checking_host,
@@ -20,8 +23,7 @@ const SECOND_HOOK: i32 = 5100;
 /// A pane its shell claimed, where `provider` started session "s" from a hook
 /// that names its agent.
 fn shell_session(provider: &str) -> Setup {
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     let result = apply_as(
         &setup,
         &setup.naming(AGENT_PID),
@@ -37,11 +39,7 @@ pub(super) fn launch(setup: &Setup) -> String {
 }
 
 fn host_path(setup: &Setup, provider: &str) -> PathBuf {
-    let launch = launch(setup);
-    setup_launch_dir(setup, &launch)
-        .join("bindings")
-        .join(binding_id(provider, SESSION, &launch))
-        .join("host.json")
+    binding_dir(setup, provider, SESSION, &launch(setup)).join("host.json")
 }
 
 fn stored_host(setup: &Setup, provider: &str) -> Option<String> {
@@ -79,8 +77,8 @@ pub(super) fn facts_with(setup: &Setup, binding: &str, tty: &dyn TtyWriter) -> P
     .expect("inspect answers")
 }
 
-fn checked_with(setup: &Setup, binding: &str, tty: &dyn TtyWriter) -> HostFacet {
-    facts_with(setup, binding, tty).host
+fn facet_with(setup: &Setup, binding: &str, tty: &dyn TtyWriter) -> Value {
+    serde_json::to_value(facts_with(setup, binding, tty).host).expect("facet JSON")
 }
 
 fn session_binding(setup: &Setup, provider: &str) -> String {
@@ -89,14 +87,17 @@ fn session_binding(setup: &Setup, provider: &str) -> String {
 
 /// The `host` facet `inspect` gives for session "s" of `provider`.
 fn facet(setup: &Setup, provider: &str) -> Value {
-    let binding = session_binding(setup, provider);
-    serde_json::to_value(checked_with(setup, &binding, &setup.tty)).expect("facet JSON")
+    facet_with(setup, &session_binding(setup, provider), &setup.tty)
 }
 
-fn refused(facet: &Value, availability: &str, reason: &str) -> bool {
-    facet["availability"] == availability
-        && facet["reason"] == reason
-        && facet.get("record").is_none()
+#[track_caller]
+fn assert_refused(facet: &Value, availability: &str, reason: &str, label: &str) {
+    assert_eq!(
+        (facet["availability"].as_str(), facet["reason"].as_str()),
+        (Some(availability), Some(reason)),
+        "{label}: {facet}"
+    );
+    assert!(facet.get("record").is_none(), "{label}: {facet}");
 }
 
 #[test]
@@ -212,11 +213,15 @@ fn a_hook_that_proves_the_same_host_or_names_none_rewrites_nothing() {
 
 #[test]
 fn a_hook_that_names_no_agent_records_no_host() {
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     setup.apply(&start("codex", SESSION), "00000000000000000200");
     assert!(stored_host(&setup, "codex").is_none());
-    assert!(refused(&facet(&setup, "codex"), "absent", "none_recorded"));
+    assert_refused(
+        &facet(&setup, "codex"),
+        "absent",
+        "none_recorded",
+        "unnamed agent",
+    );
 }
 
 #[test]
@@ -265,11 +270,12 @@ fn a_second_live_agent_contests_the_host_until_the_first_is_gone() {
     let contested = stored_host_json(&setup, "codex");
     assert_eq!(contested["owner_pid"], AGENT_PID.to_string(), "kept");
     assert_eq!(contested["contested_at_unix_ns"], "00000000012345678900");
-    assert!(refused(
+    assert_refused(
         &facet(&setup, "codex"),
         "unavailable",
-        "host_contested"
-    ));
+        "host_contested",
+        "both agents run",
+    );
 
     // A further proof by either process leaves the record contested.
     let before = stored_host(&setup, "codex");
@@ -286,11 +292,12 @@ fn a_second_live_agent_contests_the_host_until_the_first_is_gone() {
     // Once the first has exited, the record no longer names a live host, and
     // the next proof replaces it.
     setup.processes.set(AGENT_PID, ProcessRead::Gone);
-    assert!(refused(
+    assert_refused(
         &facet(&setup, "codex"),
         "unavailable",
-        "host_exited"
-    ));
+        "host_exited",
+        "first agent exited",
+    );
     *setup.processes.own.lock().unwrap() = SECOND_HOOK;
     apply_as(&setup, &env, &tool, "00000000000000000600");
     let replaced = stored_host_json(&setup, "codex");
@@ -309,9 +316,10 @@ fn a_hook_from_a_process_off_the_pane_terminal_leaves_the_host_as_it_is() {
     let env = second_agent(&setup);
     // A helper the agent started on a terminal of its own, as an
     // `app-server --stdio` child or a nested multiplexer has.
-    setup.processes.change(SECOND_AGENT, |helper| {
-        helper.terminal = ControllingTerminal::Device(PANE_TTY_DEVICE + 7)
-    });
+    setup.processes.set_terminal(
+        SECOND_AGENT,
+        ControllingTerminal::Device(PANE_TTY_DEVICE + 7),
+    );
     let tool = event("codex", "PreToolUse", SESSION, json!({"tool_name":"shell"}));
     let result = apply_as(&setup, &env, &tool, "00000000000000000300");
     assert_eq!(result.disposition, "ignored", "{result:?}");
@@ -326,125 +334,87 @@ fn a_hook_from_a_process_off_the_pane_terminal_leaves_the_host_as_it_is() {
 
 #[test]
 fn inspect_refuses_a_recorded_host_that_no_longer_holds() {
-    type Arrange = Box<dyn Fn(&Setup)>;
-    let cases: Vec<(&str, &str, &str, Arrange)> = vec![
-        (
-            "the host exited",
-            "unavailable",
-            "host_exited",
-            Box::new(|setup| setup.processes.set(AGENT_PID, ProcessRead::Gone)),
-        ),
+    type Arrange = fn(&Setup);
+    let cases: [(&str, &str, Arrange); _] = [
+        ("the host exited", "host_exited", |setup| {
+            setup.processes.set(AGENT_PID, ProcessRead::Gone)
+        }),
         (
             "the host exited and is not yet reaped",
-            "unavailable",
             "host_exited",
-            Box::new(|setup| setup.processes.change(AGENT_PID, |host| host.zombie = true)),
+            |setup| setup.processes.change(AGENT_PID, |host| host.zombie = true),
         ),
         (
             "another process holds its pid",
-            "unavailable",
             "host_replaced",
-            Box::new(|setup| {
-                setup
-                    .processes
-                    .change(AGENT_PID, |host| host.start.microseconds += 1)
-            }),
+            reuse_agent_pid,
         ),
-        (
-            "its pid runs as another user",
-            "unavailable",
-            "host_replaced",
-            Box::new(|setup| setup.processes.change(AGENT_PID, |host| host.uid = 0)),
-        ),
+        ("its pid runs as another user", "host_replaced", |setup| {
+            setup.processes.change(AGENT_PID, |host| host.uid = 0)
+        }),
         (
             "the machine booted again",
-            "unavailable",
             "boot_changed",
-            Box::new(|setup| {
-                *setup.processes.boot.lock().unwrap() =
-                    Some("1f9a7c3e-51b2-4d6e-8a1b-2c3d4e5f6a7b".into())
-            }),
+            change_boot_session,
         ),
-        (
-            "the boot cannot be read",
-            "unavailable",
-            "probe_unavailable",
-            Box::new(|setup| *setup.processes.boot.lock().unwrap() = None),
-        ),
-        (
-            "the host cannot be read",
-            "unavailable",
-            "probe_unavailable",
-            Box::new(|setup| setup.processes.set(AGENT_PID, ProcessRead::Unknown)),
-        ),
+        ("the boot cannot be read", "probe_unavailable", |setup| {
+            *setup.processes.boot.lock().unwrap() = None
+        }),
+        ("the host cannot be read", "probe_unavailable", |setup| {
+            setup.processes.set(AGENT_PID, ProcessRead::Unknown)
+        }),
         (
             "the reader itself cannot be read",
-            "unavailable",
             "probe_unavailable",
-            Box::new(|setup| setup.processes.set(HOOK_PID, ProcessRead::Unknown)),
+            |setup| setup.processes.set(HOOK_PID, ProcessRead::Unknown),
         ),
         (
             "the host runs on another terminal",
-            "unavailable",
             "terminal_changed",
-            Box::new(|setup| {
-                setup.processes.change(AGENT_PID, |host| {
-                    host.terminal = ControllingTerminal::Device(PANE_TTY_DEVICE + 7)
-                })
-            }),
+            |setup| {
+                setup
+                    .processes
+                    .set_terminal(AGENT_PID, ControllingTerminal::Device(PANE_TTY_DEVICE + 7))
+            },
         ),
-        (
-            "the host left its terminal",
-            "unavailable",
-            "terminal_changed",
-            Box::new(|setup| {
-                setup.processes.change(AGENT_PID, |host| {
-                    host.terminal = ControllingTerminal::Absent
-                })
-            }),
-        ),
+        ("the host left its terminal", "terminal_changed", |setup| {
+            setup
+                .processes
+                .set_terminal(AGENT_PID, ControllingTerminal::Absent)
+        }),
         (
             "the kernel names no device for the host's terminal",
-            "unavailable",
             "probe_unavailable",
-            Box::new(|setup| {
-                setup.processes.change(AGENT_PID, |host| {
-                    host.terminal = ControllingTerminal::Unknown
-                })
-            }),
+            |setup| {
+                setup
+                    .processes
+                    .set_terminal(AGENT_PID, ControllingTerminal::Unknown)
+            },
         ),
         (
             "the recorded path names another terminal",
-            "unavailable",
             "terminal_changed",
-            Box::new(|setup| {
+            |setup| {
                 setup
                     .processes
                     .devices
                     .lock()
                     .unwrap()
                     .insert(setup.tty.path.clone(), PANE_TTY_DEVICE + 7);
-            }),
+            },
         ),
         (
             "the recorded path is no longer a terminal",
-            "unavailable",
             "terminal_changed",
-            Box::new(|setup| setup.processes.devices.lock().unwrap().clear()),
-        ),
-        (
-            "the process table cannot be read on this platform",
-            "unsupported",
-            "platform_unsupported",
-            Box::new(|setup| *setup.processes.supported.lock().unwrap() = false),
+            |setup| setup.processes.devices.lock().unwrap().clear(),
         ),
     ];
-    for (label, availability, reason, arrange) in cases {
+    let inspect_after = |label: &str, availability: &str, reason: &str, arrange: Arrange| {
         let setup = shell_session("codex");
         let before = stored_host(&setup, "codex");
         arrange(&setup);
         let facet = facet(&setup, "codex");
-        assert!(refused(&facet, availability, reason), "{label}: {facet}");
+        assert_refused(&facet, availability, reason, label);
         assert_eq!(
             facet["checked_at_unix_ns"], "00000000012345678900",
             "{label}"
@@ -454,22 +424,30 @@ fn inspect_refuses_a_recorded_host_that_no_longer_holds() {
             before,
             "{label}: a read wrote"
         );
+    };
+    for (label, reason, arrange) in cases {
+        inspect_after(label, "unavailable", reason, arrange);
     }
+    inspect_after(
+        "the process table cannot be read on this platform",
+        "unsupported",
+        "platform_unsupported",
+        |setup| {
+            *setup.processes.supported.lock().unwrap() = false;
+        },
+    );
 
     // The terminal at the recorded path is another device node with the
     // same number.
     let setup = shell_session("codex");
     let mut other = FakeTty::new();
     other.fingerprint = "e".repeat(64);
-    let facet = serde_json::to_value(checked_with(
-        &setup,
-        &session_binding(&setup, "codex"),
-        &other,
-    ))
-    .unwrap();
-    assert!(
-        refused(&facet, "unavailable", "terminal_changed"),
-        "{facet}"
+    let facet = facet_with(&setup, &session_binding(&setup, "codex"), &other);
+    assert_refused(
+        &facet,
+        "unavailable",
+        "terminal_changed",
+        "fingerprint mismatch",
     );
 }
 
@@ -487,12 +465,17 @@ fn inspect_vouches_for_no_host_outside_a_live_matched_binding() {
     )
     .unwrap();
     let host = serde_json::to_value(facts.host).unwrap();
-    assert!(refused(&host, "unavailable", "probe_unavailable"), "{host}");
+    assert_refused(
+        &host,
+        "unavailable",
+        "probe_unavailable",
+        "no process reader",
+    );
 
     // A scope naming another binding than the launch's current one.
     let other = binding_id("codex", "other", &launch(&setup));
-    let host = serde_json::to_value(checked_with(&setup, &other, &setup.tty)).unwrap();
-    assert!(refused(&host, "unavailable", "scope_not_matched"), "{host}");
+    let host = facet_with(&setup, &other, &setup.tty);
+    assert_refused(&host, "unavailable", "scope_not_matched", "another binding");
     assert!(host.get("checked_at_unix_ns").is_none());
 
     // An ended binding.
@@ -503,11 +486,12 @@ fn inspect_vouches_for_no_host_outside_a_live_matched_binding() {
         &event("claude", "SessionEnd", SESSION, json!({"reason":"other"})),
         "00000000000000000300",
     );
-    assert!(refused(
+    assert_refused(
         &facet(&setup, "claude"),
         "unavailable",
-        "binding_ended"
-    ));
+        "binding_ended",
+        "ended binding",
+    );
 }
 
 #[test]
@@ -527,10 +511,7 @@ fn an_invalid_host_record_is_refused_and_recorded_again_by_the_next_proof() {
         let mut record = stored_host_json(&setup, "codex");
         spoil(&mut record);
         fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-        assert!(
-            refused(&facet(&setup, "codex"), "invalid", "record_invalid"),
-            "{label}"
-        );
+        assert_refused(&facet(&setup, "codex"), "invalid", "record_invalid", label);
         let result = apply_as(
             &setup,
             &setup.naming(AGENT_PID),

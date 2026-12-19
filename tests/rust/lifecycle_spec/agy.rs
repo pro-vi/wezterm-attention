@@ -22,12 +22,6 @@ use wezterm_attention::turn_follower::{AgyTurn, FollowedTurn};
 
 const LEAD: &str = "agy-lead-1";
 
-fn claimed_setup() -> Setup {
-    let setup = Setup::new();
-    setup.claim();
-    setup
-}
-
 fn make_executable(setup: &Setup, name: &str, body: &str) -> PathBuf {
     let path = setup._scratch.0.join(name);
     fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -147,7 +141,7 @@ fn evict_general_observations(
     call_prefix: &str,
 ) -> u128 {
     let snapshot: LifecycleSnapshot =
-        load_json(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
+        read_json_file(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
     let latest_stamp = snapshot
         .pools
         .general
@@ -252,19 +246,6 @@ fn observe_questions_and_turn_ends(setup: &Setup, scope: &Value, cursor: Option<
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-#[track_caller]
-fn load_json<T: serde::de::DeserializeOwned>(path: impl AsRef<Path>) -> T {
-    let path = path.as_ref();
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) => panic!("read {}: {error}", path.display()),
-    };
-    match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(error) => panic!("decode {}: {error}", path.display()),
-    }
-}
-
 fn read_json(path: PathBuf) -> Option<Value> {
     fs::read(path)
         .ok()
@@ -294,7 +275,7 @@ fn lead_activity(setup: &Setup) -> Option<Value> {
 
 #[test]
 fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (artifact, tx) = agy_brain_dir(&setup, LEAD);
     let artifact_str = artifact.to_string_lossy().into_owned();
 
@@ -332,7 +313,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
         &pre_inv,
         &strict_consumer_flags(&prompt_consumer, "--include-prompt"),
     );
-    let prompt_delivery: Value = load_json(&prompt_sink);
+    let prompt_delivery: Value = read_json_file(&prompt_sink);
     assert_eq!(prompt_delivery["provider"], "agy");
     assert_eq!(prompt_delivery["source_event"], "PreInvocation");
     assert_eq!(prompt_delivery["observation_kind"], "prompt_submitted");
@@ -361,7 +342,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
         &pre_inv,
         &strict_consumer_flags(&wakeup_consumer, "--include-prompt"),
     );
-    let wakeup_delivery: Value = load_json(&wakeup_sink);
+    let wakeup_delivery: Value = read_json_file(&wakeup_sink);
     assert!(wakeup_delivery.get("observation_id").is_none());
     assert!(wakeup_delivery.get("observation_kind").is_none());
     assert_eq!(
@@ -392,7 +373,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
     );
     let stop_flags = strict_consumer_flags(&stop_consumer, "--include-reply");
     successful_hook(&setup, "Stop", &stop_payload, &stop_flags);
-    let stop_delivery: Value = load_json(&stop_sink);
+    let stop_delivery: Value = read_json_file(&stop_sink);
     assert_eq!(stop_delivery["observation_kind"], "response_finished");
     assert_eq!(
         stop_delivery["reply"],
@@ -400,7 +381,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
     );
     // executionNum: 1 with continuationActive: false sets stop_hook_active: true.
     let snapshot: LifecycleSnapshot =
-        load_json(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
+        read_json_file(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
     let stop_obs = snapshot
         .pools
         .general
@@ -448,14 +429,14 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
         ],
     );
     successful_hook(&setup, "Stop", &stop_payload, &stop_flags);
-    let replay_delivery: Value = load_json(&stop_sink);
+    let replay_delivery: Value = read_json_file(&stop_sink);
     assert_eq!(replay_delivery["observation_id"], turn1_stop_id);
     assert_eq!(replay_delivery["reply"], json!({"availability": "absent"}));
 
     let mut fwd_stop = stop_payload.clone();
     fwd_stop["finalModelOutput"] = json!("Direct payload reply");
     successful_hook(&setup, "Stop", &fwd_stop, &stop_flags);
-    let fwd_delivery: Value = load_json(&stop_sink);
+    let fwd_delivery: Value = read_json_file(&stop_sink);
     assert_eq!(fwd_delivery["observation_id"], turn1_stop_id);
     assert_eq!(
         fwd_delivery["reply"],
@@ -519,7 +500,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
     turn2_stop["executionNum"] = json!(0);
     successful_hook(&setup, "Stop", &turn2_stop, &stop_flags);
     assert_eq!(lead_activity(&setup).unwrap()["type"], "stop");
-    let turn2_delivery: Value = load_json(&stop_sink);
+    let turn2_delivery: Value = read_json_file(&stop_sink);
     assert_eq!(
         turn2_delivery["reply"],
         json!({"availability": "available", "text": "Next turn reply."})
@@ -533,7 +514,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
     // completes and delivers it.
     let prompts_path = setup.binding_dir("agy", LEAD).join("prompts.json");
     let strip_last_execution_num = || {
-        let mut prompts_json: Value = load_json(&prompts_path);
+        let mut prompts_json: Value = read_json_file(&prompts_path);
         assert_eq!(prompts_json["last_execution_num"], json!(0));
         prompts_json
             .as_object_mut()
@@ -572,7 +553,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
     turn2_stop_cont1["executionNum"] = json!(1);
     successful_hook(&setup, "Stop", &turn2_stop_cont1, &stop_flags);
     assert_eq!(lead_activity(&setup).unwrap()["type"], "stop");
-    let cont1_delivery: Value = load_json(&stop_sink);
+    let cont1_delivery: Value = read_json_file(&stop_sink);
     assert_eq!(
         cont1_delivery["reply"],
         json!({"availability": "available", "text": "Continuation 1 reply."})
@@ -589,7 +570,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
     // Even if last_execution_num was also lost before lifecycle.json was
     // deleted, replaying a numbered Stop without invocation evidence stays
     // superseded across repeated deliveries.
-    let mut lost_ord_prompts: Value = load_json(&prompts_path);
+    let mut lost_ord_prompts: Value = read_json_file(&prompts_path);
     lost_ord_prompts
         .as_object_mut()
         .unwrap()
@@ -607,7 +588,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
     // absent reply, and a higher executionNum on the rebuilt snapshot still
     // lacks live turn evidence and stays superseded.
     successful_hook(&setup, "Stop", &turn2_stop_cont1, &stop_flags);
-    let lost_replay: Value = load_json(&stop_sink);
+    let lost_replay: Value = read_json_file(&stop_sink);
     assert_eq!(lost_replay["turn_end"]["status"], "superseded");
     assert_eq!(lost_replay["reply"], json!({"availability": "absent"}));
     let _ = fs::remove_file(&stop_sink);
@@ -625,7 +606,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
     // the very first event after loss AND after a continuation PreToolUse
     // rebuilds lifecycle.json under the same executionId.
     let reset_lost_state = || {
-        let mut partial_prompts: Value = load_json(&prompts_path);
+        let mut partial_prompts: Value = read_json_file(&prompts_path);
         partial_prompts["last_execution_num"] = json!(0);
         partial_prompts
             .as_object_mut()
@@ -662,7 +643,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
             }),
         ),
     );
-    let rebuilt_prompts: Value = load_json(&prompts_path);
+    let rebuilt_prompts: Value = read_json_file(&prompts_path);
     assert_eq!(rebuilt_prompts["execution_history_lost"], json!(true));
     let _ = fs::remove_file(&stop_sink);
     assert!(
@@ -694,7 +675,7 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
         &err_stop,
         &strict_consumer_flags(&err_consumer, "--include-reply"),
     );
-    let err_delivery: Value = load_json(&err_sink);
+    let err_delivery: Value = read_json_file(&err_sink);
     assert_eq!(err_delivery["observation_kind"], "attempt_outcome");
     assert_eq!(
         err_delivery["reply"],
@@ -846,7 +827,7 @@ fn agy_resume_lazily_binds_self_claimed_pane_and_blocks_foreign_host() {
 
 #[test]
 fn agy_quiet_checks_run_on_prompt_first_tool_and_normal_stop_only() {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (_, tx) = agy_brain_dir(&setup, LEAD);
     write_jsonl(&tx, &[done_step(0, "USER_INPUT", "auto prompt")]);
     let start_payload = lead_payload("SessionStart", &tx, "auto prompt", json!({}));
@@ -956,7 +937,7 @@ fn agy_quiet_checks_run_on_prompt_first_tool_and_normal_stop_only() {
 
 #[test]
 fn agy_ask_question_surfaces_notify_request_and_answer_and_replayed_clear_does_not_wipe_new_turn() {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     bind_lead(&setup);
 
     let (address, _) = pane_address(&setup.env).unwrap();
@@ -1038,7 +1019,7 @@ fn agy_ask_question_surfaces_notify_request_and_answer_and_replayed_clear_does_n
 
 #[test]
 fn agy_subagents_walk_grandchild_messages_and_handle_kill_and_reconcile() {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (lead_dir, lead_tx) = agy_brain_dir(&setup, LEAD);
     let (child_dir, child_tx) = agy_brain_dir(&setup, "child-1");
     let (grand_dir, grand_tx) = agy_brain_dir(&setup, "grand-1");
@@ -1387,7 +1368,7 @@ fn create_steps_with_payload(db: &Path, status: i64, payload: &str) {
 fn agy_turn_follower_records_esc_from_working_to_idle_and_canceled_step() {
     // 1. Working -> Idle (without last_modified_time change) clears thinking.
     {
-        let mut setup = claimed_setup();
+        let mut setup = Setup::claimed();
         let req = start_follower_invocation(&setup, 0, "hi", json!({"initialNumSteps": 1}));
         assert_eq!(follower_turn(&req).initial_step_count, 1);
         let (summaries, conv) = follower_databases(&req);
@@ -1413,7 +1394,7 @@ fn agy_turn_follower_records_esc_from_working_to_idle_and_canceled_step() {
         *setup.processes.on_read.lock().unwrap() = None;
         assert_eq!(recorded(&followed), "applied");
         assert!(lead_activity(&setup).is_none());
-        let snapshot: Value = load_json(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
+        let snapshot: Value = read_json_file(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
         let interrupt = snapshot["pools"]["general"]["observations"]
             .as_array()
             .unwrap()
@@ -1428,7 +1409,7 @@ fn agy_turn_follower_records_esc_from_working_to_idle_and_canceled_step() {
     // status=9 (WAITING, with no requested interaction readable in its
     // payload) reads as working and does NOT fire.
     {
-        let setup = claimed_setup();
+        let setup = Setup::claimed();
         let req = start_follower_invocation(&setup, 3, "turn 2", json!({"initialNumSteps": 4}));
         let (summaries, conv) = follower_databases(&req);
         create_lead_summary(&summaries, "CASCADE_RUN_STATUS_IDLE", 0);
@@ -1571,7 +1552,7 @@ fn agy_turn_follower_shows_a_permission_prompt_as_notify_and_takes_it_back_on_ap
     // follow one another here with no running reading between them: the
     // second after the next command's PreToolUse wrote thinking, the third
     // after the person saw the second's notify.
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
     let clock = Ticking(std::sync::atomic::AtomicU64::new(900));
     let binding_dir = setup.binding_dir("agy", LEAD);
@@ -1701,7 +1682,7 @@ fn agy_turn_follower_shows_a_permission_prompt_as_notify_and_takes_it_back_on_ap
     );
     assert_eq!(recorded(&followed), "applied");
     assert!(lead_activity(&setup).is_none());
-    let snapshot: Value = load_json(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
+    let snapshot: Value = read_json_file(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
     // The prompts are shown, not recorded: only the interrupt comes from the
     // status databases.
     let from_status: Vec<_> = snapshot["pools"]["general"]["observations"]
@@ -1721,7 +1702,7 @@ fn agy_turn_follower_leaves_a_hook_notify_standing_through_a_waiting_step() {
     // has seen it. The follower writes no notify of its own over it, which
     // would call them again, and takes nothing back when the step runs
     // again: the question's PostToolUse does that.
-    let mut setup = claimed_setup();
+    let mut setup = Setup::claimed();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 9, WAITING_PAYLOAD);
     let (lead_dir, lead_tx) = agy_brain_dir(&setup, LEAD);
     let env = setup.naming(AGENT_PID);
@@ -1822,7 +1803,7 @@ fn agy_turn_follower_shows_a_sub_agents_permission_prompt_held_against_the_lead(
     // read the child set, and the child's next prompt opening before the
     // next reading, keep both; approving the last prompt takes both back.
     const CHILD: &str = "agy-child-1";
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
     let child_db = start_agy_child(&setup, &conv, CHILD, 2, ANSWERED_PAYLOAD);
     let clock = Ticking(std::sync::atomic::AtomicU64::new(900));
@@ -1961,7 +1942,7 @@ fn agy_turn_follower_shows_a_sub_agents_permission_prompt_held_against_the_lead(
 fn agy_turn_follower_records_no_end_from_one_idle_reading() {
     // One idle reading does not end the turn: the follower records an end
     // only when the next reading, a poll later, shows it too.
-    let mut setup = claimed_setup();
+    let mut setup = Setup::claimed();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
     let binding_dir = setup.binding_dir("agy", LEAD);
     setup.clock = FOLLOWER_CLOCK;
@@ -2053,7 +2034,7 @@ fn agy_turn_follower_child_resume_keeps_a_newer_child_hook() {
     // child hook observed after that mark survives even when the polled step
     // later stops waiting.
     const CHILD: &str = "agy-child-hook-wins";
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
     let child_db = start_agy_child(&setup, &conv, CHILD, 9, WAITING_PAYLOAD);
     let (child_dir, child_tx) = agy_brain_dir(&setup, CHILD);
@@ -2149,7 +2130,7 @@ fn agy_follower_kept_out_of_the_lock_writes_nothing() {
     // An Agy turn end needs two readings, so a follower kept out of the lock
     // reads once and writes no record even when the database already shows a
     // canceled turn.
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (req, summaries, _conv) = agy_turn_with_step(&setup, 6, ANSWERED_PAYLOAD);
     settle_summaries(&summaries);
     let root = state_root(&setup.env).unwrap();
@@ -2206,7 +2187,7 @@ fn agy_turn_follower_does_not_readd_a_child_stopped_before_its_mark() {
     // A sub-agent that stops between the follower's unlocked read of the child
     // set and its locked mark write must not be added back or raise notify.
     const CHILD: &str = "agy-child-stopped-mid-poll";
-    let mut setup = claimed_setup();
+    let mut setup = Setup::claimed();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
     let child_db = start_agy_child(&setup, &conv, CHILD, 9, WAITING_PAYLOAD);
     setup.clock = FOLLOWER_CLOCK;
@@ -2272,7 +2253,7 @@ fn agy_turn_follower_leaves_a_hook_notify_standing_through_a_sub_agents_wait() {
     // hook's notify, and clears the child back to running without taking that
     // notify back.
     const CHILD: &str = "agy-child-under-hook-notify";
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
     let child_db = start_agy_child(&setup, &conv, CHILD, 2, ANSWERED_PAYLOAD);
     let (lead_dir, lead_tx) = agy_brain_dir(&setup, LEAD);
@@ -2388,7 +2369,7 @@ fn agy_turn_follower_keeps_an_idle_lead_open_while_a_counted_child_runs_or_waits
     // once the child also settles idle (including after denial without a Stop
     // hook), the turn ends and clears the child's waiting mark.
     const CHILD: &str = "agy-child-keeps-lead-open";
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
     let child_db = start_agy_child(&setup, &conv, CHILD, 2, ANSWERED_PAYLOAD);
     run_sqlite(
@@ -2488,7 +2469,7 @@ fn agy_turn_follower_clears_a_marked_child_when_denial_and_lead_idle_land_togeth
     // follower clears its waiting mark on the child before exiting.
     for (lead_step_status, child_step_status) in [(3, 7), (6, 6)] {
         const CHILD: &str = "agy-child-denied-with-lead";
-        let setup = claimed_setup();
+        let setup = Setup::claimed();
         let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
         let child_db = start_agy_child(&setup, &conv, CHILD, 9, WAITING_PAYLOAD);
         run_sqlite(
@@ -2529,7 +2510,7 @@ fn agy_turn_follower_retains_child_mark_when_remark_write_fails() {
     // remembers its earlier mark, clears the child back to running, and takes
     // back its notify.
     const CHILD: &str = "agy-child-remark-fail";
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
     let child_db = start_agy_child(&setup, &conv, CHILD, 9, WAITING_PAYLOAD);
     let binding_dir = setup.binding_dir("agy", LEAD);
@@ -2613,7 +2594,7 @@ fn agy_continuation_turn_follower_clears_notify_after_denied_sub_agent_prompt() 
     // still recognizes the active continuation and clears the tab instead of
     // skipping and leaving notify stuck.
     const CHILD: &str = "agy-child-continuation-deny";
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (_req0, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
     let (lead_dir, lead_tx) = agy_brain_dir(&setup, LEAD);
     let env = setup.naming(AGENT_PID);
@@ -2704,7 +2685,7 @@ fn agy_turn_follower_clears_idle_lead_despite_corrupt_child_or_old_pending_step(
         "old_pending_child_step",
     ] {
         const CHILD: &str = "agy-child-non-blocking";
-        let setup = claimed_setup();
+        let setup = Setup::claimed();
         let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
         let child_db = start_agy_child(&setup, &conv, CHILD, 2, ANSWERED_PAYLOAD);
         let binding_dir = setup.binding_dir("agy", LEAD);
@@ -2754,10 +2735,10 @@ fn agy_turn_follower_history_lost_idle_does_not_arm_end_gate() {
     // arm the two-reading end gate: a single Canceled reading right after it
     // followed by Working must leave the turn open until two Canceled readings
     // appear in a row.
-    let mut setup = claimed_setup();
+    let mut setup = Setup::claimed();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
     let prompts_path = setup.binding_dir("agy", LEAD).join("prompts.json");
-    let mut prompts: Value = load_json(&prompts_path);
+    let mut prompts: Value = read_json_file(&prompts_path);
     prompts["execution_history_lost"] = json!(true);
     fs::write(&prompts_path, serde_json::to_vec(&prompts).unwrap()).unwrap();
     setup.clock = FOLLOWER_CLOCK;
@@ -2818,7 +2799,7 @@ fn agy_turn_follower_skipped_without_event_id_keeps_ours_for_resume() {
     // follower must not drop self.ours or record an unwritten child mark, so
     // prompt approval still takes back the standing notify.
     const CHILD: &str = "agy-child-skipped-no-id";
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (req, summaries, conv) = agy_turn_with_step(&setup, 2, ANSWERED_PAYLOAD);
     let child_db = start_agy_child(&setup, &conv, CHILD, 9, WAITING_PAYLOAD);
     let binding_dir = setup.binding_dir("agy", LEAD);
@@ -2898,7 +2879,7 @@ fn agy_turn_follower_skipped_without_event_id_keeps_ours_for_resume() {
 
 #[test]
 fn agy_hook_outcome_reports_observation_kind() {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     bind_lead(&setup);
     let stop = event(
         "agy",
@@ -2921,7 +2902,7 @@ fn agy_hook_outcome_reports_observation_kind() {
 
 #[test]
 fn agy_stop_ids_conflict_is_atomic_and_self_kill_and_delayed_child_kill_work() {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     bind_lead(&setup);
     let c1_dir = link_agy_child(&setup, LEAD, "c1", "worker");
     let c2_dir = link_agy_child(&setup, LEAD, "c2", "worker");
@@ -3003,7 +2984,7 @@ fn agy_stop_ids_conflict_is_atomic_and_self_kill_and_delayed_child_kill_work() {
 
 #[test]
 fn agy_sequential_waiting_child_kills_and_delayed_kills_preserve_notify_semantics() {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     bind_lead(&setup);
     for (cid, ts, expected) in [
         ("w1", "00000000000000000310", "applied"),
@@ -3097,7 +3078,7 @@ fn agy_sequential_waiting_child_kills_and_delayed_kills_preserve_notify_semantic
 
 #[test]
 fn agy_malformed_post_tool_error_generic_child_post_tool_and_grandchild_parent_id() {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     bind_lead(&setup);
 
     // 1. Malformed non-string PostToolUse.error fails closed without killing subagents.
@@ -3179,7 +3160,7 @@ fn agy_malformed_post_tool_error_generic_child_post_tool_and_grandchild_parent_i
 fn agy_rejected_transcript_and_corrupt_user_input_fail_closed() {
     use std::os::unix::fs::symlink;
 
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (_, tx) = agy_brain_dir(&setup, LEAD);
     write_jsonl(
         &tx,
@@ -3229,7 +3210,7 @@ fn agy_rejected_transcript_and_corrupt_user_input_fail_closed() {
                 "--include-prompt",
             ],
         );
-        let delivery: Value = load_json(&sink);
+        let delivery: Value = read_json_file(&sink);
         assert!(delivery.get("observation_id").is_none());
         assert!(delivery.get("observation_kind").is_none());
         assert_eq!(delivery["prompt"], json!({"availability": "unsupported"}));
@@ -3249,7 +3230,7 @@ fn agy_rejected_transcript_and_corrupt_user_input_fail_closed() {
         &stop_payload,
         &strict_consumer_flags(&stop_consumer, "--include-reply"),
     );
-    let stop_delivery: Value = load_json(&stop_sink);
+    let stop_delivery: Value = read_json_file(&stop_sink);
     assert_eq!(stop_delivery["reply"], json!({"availability": "absent"}));
 }
 
@@ -3261,7 +3242,7 @@ fn agy_follower_guards_missing_initial_steps_corrupt_conv_db_and_foreign_db() {
     // 1. Missing initialNumSteps omits conv_db so an older canceled step
     // cannot falsely fire user_interrupt while summaries says RUNNING.
     {
-        let setup = claimed_setup();
+        let setup = Setup::claimed();
         let req = start_follower_invocation(&setup, 3, "turn2", json!({}));
         let turn = follower_turn(&req);
         assert!(
@@ -3300,7 +3281,7 @@ fn agy_follower_guards_missing_initial_steps_corrupt_conv_db_and_foreign_db() {
     // 2. Corrupt conv_db mid-ask_question after seen_working=true must NOT
     // fall through to summaries IDLE/nfi=0 and falsely interrupt the wait.
     {
-        let setup = claimed_setup();
+        let setup = Setup::claimed();
         let req = start_follower_invocation(&setup, 0, "ask", json!({"initialNumSteps": 1}));
         let (summaries, conv) = follower_databases(&req);
         create_lead_summary(&summaries, "CASCADE_RUN_STATUS_IDLE", 0);
@@ -3331,7 +3312,7 @@ fn agy_follower_guards_missing_initial_steps_corrupt_conv_db_and_foreign_db() {
 
     // 3. Symlinked summaries_db exits immediately with AgyStatusRefused(Foreign).
     {
-        let setup = claimed_setup();
+        let setup = Setup::claimed();
         let req = start_follower_invocation(&setup, 0, "hi", json!({}));
         let summaries = PathBuf::from(&follower_turn(&req).summaries_db);
         fs::create_dir_all(summaries.parent().unwrap()).unwrap();
@@ -3351,7 +3332,7 @@ fn agy_follower_guards_missing_initial_steps_corrupt_conv_db_and_foreign_db() {
 #[test]
 fn agy_delayed_self_kill_ignores_empty_transcript_fails_closed_and_delayed_lead_kill_runs_past_unheld_notify()
  {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     bind_lead(&setup);
 
     // 1. Delayed child PostToolUse self-kill returns Ignored (not Skipped)
@@ -3485,7 +3466,7 @@ fn agy_delayed_self_kill_ignores_empty_transcript_fails_closed_and_delayed_lead_
 
 #[test]
 fn claude_stop_hold_check_still_runs_when_optional_observation_field_is_malformed() {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     setup.apply(
         &event(
             "claude",
@@ -3538,7 +3519,7 @@ fn claude_stop_hold_check_still_runs_when_optional_observation_field_is_malforme
 #[cfg(target_os = "macos")]
 #[test]
 fn agy_follower_clears_esc_during_stop_hook_continuation_without_new_observation() {
-    let mut setup = claimed_setup();
+    let mut setup = Setup::claimed();
     let req = start_follower_invocation(
         &setup,
         0,
@@ -3663,7 +3644,7 @@ fn agy_follower_clears_esc_during_stop_hook_continuation_without_new_observation
     // transition without recording false Esc, and the SAME follower must still
     // catch a canceled step written later in conv_db.
     let prompts_path = setup.binding_dir("agy", LEAD).join("prompts.json");
-    let mut prompts_json: Value = load_json(&prompts_path);
+    let mut prompts_json: Value = read_json_file(&prompts_path);
     prompts_json["execution_history_lost"] = json!(true);
     fs::write(&prompts_path, serde_json::to_vec(&prompts_json).unwrap()).unwrap();
     setup.clock = FOLLOWER_CLOCK;
@@ -3693,7 +3674,7 @@ fn agy_follower_clears_esc_during_stop_hook_continuation_without_new_observation
 #[cfg(target_os = "macos")]
 #[test]
 fn agy_follower_ignores_malformed_summary_and_active_killed_step_then_interrupts_on_valid_idle() {
-    let mut setup = claimed_setup();
+    let mut setup = Setup::claimed();
     let req = start_follower_invocation(&setup, 0, "work", json!({"initialNumSteps": 1}));
     let (summaries, conv) = follower_databases(&req);
     // Poll 1: earlier background tool step was killed (status=6), later step
@@ -3767,7 +3748,7 @@ fn agy_follower_ignores_malformed_summary_and_active_killed_step_then_interrupts
 #[test]
 fn delayed_manage_subagents_kill_over_activity_clear_clears_diagnostic_and_rejects_activity_delivery()
  {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     bind_lead(&setup);
     let child_a_dir = link_agy_child(&setup, LEAD, "child-a", "worker");
     let start_a = child_event("SessionStart", "child-a", &child_a_dir, json!({}));
@@ -3921,7 +3902,7 @@ fn agy_resume_self_claim_reuses_same_host_replaces_dead_owner_and_refuses_shell_
 #[test]
 fn agy_user_canceled_stop_commits_clear_but_marks_partial_and_suppresses_delivery_when_children_refused()
  {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     bind_lead(&setup);
     setup.apply(
         &event("agy", "PreInvocation", LEAD, json!({"invocationNum": 1})),
@@ -3976,7 +3957,7 @@ fn agy_user_canceled_stop_commits_clear_but_marks_partial_and_suppresses_deliver
 
 #[test]
 fn agy_quiet_continuation_wakeup_and_unseen_stop_with_checks_json() {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (_, tx) = agy_brain_dir(&setup, LEAD);
     write_jsonl(&tx, &[done_step(0, "USER_INPUT", "human prompt")]);
 
@@ -4014,7 +3995,7 @@ fn agy_quiet_continuation_wakeup_and_unseen_stop_with_checks_json() {
             .unwrap_or(0)
     };
     let prompt_observations = || {
-        let snapshot: Value = load_json(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
+        let snapshot: Value = read_json_file(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
         snapshot["pools"]["general"]["observations"]
             .as_array()
             .unwrap()
@@ -4023,7 +4004,7 @@ fn agy_quiet_continuation_wakeup_and_unseen_stop_with_checks_json() {
             .count()
     };
     let latest_stop_id = || {
-        let snapshot: Value = load_json(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
+        let snapshot: Value = read_json_file(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
         snapshot["pools"]["general"]["observations"]
             .as_array()
             .unwrap()
@@ -4374,7 +4355,7 @@ fn agy_quiet_continuation_wakeup_and_unseen_stop_with_checks_json() {
 #[test]
 fn agy_unclaimed_prompt_holds_unseen_stop_until_first_tool_and_malformed_execution_id_keeps_lead_prompt()
  {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (_, tx) = agy_brain_dir(&setup, LEAD);
     write_jsonl(&tx, &[done_step(0, "USER_INPUT", "human turn")]);
 
@@ -4509,7 +4490,7 @@ fn agy_unclaimed_prompt_holds_unseen_stop_until_first_tool_and_malformed_executi
 
 #[test]
 fn agy_anonymous_stop_reads_transcript_reply_and_keeps_guards() {
-    let setup = claimed_setup();
+    let setup = Setup::claimed();
     let (artifact, tx) = agy_brain_dir(&setup, LEAD);
     let artifact_str = artifact.to_string_lossy().into_owned();
 
@@ -4558,7 +4539,7 @@ fn agy_anonymous_stop_reads_transcript_reply_and_keeps_guards() {
         }),
     );
     successful_hook(&setup, "Stop", &stop_turn1, &stop_flags);
-    let delivery: Value = load_json(&stop_sink);
+    let delivery: Value = read_json_file(&stop_sink);
     assert_eq!(delivery["turn_end"]["status"], "recorded");
     assert_eq!(
         delivery["reply"],
@@ -4582,7 +4563,7 @@ fn agy_anonymous_stop_reads_transcript_reply_and_keeps_guards() {
     stop_cont["executionNum"] = json!(1);
     let _ = fs::remove_file(&stop_sink);
     successful_hook(&setup, "Stop", &stop_cont, &stop_flags);
-    let cont_delivery: Value = load_json(&stop_sink);
+    let cont_delivery: Value = read_json_file(&stop_sink);
     assert_eq!(
         cont_delivery["reply"],
         json!({"availability": "available", "text": "Anonymous continuation reply."})
@@ -4595,7 +4576,7 @@ fn agy_anonymous_stop_reads_transcript_reply_and_keeps_guards() {
     strict_hook(&setup, "PreInvocation", &pre_turn2);
     let base_mono = evict_general_observations(&setup, &tx, "Turn 2", None, "anon-evict");
     let after_evict: LifecycleSnapshot =
-        load_json(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
+        read_json_file(setup.binding_dir("agy", LEAD).join("lifecycle.json"));
     assert!(after_evict.pools.general.retention_floor_mono_ns.is_some());
     write_jsonl(
         &tx,
@@ -4608,7 +4589,7 @@ fn agy_anonymous_stop_reads_transcript_reply_and_keeps_guards() {
     stop_turn2["lastUserInput"] = json!("Turn 2");
     let _ = fs::remove_file(&stop_sink);
     successful_hook(&setup, "Stop", &stop_turn2, &stop_flags);
-    let long_delivery: Value = load_json(&stop_sink);
+    let long_delivery: Value = read_json_file(&stop_sink);
     assert_eq!(
         long_delivery["reply"],
         json!({"availability": "available", "text": "Anonymous long turn reply."})
@@ -4624,7 +4605,7 @@ fn agy_anonymous_stop_reads_transcript_reply_and_keeps_guards() {
     stop_turn3["lastUserInput"] = json!("Turn 3");
     let _ = fs::remove_file(&stop_sink);
     successful_hook(&setup, "Stop", &stop_turn3, &stop_flags);
-    let corrupt_delivery: Value = load_json(&stop_sink);
+    let corrupt_delivery: Value = read_json_file(&stop_sink);
     assert_eq!(corrupt_delivery["reply"], json!({"availability": "absent"}));
 
     // 5. Delayed anonymous Stop observed before a newer turn's PreInvocation is superseded

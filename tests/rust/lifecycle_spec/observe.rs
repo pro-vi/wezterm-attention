@@ -1,10 +1,11 @@
 use super::*;
-use std::time::Duration;
 use wezterm_attention::observations::{
-    Actor, AttemptOutcome, LifecycleObservation, NativeCorrelation, ObservationBody,
+    Actor, AttemptOutcome, LeadPrompts, LifecycleObservation, NativeCorrelation, ObservationBody,
+    PromptReference,
 };
-use wezterm_attention::observe::{ObserveCursor, ObserveFilters, ObserveOutcome, observe};
-use wezterm_attention::query::PaneScope;
+use wezterm_attention::observe::{
+    ObserveAnswer, ObserveCursor, ObserveFilters, ObserveOutcome, observe,
+};
 
 const SESSION: &str = "waiter";
 
@@ -19,79 +20,87 @@ fn filters() -> ObserveFilters {
 }
 
 fn setup() -> Setup {
-    setup_for("codex")
+    Setup::started("codex", SESSION)
 }
 
-fn setup_for(provider: &str) -> Setup {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            provider,
-            "SessionStart",
-            SESSION,
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
+fn submit_prompt(setup: &Setup, prompt: &str, observed: u64) {
+    setup.apply_hook(
+        "codex",
+        "UserPromptSubmit",
+        SESSION,
+        json!({"prompt":prompt}),
+        observed,
     );
-    setup
 }
 
-fn scope(setup: &Setup, binding: bool) -> PaneScope {
-    PaneScope::new(
-        pane_address(&setup.env).unwrap().0,
-        setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].clone(),
-        binding.then(|| binding_id("codex", SESSION, &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"])),
-    )
-    .unwrap()
+fn finish_turn(setup: &Setup, observed: u64) {
+    setup.apply_hook(
+        "codex",
+        "Stop",
+        SESSION,
+        json!({"stop_hook_active":false}),
+        observed,
+    );
 }
 
 fn baseline(setup: &Setup) -> (PaneScope, ObserveCursor, String) {
     baseline_for(setup, &filters())
 }
 
+#[track_caller]
 fn baseline_for(setup: &Setup, filters: &ObserveFilters) -> (PaneScope, ObserveCursor, String) {
-    let scope = scope(setup, false);
-    let root = state_root(&setup.env).unwrap();
-    let answer = observe(&root, &scope, filters, None, Duration::ZERO).unwrap();
+    let answer = observe_now(setup, &setup.scope(None), filters, None);
     assert_eq!(answer.outcome, ObserveOutcome::Baseline);
     assert!(answer.events.is_empty());
-    let encoded = answer.cursor.clone().expect("baseline cursor");
+    let encoded = answer.cursor.expect("baseline cursor");
     let cursor = ObserveCursor::parse(&encoded, &answer.scope, filters).unwrap();
     (answer.scope, cursor, encoded)
 }
 
-fn run_cli(setup: &Setup, args: &[&str], scope: &Value) -> std::process::Output {
-    let mut child = rust_command(setup)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(scope.to_string().as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
+#[track_caller]
+fn observe_now(
+    setup: &Setup,
+    scope: &PaneScope,
+    filters: &ObserveFilters,
+    cursor: Option<&ObserveCursor>,
+) -> ObserveAnswer {
+    observe(&setup.state_root(), scope, filters, cursor, Duration::ZERO).unwrap()
+}
+
+#[track_caller]
+fn run_cli(setup: &Setup, args: &[&str], scope: &Value) -> Output {
+    run_with_json(
+        rust_command(setup)
+            .args(["observe", "--scope", "-"])
+            .args(args),
+        scope,
+    )
+}
+
+#[track_caller]
+fn cli_baseline(setup: &Setup, scope: &Value) -> Value {
+    let output = run_cli(setup, &[], scope);
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[track_caller]
+fn assert_unavailable_with_baseline(output: &Output, baseline: &Value) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["result"]["outcome"], "unavailable");
+    assert_eq!(answer["result"]["cursor"], baseline["result"]["cursor"]);
+    assert_eq!(answer["result"]["provider"], "codex");
+    assert_eq!(answer["result"]["scope"], baseline["result"]["scope"]);
 }
 
 #[test]
 fn baseline_then_prompt_and_turn_end_arrive_once_in_a_chain() {
     let setup = setup();
     let (scope, cursor, _) = baseline(&setup);
-    let root = state_root(&setup.env).unwrap();
-    setup.apply(
-        &event("codex", "UserPromptSubmit", SESSION, json!({"prompt":"go"})),
-        "00000000000000000300",
-    );
-    setup.apply(
-        &event("codex", "Stop", SESSION, json!({"stop_hook_active":false})),
-        "00000000000000000400",
-    );
-    let answer = observe(&root, &scope, &filters(), Some(&cursor), Duration::ZERO).unwrap();
+    submit_prompt(&setup, "go", 300);
+    finish_turn(&setup, 400);
+    let answer = observe_now(&setup, &scope, &filters(), Some(&cursor));
     assert_eq!(answer.outcome, ObserveOutcome::Events);
     let kinds: Vec<(&str, &str)> = answer
         .events
@@ -108,7 +117,7 @@ fn baseline_then_prompt_and_turn_end_arrive_once_in_a_chain() {
     assert_eq!(answer.events[1].source_event.as_deref(), Some("Stop"));
     // The chain advances: the same events are not reported twice.
     let next = ObserveCursor::parse(answer.cursor.as_deref().unwrap(), &scope, &filters()).unwrap();
-    let quiet = observe(&root, &scope, &filters(), Some(&next), Duration::ZERO).unwrap();
+    let quiet = observe_now(&setup, &scope, &filters(), Some(&next));
     assert_eq!(quiet.outcome, ObserveOutcome::Timeout);
     assert!(quiet.events.is_empty());
     // A cursor belongs to its filter set.
@@ -130,17 +139,12 @@ fn baseline_then_prompt_and_turn_end_arrive_once_in_a_chain() {
 fn a_follower_produced_end_is_a_turn_end_like_any_other() {
     let setup = setup();
     let (scope, cursor, _) = baseline(&setup);
-    let root = state_root(&setup.env).unwrap();
-    setup.apply(
-        &event("codex", "UserPromptSubmit", SESSION, json!({"prompt":"go"})),
-        "00000000000000000300",
-    );
+    submit_prompt(&setup, "go", 300);
     // What the turn follower writes for an errored Codex end: an
     // attempt_outcome whose source is the rollout, stamped just after the
     // turn's last record rather than when it was published.
     let dir = setup.binding_dir("codex", SESSION);
-    let mut snapshot: LifecycleSnapshot =
-        serde_json::from_slice(&fs::read(dir.join("lifecycle.json")).unwrap()).unwrap();
+    let mut snapshot: LifecycleSnapshot = read_json_file(dir.join("lifecycle.json"));
     snapshot
         .reduce(
             LifecycleObservation {
@@ -165,7 +169,7 @@ fn a_follower_produced_end_is_a_turn_end_like_any_other() {
         )
         .unwrap();
     atomic_replace(&dir.join("lifecycle.json"), &json!(snapshot)).unwrap();
-    let answer = observe(&root, &scope, &filters(), Some(&cursor), Duration::ZERO).unwrap();
+    let answer = observe_now(&setup, &scope, &filters(), Some(&cursor));
     assert_eq!(answer.outcome, ObserveOutcome::Events);
     let end = answer
         .events
@@ -177,34 +181,38 @@ fn a_follower_produced_end_is_a_turn_end_like_any_other() {
     assert_eq!(end.error_code.as_deref(), Some("server_overloaded"));
 }
 
+fn async_question_hooks(call: &str) -> [(&'static str, Value); 2] {
+    let request = json!({
+        "tool_name":"request_user_input_async",
+        "tool_use_id":call,
+        "turn_id":"turn-a",
+    });
+    let mut accepted = request.clone();
+    accepted["tool_response"] = json!("{\"accepted\":true}");
+    [("PreToolUse", request), ("PostToolUse", accepted)]
+}
+
+fn submit_async_answer(setup: &Setup, call: &str, observed: u64) {
+    let id = json!(["request_user_input_async", call, 0]).to_string();
+    let items = json!([{"answer":"yes","question":"Which one?","questionItemId":id}]);
+    let prompt =
+        format!("<send_user_message_question_reply>\n{items}\n</send_user_message_question_reply>");
+    setup.apply_hook(
+        "codex",
+        "UserPromptSubmit",
+        SESSION,
+        json!({"prompt":prompt,"turn_id":"turn-a"}),
+        observed,
+    );
+}
+
 #[test]
 fn an_answer_names_its_call_and_answers_the_call_filter() {
     let setup = setup();
     let (scope, cursor, _) = baseline(&setup);
-    let root = state_root(&setup.env).unwrap();
-    let hooks = [
-        (
-            "PreToolUse",
-            json!({"tool_name":"request_user_input_async","tool_use_id":"call_q","turn_id":"turn-a"}),
-        ),
-        (
-            "PostToolUse",
-            json!({"tool_name":"request_user_input_async","tool_use_id":"call_q","turn_id":"turn-a","tool_response":"{\"accepted\":true}"}),
-        ),
-    ];
-    replay(&setup, "codex", hooks);
-    let id = json!(["request_user_input_async", "call_q", 0]).to_string();
-    let items = json!([{"answer":"yes","question":"Which one?","questionItemId":id}]);
-    setup.apply(
-        &event(
-            "codex",
-            "UserPromptSubmit",
-            SESSION,
-            json!({"prompt":format!("<send_user_message_question_reply>\n{items}\n</send_user_message_question_reply>"),"turn_id":"turn-a"}),
-        ),
-        "00000000000000000400",
-    );
-    let answer = observe(&root, &scope, &filters(), Some(&cursor), Duration::ZERO).unwrap();
+    replay(&setup, "codex", async_question_hooks("call_q"));
+    submit_async_answer(&setup, "call_q", 400);
+    let answer = observe_now(&setup, &scope, &filters(), Some(&cursor));
     let answered = answer
         .events
         .iter()
@@ -217,26 +225,15 @@ fn an_answer_names_its_call_and_answers_the_call_filter() {
 #[test]
 fn an_answer_to_another_call_does_not_match_the_call_filter() {
     let setup = setup();
-    let scope = scope(&setup, false);
-    let root = state_root(&setup.env).unwrap();
+    let scope = setup.scope(None);
     let other = ObserveFilters {
         call: Some("call_other".into()),
         ..filters()
     };
-    let baseline = observe(&root, &scope, &other, None, Duration::ZERO).unwrap();
+    let baseline = observe_now(&setup, &scope, &other, None);
     let cursor = ObserveCursor::parse(baseline.cursor.as_deref().unwrap(), &scope, &other).unwrap();
-    let id = json!(["request_user_input_async", "call_q", 0]).to_string();
-    let items = json!([{"answer":"yes","question":"Which one?","questionItemId":id}]);
-    setup.apply(
-        &event(
-            "codex",
-            "UserPromptSubmit",
-            SESSION,
-            json!({"prompt":format!("<send_user_message_question_reply>\n{items}\n</send_user_message_question_reply>"),"turn_id":"turn-a"}),
-        ),
-        "00000000000000000300",
-    );
-    let quiet = observe(&root, &scope, &other, Some(&cursor), Duration::ZERO).unwrap();
+    submit_async_answer(&setup, "call_q", 300);
+    let quiet = observe_now(&setup, &scope, &other, Some(&cursor));
     assert!(
         quiet.events.iter().all(|event| event.event != "answer"),
         "an answer to another call must not match"
@@ -246,19 +243,14 @@ fn an_answer_to_another_call_does_not_match_the_call_filter() {
 #[test]
 fn retention_past_the_cursor_is_a_gap_not_the_survivors() {
     let setup = setup();
-    setup.apply(
-        &event("codex", "UserPromptSubmit", SESSION, json!({"prompt":"go"})),
-        "00000000000000000300",
-    );
+    submit_prompt(&setup, "go", 300);
     let (scope, cursor, _) = baseline(&setup);
-    let root = state_root(&setup.env).unwrap();
     let dir = setup.binding_dir("codex", SESSION);
-    let mut snapshot: LifecycleSnapshot =
-        serde_json::from_slice(&fs::read(dir.join("lifecycle.json")).unwrap()).unwrap();
+    let mut snapshot: LifecycleSnapshot = read_json_file(dir.join("lifecycle.json"));
     snapshot.pools.general.observations.clear();
     snapshot.pools.general.retention_floor_mono_ns = Some("00000000000000000999".into());
     atomic_replace(&dir.join("lifecycle.json"), &json!(snapshot)).unwrap();
-    let answer = observe(&root, &scope, &filters(), Some(&cursor), Duration::ZERO).unwrap();
+    let answer = observe_now(&setup, &scope, &filters(), Some(&cursor));
     assert_eq!(answer.outcome, ObserveOutcome::Gap);
     assert!(answer.cursor.is_none(), "a gap ends the cursor chain");
     assert!(!answer.outcome.complete());
@@ -270,18 +262,13 @@ fn a_floor_that_moved_below_the_highest_stamp_is_still_a_gap() {
     // and be evicted while a newer one stays: the floor moved, so the
     // chain ends instead of returning the survivors as if complete.
     let setup = setup();
-    setup.apply(
-        &event("codex", "UserPromptSubmit", SESSION, json!({"prompt":"go"})),
-        "00000000000000000300",
-    );
+    submit_prompt(&setup, "go", 300);
     let (scope, cursor, _) = baseline(&setup);
-    let root = state_root(&setup.env).unwrap();
     let dir = setup.binding_dir("codex", SESSION);
-    let mut snapshot: LifecycleSnapshot =
-        serde_json::from_slice(&fs::read(dir.join("lifecycle.json")).unwrap()).unwrap();
+    let mut snapshot: LifecycleSnapshot = read_json_file(dir.join("lifecycle.json"));
     snapshot.pools.general.retention_floor_mono_ns = Some("00000000000000000200".into());
     atomic_replace(&dir.join("lifecycle.json"), &json!(snapshot)).unwrap();
-    let answer = observe(&root, &scope, &filters(), Some(&cursor), Duration::ZERO).unwrap();
+    let answer = observe_now(&setup, &scope, &filters(), Some(&cursor));
     assert_eq!(answer.outcome, ObserveOutcome::Gap);
     assert!(answer.cursor.is_none());
 }
@@ -292,29 +279,19 @@ fn a_prompt_seen_only_in_the_prompt_record_is_not_reported_twice() {
     // see the prompt record name a prompt no pool holds yet, and a later
     // read finds it pooled. It is one prompt, reported once.
     let setup = setup();
-    setup.apply(
-        &event(
-            "codex",
-            "UserPromptSubmit",
-            SESSION,
-            json!({"prompt":"first"}),
-        ),
-        "00000000000000000250",
-    );
+    submit_prompt(&setup, "first", 250);
     let (scope, cursor, _) = baseline(&setup);
-    let root = state_root(&setup.env).unwrap();
     let dir = setup.binding_dir("codex", SESSION);
     let observation_id = Uuid::new_v4().to_string();
-    let mut prompts: wezterm_attention::observations::LeadPrompts =
-        serde_json::from_slice(&fs::read(dir.join("prompts.json")).unwrap()).unwrap();
-    prompts.latest = Some(wezterm_attention::observations::PromptReference {
+    let mut prompts: LeadPrompts = read_json_file(dir.join("prompts.json"));
+    prompts.latest = Some(PromptReference {
         observation_id: observation_id.clone(),
         observed_mono_ns: "00000000000000000300".into(),
         written_at_unix_ns: "00000000000000000300".into(),
         turn_id: None,
     });
     atomic_replace(&dir.join("prompts.json"), &json!(prompts)).unwrap();
-    let answer = observe(&root, &scope, &filters(), Some(&cursor), Duration::ZERO).unwrap();
+    let answer = observe_now(&setup, &scope, &filters(), Some(&cursor));
     assert_eq!(
         answer
             .events
@@ -324,8 +301,7 @@ fn a_prompt_seen_only_in_the_prompt_record_is_not_reported_twice() {
         1
     );
     // Now the pool holds it too.
-    let mut snapshot: LifecycleSnapshot =
-        serde_json::from_slice(&fs::read(dir.join("lifecycle.json")).unwrap()).unwrap();
+    let mut snapshot: LifecycleSnapshot = read_json_file(dir.join("lifecycle.json"));
     snapshot
         .reduce(
             LifecycleObservation {
@@ -347,7 +323,7 @@ fn a_prompt_seen_only_in_the_prompt_record_is_not_reported_twice() {
         .unwrap();
     atomic_replace(&dir.join("lifecycle.json"), &json!(snapshot)).unwrap();
     let next = ObserveCursor::parse(answer.cursor.as_deref().unwrap(), &scope, &filters()).unwrap();
-    let answer = observe(&root, &scope, &filters(), Some(&next), Duration::ZERO).unwrap();
+    let answer = observe_now(&setup, &scope, &filters(), Some(&next));
     assert!(
         answer
             .events
@@ -360,27 +336,21 @@ fn a_prompt_seen_only_in_the_prompt_record_is_not_reported_twice() {
 #[test]
 fn a_replaced_binding_and_an_unreadable_lifecycle_are_their_own_outcomes() {
     let setup = setup();
-    let root = state_root(&setup.env).unwrap();
     // A scope naming a binding that is not the current one.
-    let wrong = PaneScope::new(
-        pane_address(&setup.env).unwrap().0,
-        setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].clone(),
-        Some("d".repeat(64)),
-    )
-    .unwrap();
-    let answer = observe(&root, &wrong, &filters(), None, Duration::ZERO).unwrap();
+    let wrong = setup.scope(Some("d".repeat(64)));
+    let answer = observe_now(&setup, &wrong, &filters(), None);
     assert_eq!(answer.outcome, ObserveOutcome::BindingReplaced);
     assert_eq!(answer.scope_relation.as_deref(), Some("binding_changed"));
     assert_eq!(
         answer.current_binding_id.as_deref(),
-        Some(binding_id("codex", SESSION, &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"]).as_str())
+        Some(binding_id("codex", SESSION, setup.launch_id()).as_str())
     );
     // A lifecycle file that cannot be used: unavailable, and the caller's
     // cursor is handed back unchanged to retry from.
     let (scope, cursor, encoded) = baseline(&setup);
     let dir = setup.binding_dir("codex", SESSION);
     fs::write(dir.join("lifecycle.json"), "invalid").unwrap();
-    let answer = observe(&root, &scope, &filters(), Some(&cursor), Duration::ZERO).unwrap();
+    let answer = observe_now(&setup, &scope, &filters(), Some(&cursor));
     assert_eq!(answer.outcome, ObserveOutcome::Unavailable);
     assert_eq!(answer.cursor.as_deref(), Some(encoded.as_str()));
 }
@@ -388,9 +358,9 @@ fn a_replaced_binding_and_an_unreadable_lifecycle_are_their_own_outcomes() {
 #[test]
 fn observe_cli_baseline_events_and_usage_errors() {
     let setup = setup();
-    let scope = serde_json::to_value(scope(&setup, false)).unwrap();
+    let scope = serde_json::to_value(setup.scope(None)).unwrap();
     let run = |args: &[&str], scope: &Value| run_cli(&setup, args, scope);
-    let output = run(&["observe", "--scope", "-", "--for", "turn_end"], &scope);
+    let output = run(&["--for", "turn_end"], &scope);
     assert!(
         output.status.success(),
         "{}",
@@ -400,112 +370,65 @@ fn observe_cli_baseline_events_and_usage_errors() {
     assert_eq!(baseline["command"], "observe");
     assert_eq!(baseline["result"]["outcome"], "baseline");
     let cursor = baseline["result"]["cursor"].as_str().unwrap().to_owned();
-    setup.apply(
-        &event("codex", "Stop", SESSION, json!({"stop_hook_active":false})),
-        "00000000000000000300",
-    );
-    let output = run(
-        &[
-            "observe", "--scope", "-", "--for", "turn_end", "--since", &cursor,
-        ],
-        &scope,
-    );
+    finish_turn(&setup, 300);
+    let output = run(&["--for", "turn_end", "--since", &cursor], &scope);
     assert!(output.status.success());
     let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(answer["result"]["outcome"], "events");
     assert_eq!(answer["result"]["events"][0]["kind"], "response_finished");
-    // The baseline cursor was taken under turn_end alone; all filters is a
-    // different chain and a usage error.
-    let output = run(&["observe", "--scope", "-", "--since", &cursor], &scope);
-    assert_eq!(output.status.code(), Some(2));
-    let output = run(
-        &[
-            "observe", "--scope", "-", "--for", "turn_end", "--since", "!!!",
-        ],
-        &scope,
-    );
-    assert_eq!(output.status.code(), Some(2));
-    // --call without answer among --for is a usage error.
-    let output = run(
-        &[
-            "observe", "--scope", "-", "--for", "prompt", "--call", "call_q",
-        ],
-        &scope,
-    );
-    assert_eq!(output.status.code(), Some(2));
-    // A timeout above the documented bound is a usage error.
-    let output = run(
-        &["observe", "--scope", "-", "--timeout-ms", "86400001"],
-        &scope,
-    );
-    assert_eq!(output.status.code(), Some(2));
+    let invalid_options: [&[&str]; 4] = [
+        // A turn_end cursor cannot be reused under all filters.
+        &["--since", &cursor],
+        &["--for", "turn_end", "--since", "!!!"],
+        // --call requires answer among --for.
+        &["--for", "prompt", "--call", "call_q"],
+        &["--timeout-ms", "86400001"],
+    ];
+    for options in invalid_options {
+        let output = run(options, &scope);
+        assert_eq!(output.status.code(), Some(2), "{options:?}: {output:?}");
+    }
 }
 
 #[test]
 fn an_unavailable_resume_keeps_its_cursor_pinned_scope() {
     let setup = setup();
-    let scope = serde_json::to_value(scope(&setup, false)).unwrap();
-    let output = run_cli(&setup, &["observe", "--scope", "-"], &scope);
-    assert!(output.status.success());
-    let baseline: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let scope = serde_json::to_value(setup.scope(None)).unwrap();
+    let baseline = cli_baseline(&setup, &scope);
     let cursor = baseline["result"]["cursor"].as_str().unwrap();
     let dir = setup.binding_dir("codex", SESSION);
     fs::write(dir.join("lifecycle.json"), "invalid").unwrap();
 
-    let output = run_cli(
-        &setup,
-        &["observe", "--scope", "-", "--since", cursor],
-        &scope,
-    );
-    assert_eq!(output.status.code(), Some(1));
-    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(answer["result"]["outcome"], "unavailable");
-    assert_eq!(answer["result"]["cursor"], cursor);
-    assert_eq!(answer["result"]["provider"], "codex");
-    assert_eq!(answer["result"]["scope"], baseline["result"]["scope"]);
+    let output = run_cli(&setup, &["--since", cursor], &scope);
+    assert_unavailable_with_baseline(&output, &baseline);
 }
 
 #[test]
 fn an_unavailable_blocking_call_keeps_its_baseline_scope() {
     let setup = setup();
-    let scope = serde_json::to_value(scope(&setup, false)).unwrap();
-    let output = run_cli(&setup, &["observe", "--scope", "-"], &scope);
-    assert!(output.status.success());
-    let baseline: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let scope = serde_json::to_value(setup.scope(None)).unwrap();
+    let baseline = cli_baseline(&setup, &scope);
     let dir = setup.binding_dir("codex", SESSION);
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(500));
         fs::write(dir.join("lifecycle.json"), "invalid").unwrap();
     });
 
-    let output = run_cli(
-        &setup,
-        &["observe", "--scope", "-", "--timeout-ms", "5000"],
-        &scope,
-    );
+    let output = run_cli(&setup, &["--timeout-ms", "5000"], &scope);
     writer.join().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(answer["result"]["outcome"], "unavailable");
-    assert_eq!(answer["result"]["cursor"], baseline["result"]["cursor"]);
-    assert_eq!(answer["result"]["provider"], "codex");
-    assert_eq!(answer["result"]["scope"], baseline["result"]["scope"]);
+    assert_unavailable_with_baseline(&output, &baseline);
 }
 
 #[test]
 fn a_floor_moving_between_polls_is_a_gap_not_a_timeout() {
     let setup = setup();
-    setup.apply(
-        &event("codex", "UserPromptSubmit", SESSION, json!({"prompt":"go"})),
-        "00000000000000000300",
-    );
+    submit_prompt(&setup, "go", 300);
     let (scope, cursor, _) = baseline(&setup);
-    let root = state_root(&setup.env).unwrap();
+    let root = setup.state_root();
     let dir = setup.binding_dir("codex", SESSION);
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
-        let mut snapshot: LifecycleSnapshot =
-            serde_json::from_slice(&fs::read(dir.join("lifecycle.json")).unwrap()).unwrap();
+        let mut snapshot: LifecycleSnapshot = read_json_file(dir.join("lifecycle.json"));
         snapshot.pools.general.retention_floor_mono_ns = Some("00000000000000000200".into());
         atomic_replace(&dir.join("lifecycle.json"), &json!(snapshot)).unwrap();
     });
@@ -524,15 +447,11 @@ fn a_floor_moving_between_polls_is_a_gap_not_a_timeout() {
 #[test]
 fn an_absent_prompt_record_is_not_a_gap_when_it_never_existed() {
     let setup = setup();
-    setup.apply(
-        &event("codex", "UserPromptSubmit", SESSION, json!({"prompt":"go"})),
-        "00000000000000000300",
-    );
+    submit_prompt(&setup, "go", 300);
     let dir = setup.binding_dir("codex", SESSION);
     fs::remove_file(dir.join("prompts.json")).unwrap();
     let (scope, cursor, _) = baseline(&setup);
-    let root = state_root(&setup.env).unwrap();
-    let answer = observe(&root, &scope, &filters(), Some(&cursor), Duration::ZERO).unwrap();
+    let answer = observe_now(&setup, &scope, &filters(), Some(&cursor));
     assert_eq!(answer.outcome, ObserveOutcome::Timeout);
 }
 
@@ -540,41 +459,19 @@ fn an_absent_prompt_record_is_not_a_gap_when_it_never_existed() {
 fn answers_missing_from_a_small_replacement_record_are_a_gap() {
     let setup = setup();
     let (scope, cursor, _) = baseline(&setup);
-    let root = state_root(&setup.env).unwrap();
-    let hooks = [
-        (
-            "PreToolUse",
-            json!({"tool_name":"request_user_input_async","tool_use_id":"call_q","turn_id":"turn-a"}),
-        ),
-        (
-            "PostToolUse",
-            json!({"tool_name":"request_user_input_async","tool_use_id":"call_q","turn_id":"turn-a","tool_response":"{\"accepted\":true}"}),
-        ),
-    ];
-    replay(&setup, "codex", hooks);
-    let id = json!(["request_user_input_async", "call_q", 0]).to_string();
-    let items = json!([{"answer":"yes","question":"Which one?","questionItemId":id}]);
-    setup.apply(
-        &event(
-            "codex",
-            "UserPromptSubmit",
-            SESSION,
-            json!({"prompt":format!("<send_user_message_question_reply>\n{items}\n</send_user_message_question_reply>"),"turn_id":"turn-a"}),
-        ),
-        "00000000000000000400",
-    );
-    let answered = observe(&root, &scope, &filters(), Some(&cursor), Duration::ZERO).unwrap();
+    replay(&setup, "codex", async_question_hooks("call_q"));
+    submit_async_answer(&setup, "call_q", 400);
+    let answered = observe_now(&setup, &scope, &filters(), Some(&cursor));
     assert_eq!(answered.outcome, ObserveOutcome::Events);
     let next =
         ObserveCursor::parse(answered.cursor.as_deref().unwrap(), &scope, &filters()).unwrap();
     // The prompt record is replaced by one that no longer holds the
     // answer the chain already reported, at well under 64 answers.
     let dir = setup.binding_dir("codex", SESSION);
-    let mut prompts: wezterm_attention::observations::LeadPrompts =
-        serde_json::from_slice(&fs::read(dir.join("prompts.json")).unwrap()).unwrap();
+    let mut prompts: LeadPrompts = read_json_file(dir.join("prompts.json"));
     prompts.answers.clear();
     atomic_replace(&dir.join("prompts.json"), &json!(prompts)).unwrap();
-    let answer = observe(&root, &scope, &filters(), Some(&next), Duration::ZERO).unwrap();
+    let answer = observe_now(&setup, &scope, &filters(), Some(&next));
     assert_eq!(answer.outcome, ObserveOutcome::Gap);
 }
 
@@ -584,24 +481,18 @@ fn a_replacement_is_named_even_when_its_records_are_unreadable() {
     let (_, cursor, _) = baseline(&setup);
     // The caller resumes with the scope it originally asked with —
     // unpinned — plus the cursor; the binding comes from the cursor.
-    let scope = scope(&setup, false);
-    let root = state_root(&setup.env).unwrap();
+    let scope = setup.scope(None);
     // The launch's pointer now selects another binding, whose records
     // cannot be read: that must not hide the replacement.
     let dir = setup.binding_dir("codex", SESSION);
-    let pointer_path = dir
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("current-binding.json");
-    let mut pointer: Value = serde_json::from_slice(&fs::read(&pointer_path).unwrap()).unwrap();
+    let pointer_path = setup.launch_dir().join("current-binding.json");
+    let mut pointer: Value = read_json_file(&pointer_path);
     pointer["binding_id"] = json!("d".repeat(64));
     atomic_replace(&pointer_path, &pointer).unwrap();
     let other = dir.parent().unwrap().join("d".repeat(64));
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("lifecycle.json"), "invalid").unwrap();
-    let answer = observe(&root, &scope, &filters(), Some(&cursor), Duration::ZERO).unwrap();
+    let answer = observe_now(&setup, &scope, &filters(), Some(&cursor));
     assert_eq!(answer.outcome, ObserveOutcome::BindingReplaced);
     assert_eq!(
         answer.current_binding_id.as_deref(),
@@ -613,11 +504,8 @@ fn a_replacement_is_named_even_when_its_records_are_unreadable() {
 fn a_blocking_observe_returns_the_event_it_waited_for() {
     let setup = setup();
     let (scope, cursor, _) = baseline(&setup);
-    let root = state_root(&setup.env).unwrap();
-    setup.apply(
-        &event("codex", "Stop", SESSION, json!({"stop_hook_active":false})),
-        "00000000000000000300",
-    );
+    let root = setup.state_root();
+    finish_turn(&setup, 300);
     let answer = observe(
         &root,
         &scope,
@@ -646,11 +534,8 @@ fn a_blocking_observe_returns_the_event_it_waited_for() {
 
 /// Applies the hook events in order, as observations 300 and up.
 fn replay(setup: &Setup, provider: &str, events: impl IntoIterator<Item = (&'static str, Value)>) {
-    for (index, (name, patch)) in events.into_iter().enumerate() {
-        setup.apply(
-            &event(provider, name, SESSION, patch),
-            &format!("{:020}", 300 + index),
-        );
+    for (observed, (name, patch)) in (300..).zip(events) {
+        setup.apply_hook(provider, name, SESSION, patch, observed);
     }
 }
 
@@ -661,7 +546,7 @@ fn requests() -> ObserveFilters {
     }
 }
 
-fn request_events(answer: &wezterm_attention::observe::ObserveAnswer) -> Vec<Value> {
+fn request_events(answer: &ObserveAnswer) -> Vec<Value> {
     answer
         .events
         .iter()
@@ -681,8 +566,7 @@ fn request_events(answer: &wezterm_attention::observe::ObserveAnswer) -> Vec<Val
 
 #[test]
 fn each_request_for_the_user_is_a_request_event_and_nothing_else_is() {
-    let setup = setup_for("claude");
-    let root = state_root(&setup.env).unwrap();
+    let setup = Setup::started("claude", SESSION);
     let (pinned, cursor, _) = baseline_for(&setup, &requests());
     let hooks = [
         ("UserPromptSubmit", json!({"prompt":"go"})),
@@ -750,7 +634,7 @@ fn each_request_for_the_user_is_a_request_event_and_nothing_else_is() {
             "{expected:?} not stored: {kinds:?}"
         );
     }
-    let answer = observe(&root, &pinned, &requests(), Some(&cursor), Duration::ZERO).unwrap();
+    let answer = observe_now(&setup, &pinned, &requests(), Some(&cursor));
     assert_eq!(answer.outcome, ObserveOutcome::Events);
     let events = request_events(&answer);
     assert_eq!(
@@ -797,31 +681,28 @@ fn each_request_for_the_user_is_a_request_event_and_nothing_else_is() {
     // The chain advances past them.
     let next =
         ObserveCursor::parse(answer.cursor.as_deref().unwrap(), &pinned, &requests()).unwrap();
-    let quiet = observe(&root, &pinned, &requests(), Some(&next), Duration::ZERO).unwrap();
+    let quiet = observe_now(&setup, &pinned, &requests(), Some(&next));
     assert_eq!(quiet.outcome, ObserveOutcome::Timeout);
 }
 
 #[test]
 fn a_nonblocking_question_is_a_request_once_the_provider_accepted_it() {
     let setup = setup();
-    let root = state_root(&setup.env).unwrap();
     let (pinned, cursor, _) = baseline_for(&setup, &requests());
-    let hooks = [
-        (
-            "PreToolUse",
-            json!({"tool_name":"request_user_input_async","tool_use_id":"call_async","turn_id":"turn-a"}),
-        ),
-        (
-            "PostToolUse",
-            json!({"tool_name":"request_user_input_async","tool_use_id":"call_async","turn_id":"turn-a","tool_response":"{\"accepted\":true}"}),
-        ),
-        (
-            "PreToolUse",
-            json!({"tool_name":"request_permissions","tool_use_id":"call_perm","turn_id":"turn-a"}),
-        ),
-    ];
-    replay(&setup, "codex", hooks);
-    let answer = observe(&root, &pinned, &requests(), Some(&cursor), Duration::ZERO).unwrap();
+    let [asked, accepted] = async_question_hooks("call_async");
+    replay(
+        &setup,
+        "codex",
+        [
+            asked,
+            accepted,
+            (
+                "PreToolUse",
+                json!({"tool_name":"request_permissions","tool_use_id":"call_perm","turn_id":"turn-a"}),
+            ),
+        ],
+    );
+    let answer = observe_now(&setup, &pinned, &requests(), Some(&cursor));
     assert_eq!(answer.outcome, ObserveOutcome::Events);
     let events = request_events(&answer);
     assert_eq!(events.len(), 2, "{events:#?}");
@@ -840,8 +721,8 @@ fn a_nonblocking_question_is_a_request_once_the_provider_accepted_it() {
 
 #[test]
 fn observe_cli_reports_a_request_only_when_named() {
-    let setup = setup_for("claude");
-    let scope = serde_json::to_value(scope(&setup, false)).unwrap();
+    let setup = Setup::started("claude", SESSION);
+    let scope = serde_json::to_value(setup.scope(None)).unwrap();
     let run = |args: &[&str]| run_cli(&setup, args, &scope);
     let cursor_of = |output: std::process::Output| -> String {
         assert!(
@@ -852,20 +733,16 @@ fn observe_cli_reports_a_request_only_when_named() {
         let baseline: Value = serde_json::from_slice(&output.stdout).unwrap();
         baseline["result"]["cursor"].as_str().unwrap().to_owned()
     };
-    let cursor = cursor_of(run(&["observe", "--scope", "-", "--for", "request"]));
-    let default_cursor = cursor_of(run(&["observe", "--scope", "-"]));
-    setup.apply(
-        &event(
-            "claude",
-            "PermissionRequest",
-            SESSION,
-            json!({"tool_name":"Bash"}),
-        ),
-        "00000000000000000300",
+    let cursor = cursor_of(run(&["--for", "request"]));
+    let default_cursor = cursor_of(run(&[]));
+    setup.apply_hook(
+        "claude",
+        "PermissionRequest",
+        SESSION,
+        json!({"tool_name":"Bash"}),
+        300,
     );
-    let output = run(&[
-        "observe", "--scope", "-", "--for", "request", "--since", &cursor,
-    ]);
+    let output = run(&["--for", "request", "--since", &cursor]);
     assert!(
         output.status.success(),
         "{}",
@@ -878,7 +755,7 @@ fn observe_cli_reports_a_request_only_when_named() {
     assert_eq!(event["kind"], "approval_requested");
     assert_eq!(event["request_kind"], "approval");
     // Without --for, a request is not among the waited-for events.
-    let output = run(&["observe", "--scope", "-", "--since", &default_cursor]);
+    let output = run(&["--since", &default_cursor]);
     assert!(
         output.status.success(),
         "{}",
@@ -897,8 +774,7 @@ fn answers() -> ObserveFilters {
 
 #[test]
 fn a_blocking_question_s_own_result_is_its_answer_unless_it_failed() {
-    let setup = setup_for("claude");
-    let root = state_root(&setup.env).unwrap();
+    let setup = Setup::started("claude", SESSION);
     let call_q = ObserveFilters {
         call: Some("call_q".into()),
         ..answers()
@@ -941,7 +817,7 @@ fn a_blocking_question_s_own_result_is_its_answer_unless_it_failed() {
         5,
         "every result is stored, so the missing answers are the rule's doing: {raw}"
     );
-    let all = observe(&root, &pinned, &answers(), Some(&cursor), Duration::ZERO).unwrap();
+    let all = observe_now(&setup, &pinned, &answers(), Some(&cursor));
     let events = request_events(&all);
     assert_eq!(
         events
@@ -963,7 +839,7 @@ fn a_blocking_question_s_own_result_is_its_answer_unless_it_failed() {
             .iter()
             .all(|e| e["question_index"].is_null() && e["tool_name"].is_null())
     );
-    let narrowed = observe(&root, &pinned, &call_q, Some(&call_cursor), Duration::ZERO).unwrap();
+    let narrowed = observe_now(&setup, &pinned, &call_q, Some(&call_cursor));
     let narrowed: Vec<_> = narrowed
         .events
         .iter()
@@ -975,7 +851,6 @@ fn a_blocking_question_s_own_result_is_its_answer_unless_it_failed() {
 #[test]
 fn a_codex_blocking_question_s_result_is_its_answer_and_an_async_one_s_is_not() {
     let setup = setup();
-    let root = state_root(&setup.env).unwrap();
     let (pinned, cursor, _) = baseline_for(&setup, &answers());
     let hooks = [
         (
@@ -992,7 +867,7 @@ fn a_codex_blocking_question_s_result_is_its_answer_and_an_async_one_s_is_not() 
         ),
     ];
     replay(&setup, "codex", hooks);
-    let answer = observe(&root, &pinned, &answers(), Some(&cursor), Duration::ZERO).unwrap();
+    let answer = observe_now(&setup, &pinned, &answers(), Some(&cursor));
     let calls: Vec<(&str, &str, Option<&str>)> = answer
         .events
         .iter()
