@@ -23,31 +23,43 @@ _WEZTERM_ATTENTION_IN_HOOK=0
 # that word: the rest of the command can be kilobytes of literal text, and
 # every character read costs time before the command starts.
 #
-# Bash walks the whole string for ${#input} and for every ${input:index:1}, so
-# the length is taken once and characters are read from a 256-character window
-# taken once per 256 characters, rather than walking n*n characters for a
-# leading assignment of n. What such an assignment costs is then bash's own
-# cost for each step of this loop: about a second for 50 KB on bash 3.2.
+# Read 256 characters at a time to bound the cost of slicing within a window.
+# Take ordinary text in runs, handling quote delimiters, backslashes and
+# unquoted whitespace one at a time.
 _wezterm_attention_find_command_word() {
   _wezterm_attention_command_word=
-  local input=$1 length=${#1} window= token= quote= character index escaped=0
-  for ((index = 0; index < length; index++)); do
-    if ((index % 256 == 0)); then window=${input:index:256}; fi
-    character=${window:index % 256:1}
-    if [ "$escaped" -eq 1 ]; then token+=$character; escaped=0; continue; fi
-    if [ "$character" = "\\" ]; then escaped=1; continue; fi
-    if [ -n "$quote" ]; then
-      if [ "$character" = "$quote" ]; then quote=; else token+=$character; fi
-      continue
-    fi
-    if [ "$character" = "\"" ] || [ "$character" = "'" ]; then quote=$character; continue; fi
-    if [[ "$character" == [[:space:]] ]]; then
-      [ -n "$token" ] || continue
-      [[ "$token" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || break
-      token=
-    else
-      token+=$character
-    fi
+  local input=$1 window token= quote= literal character index escaped=0
+  for ((index = 0; ; index += 256)); do
+    window=${input:index:256}
+    [ -n "$window" ] || break
+    while [ -n "$window" ]; do
+      if [ "$escaped" -eq 1 ]; then
+        token+=${window:0:1}
+        window=${window:1}
+        escaped=0
+        continue
+      fi
+      if [ -n "$quote" ]; then
+        literal=${window%%["$quote"\\]*}
+      else
+        literal=${window%%[\"\'\\[:space:]]*}
+      fi
+      token+=$literal
+      [ "$literal" = "$window" ] && break
+      window=${window:${#literal}}
+      character=${window:0:1}
+      window=${window:1}
+      case $character in
+        \\) escaped=1 ;;
+        "$quote") quote= ;;
+        \"|\') quote=$character ;;
+        *)
+          [ -n "$token" ] || continue
+          [[ "$token" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || break 2
+          token=
+          ;;
+      esac
+    done
   done
   [[ "$token" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || _wezterm_attention_command_word=$token
 }
@@ -167,6 +179,17 @@ _wezterm_attention_add_prompt_command() {
   case "${PROMPT_COMMAND[*]:-}" in
     *_wezterm_attention_prompt_command*) return 0 ;;
   esac
+  # Prepending to an installed bash-preexec (d866eeef) makes it rebuild
+  # the prompt on the next command. Use its hooks when it loaded first.
+  if [ -n "${bash_preexec_imported:-}${__bp_imported:-}" ]; then
+    local hook
+    for hook in "${precmd_functions[@]:-}"; do
+      [ "$hook" != wezterm_attention_precmd ] || return 0
+    done
+    precmd_functions+=(wezterm_attention_precmd)
+    _wezterm_attention_install_hooks "" || true
+    return 0
+  fi
   PROMPT_COMMAND="_WEZTERM_ATTENTION_LAST_STATUS=\$? _WEZTERM_ATTENTION_LAST_ARG=\$_;eval \"\$_WEZTERM_ATTENTION_PROMPT_INSTALL\";_wezterm_attention_prompt_command \"\$_WEZTERM_ATTENTION_LAST_ARG\"${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 }
 _wezterm_attention_add_prompt_command
