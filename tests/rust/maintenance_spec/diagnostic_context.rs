@@ -7,8 +7,7 @@ use wezterm_attention::query::read_tab_publications;
 
 #[test]
 fn a_realm_wide_bindings_diagnostic_names_its_record() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let root = setup.root();
     let bad = setup
         .binding_dir()
@@ -60,10 +59,9 @@ fn a_tab_publication_diagnostic_names_its_file() {
 
 #[test]
 fn doctor_and_sweep_name_a_record_they_could_not_read() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let root = setup.root();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let pane = pane_dir(&root, &address);
     let claim = pane.join("claim.json");
     let review = pane

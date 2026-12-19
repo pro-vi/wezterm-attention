@@ -6,32 +6,27 @@ use super::*;
 
 /// Ends session-a long ago and starts session-b, so session-a's binding is
 /// old history. Returns session-a's binding directory.
-fn old_history(setup: &Setup) -> PathBuf {
+pub(super) fn old_history(setup: &Setup) -> PathBuf {
     setup.claim_and_bind();
     let old_dir = setup.binding_dir();
-    setup.clock.set_unix(1);
-    setup.provider_event(
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        "00000000000000000300",
-    );
-    setup.provider_event(
-        "SessionStart",
-        "session-b",
-        json!({"source":"resume"}),
-        "00000000000000000400",
-    );
+    setup.end_session_a(1);
+    setup.start_session("session-b", "resume", "00000000000000000400");
     setup.clock.set_unix(RETENTION_AGE_NS as u64 + 2);
     old_dir
 }
 
-fn retention_actions(details: &[Value]) -> Vec<Value> {
-    details
-        .iter()
-        .filter(|detail| detail["kind"] == "binding_retention")
-        .map(|detail| detail["action"].clone())
-        .collect()
+#[track_caller]
+fn assert_pruned_by_apply(setup: &Setup, old_dir: &Path) {
+    for apply in [false, true] {
+        let (result, _) = setup.run_sweep(apply);
+        assert_eq!(
+            super::pane_retention::actions(&result.details, "binding_retention"),
+            [&json!("prune")],
+            "apply={apply}: {:?}",
+            result.details
+        );
+    }
+    assert!(!old_dir.exists(), "retained {}", old_dir.display());
 }
 
 #[test]
@@ -40,14 +35,13 @@ fn the_retention_preview_says_keep_where_apply_would_keep() {
     let old_dir = old_history(&setup);
     fs::write(old_dir.join("notes.txt"), "keep me").expect("unknown file");
     let (preview, diagnostics) = setup.run_sweep(false);
-    assert_eq!(retention_actions(&preview.details), [json!("keep")]);
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::RecordInvalid)
+    assert_eq!(
+        super::pane_retention::actions(&preview.details, "binding_retention"),
+        [&json!("keep")]
     );
+    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
     let (applied, _) = setup.run_sweep(true);
-    assert!(retention_actions(&applied.details).is_empty());
+    assert!(super::pane_retention::actions(&applied.details, "binding_retention").is_empty());
     assert!(old_dir.exists());
 }
 
@@ -64,11 +58,7 @@ fn an_interrupted_write_does_not_block_retention() {
     )
     .expect("rust leftover");
     fs::write(old_dir.join("ack.json.session.tmp"), "{").expect("plugin leftover");
-    let (preview, _) = setup.run_sweep(false);
-    assert_eq!(retention_actions(&preview.details), [json!("prune")]);
-    let (applied, _) = setup.run_sweep(true);
-    assert_eq!(retention_actions(&applied.details), [json!("prune")]);
-    assert!(!old_dir.exists());
+    assert_pruned_by_apply(&setup, &old_dir);
 }
 
 /// The follower of a binding's Codex turns leaves its lock beside the
@@ -78,9 +68,5 @@ fn a_turn_follower_lock_does_not_block_retention() {
     let setup = Setup::new();
     let old_dir = old_history(&setup);
     fs::write(old_dir.join(".follower.lock"), "turn-1").expect("follower lock");
-    let (preview, _) = setup.run_sweep(false);
-    assert_eq!(retention_actions(&preview.details), [json!("prune")]);
-    let (applied, _) = setup.run_sweep(true);
-    assert_eq!(retention_actions(&applied.details), [json!("prune")]);
-    assert!(!old_dir.exists());
+    assert_pruned_by_apply(&setup, &old_dir);
 }

@@ -104,11 +104,7 @@ fn a_symlinked_tabs_directory_is_refused_and_nothing_behind_it_is_deleted() {
             .iter()
             .all(|detail| detail["kind"] != "tab_order_collection")
     );
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::RecordInvalid)
-    );
+    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
 
     let error = read_tab_publications(&root).expect_err("a symlinked tabs directory");
     assert_eq!(error.diagnostic.code, DiagnosticCode::RecordInvalid);
@@ -124,15 +120,11 @@ struct RepublishingPanes {
 impl PaneLister for RepublishingPanes {
     fn list(&self, _socket_path: &str) -> wezterm_attention::protocol::Result<Vec<PaneRow>> {
         if self.republished.fetch_add(1, Ordering::SeqCst) == 0 {
-            let mut order: Value =
-                serde_json::from_slice(&fs::read(&self.path).expect("tab order")).expect("JSON");
+            let mut order = read_json(&self.path);
             order["published_at_ms"] = json!(123_456_789);
             fs::write(&self.path, serde_json::to_vec(&order).expect("JSON")).expect("republish");
         }
-        Ok(vec![PaneRow {
-            pane_id: "42".to_owned(),
-            tty_name: Some("/dev/ttys888".to_owned()),
-        }])
+        Ok(vec![pane_row("42", "/dev/ttys888")])
     }
 }
 
@@ -141,11 +133,10 @@ impl PaneLister for RepublishingPanes {
 /// kept rather than deleted on the old file's evidence.
 #[test]
 fn a_tab_order_rewritten_during_the_decision_is_kept() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     setup.processes.set(Presence::Absent);
     let root = setup.root();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let gone = format!("v2:{}:{}:43", address.realm_id, address.incarnation_id);
     let path = write_tab_order(&root, 7, &[&gone]);
     let panes = RepublishingPanes {
@@ -162,7 +153,7 @@ fn a_tab_order_rewritten_during_the_decision_is_kept() {
     )
     .expect("sweep");
     assert!(path.exists(), "the republished order survives");
-    let order: Value = serde_json::from_slice(&fs::read(&path).expect("tab order")).expect("JSON");
+    let order = read_json(&path);
     assert_eq!(order["published_at_ms"], 123_456_789);
     let detail = result
         .details
@@ -178,10 +169,9 @@ fn a_tab_order_rewritten_during_the_decision_is_kept() {
 /// kept history, by the incarnation that holds the pane.
 #[test]
 fn a_tab_order_naming_a_pane_of_a_gone_socket_is_kept_and_named() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let root = setup.root();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let marker = format!("v2:{}:{}:42", address.realm_id, address.incarnation_id);
     let path = write_tab_order(&root, 5, &[&marker]);
     fs::remove_file(&setup.env["WEZTERM_UNIX_SOCKET"]).expect("remove socket");
@@ -194,12 +184,7 @@ fn a_tab_order_naming_a_pane_of_a_gone_socket_is_kept_and_named() {
             .find(|detail| detail["kind"] == "tab_order_collection")
             .expect("tab order detail");
         assert_eq!(detail["action"], "keep");
-        assert!(
-            !diagnostics
-                .iter()
-                .any(|d| d.code == DiagnosticCode::ProbeUnavailable),
-            "{diagnostics:?}"
-        );
+        assert_no_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
         let gone: Vec<_> = diagnostics
             .iter()
             .filter(|d| d.code == DiagnosticCode::SocketGone)

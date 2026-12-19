@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,17 +9,20 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use serde_json::{Value, json};
 use uuid::Uuid;
-use wezterm_attention::identity::pane_address;
+use wezterm_attention::identity::{PaneAddress, pane_address};
 use wezterm_attention::lifecycle::{apply_provider_event, binding_id};
 use wezterm_attention::maintenance::{
-    ABSENCE_INTERVAL_NS, RETENTION_AGE_NS, binding_cap_paths_by_realm, sweep,
+    ABSENCE_INTERVAL_NS, RETENTION_AGE_NS, SweepResult, binding_cap_paths_by_realm, sweep,
 };
-use wezterm_attention::protocol::DiagnosticCode;
+use wezterm_attention::protocol::{Diagnostic, DiagnosticCode};
 use wezterm_attention::providers::parse_provider_event;
 use wezterm_attention::query::{
-    BindingHealth, PanePresence, ReaderConfidence, read_bindings_with_ports,
+    BindingHealth, BindingRow, PanePresence, ReaderConfidence, read_bindings_with_ports,
 };
-use wezterm_attention::query::{PaneScope, read_pane_facts_with_ports};
+use wezterm_attention::query::{
+    BindingQueryScope, PaneFacts, PaneScope, read_bindings_for_socket_with_ports,
+    read_pane_facts_with_ports,
+};
 use wezterm_attention::records::{
     FileRecords, atomic_replace, launch_dir, pane_dir, state_root, with_lock,
 };
@@ -96,6 +99,55 @@ impl TtyWriter for FakeTty {
 
 struct FakePanes(Mutex<Vec<PaneRow>>);
 
+fn pane_row(pane: impl ToString, tty: &str) -> PaneRow {
+    PaneRow {
+        pane_id: pane.to_string(),
+        tty_name: Some(tty.to_owned()),
+    }
+}
+
+#[track_caller]
+fn assert_diagnostic(diagnostics: &[Diagnostic], code: DiagnosticCode) {
+    assert!(
+        diagnostics.iter().any(|item| item.code == code),
+        "missing {code:?}: {diagnostics:?}"
+    );
+}
+
+#[track_caller]
+fn assert_no_diagnostic(diagnostics: &[Diagnostic], code: DiagnosticCode) {
+    assert!(
+        diagnostics.iter().all(|item| item.code != code),
+        "unexpected {code:?}: {diagnostics:?}"
+    );
+}
+
+#[track_caller]
+fn read_json(path: &Path) -> Value {
+    let data = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_slice(&data)
+        .unwrap_or_else(|error| panic!("decode {}: {error}", path.display()))
+}
+
+/// Writes a resumed Claude binding without a claim or session-index entry.
+#[track_caller]
+fn write_resumed_binding(root: &Path, address: &PaneAddress, launch: &str, session: &str) -> Value {
+    let binding = binding_id("claude", session, launch);
+    let record = json!({
+        "kind":"binding","schema":3,"address":address,"launch_id":launch,
+        "binding_id":binding,"event_id":Uuid::new_v4().to_string(),
+        "provider":"claude","provider_session_id":session,"start_source":"resume",
+        "observed_mono_ns":"00000000000000000300",
+        "written_at_unix_ns":"00000000001000000000","writer_version":"1.0.0"
+    });
+    let path = launch_dir(root, address, launch)
+        .join("bindings")
+        .join(binding)
+        .join("binding.json");
+    atomic_replace(&path, &record).expect("write resumed binding");
+    record
+}
+
 impl FakePanes {
     fn set(&self, rows: Vec<PaneRow>) {
         *self.0.lock().expect("pane rows lock") = rows;
@@ -162,6 +214,16 @@ impl Setup {
         Self::with_socket_name("mux.sock")
     }
 
+    fn bound() -> Self {
+        Self::bound_at("mux.sock")
+    }
+
+    fn bound_at(socket_name: &str) -> Self {
+        let setup = Self::with_socket_name(socket_name);
+        setup.claim_and_bind();
+        setup
+    }
+
     /// The fixture with its mux socket at `<scratch>/<name>`.
     fn with_socket_name(name: &str) -> Self {
         let scratch = Scratch::new();
@@ -195,10 +257,7 @@ impl Setup {
                 unix: AtomicU64::new(1_000_000_000),
             },
             tty,
-            panes: FakePanes(Mutex::new(vec![PaneRow {
-                pane_id: "42".to_owned(),
-                tty_name: Some("/dev/ttys888".to_owned()),
-            }])),
+            panes: FakePanes(Mutex::new(vec![pane_row("42", "/dev/ttys888")])),
             processes: FakeProcesses {
                 state: AtomicU8::new(1),
                 queries: Mutex::new(Vec::new()),
@@ -222,8 +281,13 @@ impl Setup {
         }
     }
 
-    fn claim_and_bind(&self) {
+    #[track_caller]
+    fn claim(&self) {
         wezterm_attention::claim_launch(&self.env, &self.ports()).expect("claim");
+    }
+
+    fn claim_and_bind(&self) {
+        self.claim();
         let payload = json!({
             "session_id":"session-a",
             "transcript_path":"/tmp/session-a.jsonl",
@@ -256,17 +320,130 @@ impl Setup {
         apply_provider_event(&event, &self.env, observation, &self.ports()).expect("provider event")
     }
 
+    fn end_session_a(&self, written_at: u64) {
+        self.clock.set_unix(written_at);
+        self.provider_event(
+            "SessionEnd",
+            "session-a",
+            json!({"reason":"other"}),
+            "00000000000000000300",
+        );
+    }
+
+    /// Ends the binding at unix time 1 and advances past the retention age.
+    fn end_long_ago(&self) {
+        self.end_session_a(1);
+        self.clock.set_unix(RETENTION_AGE_NS as u64 + 2);
+    }
+
+    fn start_session(&self, session: &str, source: &str, observation: &str) {
+        self.provider_event(
+            "SessionStart",
+            session,
+            json!({"source":source}),
+            observation,
+        );
+    }
+
+    fn pane_is_absent(&self) {
+        self.panes.set(Vec::new());
+        self.processes.set(Presence::Absent);
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_attention"));
+        command.env_clear().envs(&self.env);
+        command
+    }
+
+    fn command_outside_pane(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_attention"));
+        command
+            .env_clear()
+            .env("HOME", &self.env["HOME"])
+            .env("WEZTERM_ATTENTION_DIR", &self.env["WEZTERM_ATTENTION_DIR"]);
+        command
+    }
+
+    /// Installs a fixture-local WezTerm CLI and returns the directory for PATH.
+    #[track_caller]
+    fn fake_wezterm(&self, directory: &str, script: &str) -> PathBuf {
+        let directory = self._scratch.0.join(directory);
+        fs::create_dir_all(&directory).expect("fake WezTerm directory");
+        let executable = directory.join("wezterm");
+        fs::write(&executable, format!("#!/bin/sh\n{script}\n")).expect("fake WezTerm script");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("chmod WezTerm");
+        directory
+    }
+
     fn root(&self) -> PathBuf {
         state_root(&self.env).expect("state root")
     }
 
+    #[track_caller]
+    fn address(&self) -> PaneAddress {
+        pane_address(&self.env).expect("address").0
+    }
+
+    fn pane_dir(&self) -> PathBuf {
+        pane_dir(&self.root(), &self.address())
+    }
+
+    #[track_caller]
+    fn claude_scope(&self, session: &str) -> PaneScope {
+        let launch = &self.env["WEZTERM_ATTENTION_LAUNCH_ID"];
+        PaneScope::new(
+            self.address(),
+            launch.clone(),
+            Some(binding_id("claude", session, launch)),
+        )
+        .expect("scope")
+    }
+
     fn binding_dir(&self) -> PathBuf {
-        let root = self.root();
-        let (address, _) = pane_address(&self.env).expect("address");
+        self.binding_dir_for("claude", "session-a")
+    }
+
+    fn binding_dir_for(&self, provider: &str, session: &str) -> PathBuf {
         let launch_id = &self.env["WEZTERM_ATTENTION_LAUNCH_ID"];
-        launch_dir(&root, &address, launch_id)
+        launch_dir(&self.root(), &self.address(), launch_id)
             .join("bindings")
-            .join(binding_id("claude", "session-a", launch_id))
+            .join(binding_id(provider, session, launch_id))
+    }
+
+    #[track_caller]
+    fn read_bindings(&self) -> (Vec<BindingRow>, Vec<Diagnostic>) {
+        read_bindings_with_ports(&self.root(), Some(&self.panes), Some(&self.processes))
+            .expect("bindings")
+    }
+
+    #[track_caller]
+    fn read_socket_bindings(&self) -> (BindingQueryScope, Vec<BindingRow>, Vec<Diagnostic>) {
+        read_bindings_for_socket_with_ports(
+            &self.root(),
+            &self.env["WEZTERM_UNIX_SOCKET"],
+            Some(&self.panes),
+            Some(&self.processes),
+        )
+        .expect("bindings --socket")
+    }
+
+    #[track_caller]
+    fn inspect(&self, scope: &PaneScope) -> PaneFacts {
+        self.inspect_with_panes(scope, &self.panes)
+    }
+
+    #[track_caller]
+    fn inspect_with_panes(&self, scope: &PaneScope, panes: &dyn PaneLister) -> PaneFacts {
+        read_pane_facts_with_ports(
+            &self.root(),
+            scope,
+            &FileRecords,
+            &self.clock,
+            Some(panes),
+            Some(&self.processes),
+        )
+        .expect("inspect")
     }
 
     /// Writes into session-a's binding the files a binding held while each
@@ -317,40 +494,68 @@ impl Setup {
     }
 
     /// Doctor as run inside this fixture's pane, whatever pane runs the tests.
-    fn doctor(&self) -> (Value, Vec<wezterm_attention::protocol::Diagnostic>) {
+    #[track_caller]
+    fn doctor(&self) -> (Value, Vec<Diagnostic>) {
+        self.doctor_with(
+            &self.env,
+            &self.processes,
+            &wezterm_attention::wezterm::SystemProcessInspector,
+        )
+    }
+
+    #[track_caller]
+    fn doctor_with(
+        &self,
+        env: &BTreeMap<String, String>,
+        processes: &dyn ProcessProbe,
+        inspector: &dyn wezterm_attention::wezterm::ProcessInspector,
+    ) -> (Value, Vec<Diagnostic>) {
         wezterm_attention::maintenance::doctor_with_environment(
             &self.root(),
-            &self.env,
+            env,
             Some(&self.panes),
-            Some(&self.processes),
-            &wezterm_attention::wezterm::SystemProcessInspector,
+            Some(processes),
+            inspector,
         )
         .expect("doctor")
     }
 
-    fn run_sweep(
+    #[track_caller]
+    fn run_sweep(&self, apply: bool) -> (SweepResult, Vec<Diagnostic>) {
+        self.sweep_with(apply, &self.panes, Some(&self.processes))
+    }
+
+    #[track_caller]
+    fn sweep_with(
         &self,
         apply: bool,
-    ) -> (
-        wezterm_attention::maintenance::SweepResult,
-        Vec<wezterm_attention::protocol::Diagnostic>,
-    ) {
-        sweep(
-            &self.root(),
-            None,
-            apply,
-            &self.clock,
-            &self.panes,
-            Some(&self.processes),
-        )
-        .expect("sweep")
+        panes: &dyn PaneLister,
+        processes: Option<&dyn ProcessProbe>,
+    ) -> (SweepResult, Vec<Diagnostic>) {
+        sweep(&self.root(), None, apply, &self.clock, panes, processes).expect("sweep")
+    }
+
+    /// Applies sweep twice, one absence interval apart, using the chosen probes.
+    fn two_applies(
+        &self,
+        panes: &dyn PaneLister,
+        processes: &dyn ProcessProbe,
+    ) -> (Vec<Vec<Value>>, Vec<Diagnostic>) {
+        let mut runs = Vec::new();
+        let mut diagnostics = Vec::new();
+        for now in [1_000, 1_000 + ABSENCE_INTERVAL_NS as u64] {
+            self.clock.set_monotonic(now);
+            let (result, found) = self.sweep_with(true, panes, Some(processes));
+            runs.push(result.details);
+            diagnostics.extend(found);
+        }
+        (runs, diagnostics)
     }
 }
 
 #[test]
 fn doctor_reports_embedded_manifest_digest_and_confirmed_binding() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let (result, diagnostics) = setup.doctor();
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(result["manifest"]["matches"], true);
@@ -359,9 +564,7 @@ fn doctor_reports_embedded_manifest_digest_and_confirmed_binding() {
         result["manifest"]["on_disk_sha256"]
     );
     assert_eq!(result["bindings_scanned"], 1);
-    let (rows, _) =
-        read_bindings_with_ports(&setup.root(), Some(&setup.panes), Some(&setup.processes))
-            .expect("bindings");
+    let (rows, _) = setup.read_bindings();
     assert_eq!(rows[0].pane_presence, PanePresence::Present);
     assert_eq!(rows[0].reader_confidence, ReaderConfidence::Confirmed);
 }
@@ -369,11 +572,10 @@ fn doctor_reports_embedded_manifest_digest_and_confirmed_binding() {
 #[test]
 fn doctor_reports_a_future_claim_without_any_binding() {
     let setup = Setup::new();
-    wezterm_attention::claim_launch(&setup.env, &setup.ports()).expect("claim");
-    let (address, _) = pane_address(&setup.env).expect("address");
+    setup.claim();
+    let address = setup.address();
     let claim_path = pane_dir(&setup.root(), &address).join("claim.json");
-    let mut claim: Value =
-        serde_json::from_slice(&fs::read(&claim_path).expect("claim")).expect("claim JSON");
+    let mut claim = read_json(&claim_path);
     claim["schema"] = json!(999);
     fs::write(
         &claim_path,
@@ -381,11 +583,7 @@ fn doctor_reports_a_future_claim_without_any_binding() {
     )
     .expect("write future claim");
     let (result, diagnostics) = setup.doctor();
-    assert!(
-        diagnostics
-            .iter()
-            .any(|item| item.code == DiagnosticCode::FutureSchema)
-    );
+    assert_diagnostic(&diagnostics, DiagnosticCode::FutureSchema);
     assert!(
         result["probes"]
             .as_array()
@@ -397,12 +595,10 @@ fn doctor_reports_a_future_claim_without_any_binding() {
 
 #[test]
 fn sweep_preview_writes_nothing_and_two_absences_end_one_binding() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    let setup = Setup::bound();
+    setup.pane_is_absent();
     setup.clock.set_monotonic(300);
-    let pane = pane_dir(&setup.root(), &pane_address(&setup.env).expect("address").0);
+    let pane = setup.pane_dir();
     let probe = pane.join("absence-probe.json");
     let preview = setup.run_sweep(false).0;
     assert!(
@@ -433,26 +629,19 @@ fn sweep_preview_writes_nothing_and_two_absences_end_one_binding() {
 
 #[test]
 fn unavailable_process_probe_never_counts_as_absence() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     setup.panes.set(Vec::new());
     setup.processes.set(Presence::Unavailable);
     let (_, diagnostics) = setup.run_sweep(true);
-    assert!(
-        diagnostics
-            .iter()
-            .any(|item| item.code == DiagnosticCode::ProbeUnavailable)
-    );
-    let pane = pane_dir(&setup.root(), &pane_address(&setup.env).expect("address").0);
+    assert_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
+    let pane = setup.pane_dir();
     assert!(!pane.join("absence-probe.json").exists());
 }
 
 #[test]
 fn absence_process_negative_is_scoped_to_socket_and_pane() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    let setup = Setup::bound();
+    setup.pane_is_absent();
     setup.run_sweep(false);
     let expected_socket = fs::canonicalize(&setup.env["WEZTERM_UNIX_SOCKET"])
         .expect("socket path")
@@ -470,69 +659,41 @@ fn absence_process_negative_is_scoped_to_socket_and_pane() {
 
 #[test]
 fn live_pane_clears_the_first_absence_probe() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    let setup = Setup::bound();
+    setup.pane_is_absent();
     setup.run_sweep(true);
-    let pane = pane_dir(&setup.root(), &pane_address(&setup.env).expect("address").0);
+    let pane = setup.pane_dir();
     assert!(pane.join("absence-probe.json").exists());
-    setup.panes.set(vec![PaneRow {
-        pane_id: "42".to_owned(),
-        tty_name: Some("/dev/ttys888".to_owned()),
-    }]);
+    setup.panes.set(vec![pane_row("42", "/dev/ttys888")]);
     setup.run_sweep(true);
     assert!(!pane.join("absence-probe.json").exists());
 }
 
 #[test]
 fn binding_history_cap_is_calculated_per_realm() {
-    let two_realms = BTreeMap::from([
-        (
-            "realm-a".to_owned(),
-            (0..251)
-                .map(|index| {
-                    (
-                        format!("{index:020}"),
-                        PathBuf::from(format!("/a/{index}")),
-                        false,
-                    )
-                })
-                .collect(),
-        ),
-        (
-            "realm-b".to_owned(),
-            (0..251)
-                .map(|index| {
-                    (
-                        format!("{index:020}"),
-                        PathBuf::from(format!("/b/{index}")),
-                        false,
-                    )
-                })
-                .collect(),
-        ),
-    ]);
-    assert!(binding_cap_paths_by_realm(&two_realms).is_empty());
-    let one_realm = BTreeMap::from([(
-        "realm-a".to_owned(),
-        (0..501)
+    let histories = |directory: &str, entries: usize| {
+        (0..entries)
             .map(|index| {
                 (
                     format!("{index:020}"),
-                    PathBuf::from(format!("/a/{index}")),
+                    PathBuf::from(format!("{directory}/{index}")),
                     false,
                 )
             })
-            .collect(),
-    )]);
+            .collect()
+    };
+    let two_realms = BTreeMap::from([
+        ("realm-a".to_owned(), histories("/a", 251)),
+        ("realm-b".to_owned(), histories("/b", 251)),
+    ]);
+    assert!(binding_cap_paths_by_realm(&two_realms).is_empty());
+    let one_realm = BTreeMap::from([("realm-a".to_owned(), histories("/a", 501))]);
     assert_eq!(binding_cap_paths_by_realm(&one_realm).len(), 1);
 }
 
 #[test]
 fn old_noncurrent_binding_is_pruned_but_current_binding_is_preserved() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     setup.provider_event(
         "PreToolUse",
         "session-a",
@@ -541,25 +702,9 @@ fn old_noncurrent_binding_is_pruned_but_current_binding_is_preserved() {
     );
     let old_dir = setup.binding_dir();
     assert!(old_dir.join("lifecycle.json").exists());
-    setup.clock.set_unix(1);
-    setup.provider_event(
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        "00000000000000000300",
-    );
-    setup.provider_event(
-        "SessionStart",
-        "session-b",
-        json!({"source":"resume"}),
-        "00000000000000000400",
-    );
-    let root = setup.root();
-    let (address, _) = pane_address(&setup.env).expect("address");
-    let launch_id = &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
-    let current_dir = launch_dir(&root, &address, launch_id)
-        .join("bindings")
-        .join(binding_id("claude", "session-b", launch_id));
+    setup.end_session_a(1);
+    setup.start_session("session-b", "resume", "00000000000000000400");
+    let current_dir = setup.binding_dir_for("claude", "session-b");
     setup.clock.set_unix(RETENTION_AGE_NS as u64 + 2);
     setup.run_sweep(true);
     assert!(!old_dir.exists());
@@ -622,8 +767,7 @@ impl PaneLister for SignalingPanes {
 
 #[test]
 fn sweep_apply_uses_the_binding_reread_after_selection() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     setup.processes.set(Presence::Absent);
     let entered = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
@@ -647,9 +791,7 @@ fn sweep_apply_uses_the_binding_reread_after_selection() {
             .expect("sweep")
         });
         entered.wait();
-        let mut binding: Value =
-            serde_json::from_slice(&fs::read(&binding_path).expect("binding record"))
-                .expect("binding JSON");
+        let mut binding = read_json(&binding_path);
         binding["observed_mono_ns"] = json!("00000000000000000999");
         atomic_replace(&binding_path, &binding).expect("rewrite binding during selection window");
         release.wait();
@@ -657,7 +799,7 @@ fn sweep_apply_uses_the_binding_reread_after_selection() {
     });
     let (result, diagnostics) = result;
     assert!(
-        !pane_dir(&root, &pane_address(&setup.env).expect("address").0)
+        !pane_dir(&root, &setup.address())
             .join("absence-probe.json")
             .exists()
     );
@@ -675,23 +817,11 @@ fn sweep_apply_uses_the_binding_reread_after_selection() {
 
 #[test]
 fn missing_claim_preserves_old_binding_history() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let old_dir = setup.binding_dir();
-    setup.clock.set_unix(1);
-    setup.provider_event(
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        "00000000000000000300",
-    );
-    setup.provider_event(
-        "SessionStart",
-        "session-b",
-        json!({"source":"resume"}),
-        "00000000000000000400",
-    );
-    let (address, _) = pane_address(&setup.env).expect("address");
+    setup.end_session_a(1);
+    setup.start_session("session-b", "resume", "00000000000000000400");
+    let address = setup.address();
     fs::remove_file(pane_dir(&setup.root(), &address).join("claim.json")).expect("remove claim");
     setup.clock.set_unix(RETENTION_AGE_NS as u64 + 2);
     let (result, _) = setup.run_sweep(true);
@@ -703,20 +833,15 @@ fn missing_claim_preserves_old_binding_history() {
 
 #[test]
 fn malformed_claim_is_contained_to_its_binding_selection() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let setup = Setup::bound();
+    let address = setup.address();
     fs::write(
         pane_dir(&setup.root(), &address).join("claim.json"),
         b"not json",
     )
     .expect("corrupt claim");
     let (result, diagnostics) = setup.run_sweep(false);
-    assert!(
-        diagnostics
-            .iter()
-            .any(|item| item.code == DiagnosticCode::RecordInvalid)
-    );
+    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
     assert!(result.details.iter().any(|detail| {
         detail["kind"] == "binding_selection" && detail["action"] == "unavailable"
     }));
@@ -724,9 +849,8 @@ fn malformed_claim_is_contained_to_its_binding_selection() {
 
 #[test]
 fn doctor_rejects_a_valid_record_at_the_wrong_depth() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let setup = Setup::bound();
+    let address = setup.address();
     let launch_id = &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
     let binding_id = binding_id("claude", "session-a", launch_id);
     let agent_key = wezterm_attention::protocol::sha256_hex(b"misplaced");
@@ -745,19 +869,14 @@ fn doctor_rejects_a_valid_record_at_the_wrong_depth() {
     )
     .expect("write misplaced record");
     let (_, diagnostics) = setup.doctor();
-    assert!(
-        diagnostics
-            .iter()
-            .any(|item| item.code == DiagnosticCode::RecordInvalid)
-    );
+    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
 }
 
 #[test]
 fn sweep_never_follows_a_symlinked_binding_tree_outside_the_state_root() {
     use std::os::unix::fs::symlink;
 
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let binding_dir = setup.binding_dir();
     let bindings = binding_dir
         .parent()
@@ -777,22 +896,10 @@ fn sweep_never_follows_a_symlinked_binding_tree_outside_the_state_root() {
 
 #[test]
 fn retention_preserves_unknown_files_inside_an_old_binding() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let old_dir = setup.binding_dir();
-    setup.clock.set_unix(1);
-    setup.provider_event(
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        "00000000000000000300",
-    );
-    setup.provider_event(
-        "SessionStart",
-        "session-b",
-        json!({"source":"resume"}),
-        "00000000000000000400",
-    );
+    setup.end_session_a(1);
+    setup.start_session("session-b", "resume", "00000000000000000400");
     let unknown = old_dir.join("agents").join("unknown.state");
     fs::create_dir_all(unknown.parent().expect("agents directory")).expect("create agents");
     fs::write(&unknown, b"preserve").expect("write unknown state");
@@ -800,11 +907,7 @@ fn retention_preserves_unknown_files_inside_an_old_binding() {
     let (_, diagnostics) = setup.run_sweep(true);
     assert!(old_dir.exists());
     assert!(unknown.exists());
-    assert!(
-        diagnostics
-            .iter()
-            .any(|item| item.code == DiagnosticCode::RecordInvalid)
-    );
+    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
 }
 
 /// Nothing writes per-child records any more, but bindings from before still
@@ -813,23 +916,11 @@ fn retention_preserves_unknown_files_inside_an_old_binding() {
 /// kept for holding files sweep does not know.
 #[test]
 fn an_old_binding_holding_per_child_records_is_pruned_whole() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let old_dir = setup.binding_dir();
     let per_child = setup.seed_per_child_records();
-    setup.clock.set_unix(1);
-    setup.provider_event(
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        "00000000000000000300",
-    );
-    setup.provider_event(
-        "SessionStart",
-        "session-b",
-        json!({"source":"resume"}),
-        "00000000000000000400",
-    );
+    setup.end_session_a(1);
+    setup.start_session("session-b", "resume", "00000000000000000400");
     let root = setup.root();
     let (_, doctor) = setup.doctor();
     for path in &per_child {
@@ -860,28 +951,15 @@ fn an_old_binding_holding_per_child_records_is_pruned_whole() {
 // newer version still needs, so the binding holding it is kept however old.
 #[test]
 fn an_old_binding_holding_a_newer_per_child_record_is_kept() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let old_dir = setup.binding_dir();
     let [presence, ..] = setup.seed_per_child_records();
-    let mut record: Value =
-        serde_json::from_slice(&fs::read(&presence).expect("presence")).expect("presence JSON");
+    let mut record = read_json(&presence);
     record["schema"] = json!(999);
     fs::write(&presence, serde_json::to_vec(&record).expect("future JSON"))
         .expect("write future presence");
-    setup.clock.set_unix(1);
-    setup.provider_event(
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        "00000000000000000300",
-    );
-    setup.provider_event(
-        "SessionStart",
-        "session-b",
-        json!({"source":"resume"}),
-        "00000000000000000400",
-    );
+    setup.end_session_a(1);
+    setup.start_session("session-b", "resume", "00000000000000000400");
     setup.clock.set_unix(RETENTION_AGE_NS as u64 + 2);
     let (_, diagnostics) = setup.run_sweep(true);
     assert!(old_dir.exists(), "{diagnostics:?}");
@@ -901,19 +979,8 @@ fn aged_binding_with_a_child_set(setup: &Setup) -> PathBuf {
         "00000000000000000250",
     );
     assert!(old_dir.join("children.json").exists());
-    setup.clock.set_unix(1);
-    setup.provider_event(
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        "00000000000000000300",
-    );
-    setup.provider_event(
-        "SessionStart",
-        "session-b",
-        json!({"source":"resume"}),
-        "00000000000000000400",
-    );
+    setup.end_session_a(1);
+    setup.start_session("session-b", "resume", "00000000000000000400");
     setup.clock.set_unix(RETENTION_AGE_NS as u64 + 2);
     old_dir
 }
@@ -943,9 +1010,7 @@ fn an_old_binding_holding_a_child_set_and_moved_aside_records_is_pruned_whole() 
 fn an_old_binding_holding_a_prompt_record_is_pruned_whole() {
     let setup = Setup::new();
     let old_dir = aged_binding_with_a_child_set(&setup);
-    let binding: Value =
-        serde_json::from_slice(&fs::read(old_dir.join("binding.json")).expect("binding"))
-            .expect("binding JSON");
+    let binding = read_json(&old_dir.join("binding.json"));
     let reference = json!({
         "observation_id": "00000000-0000-4000-8000-000000000002",
         "observed_mono_ns": "00000000000000000250",
@@ -981,7 +1046,7 @@ fn an_old_binding_holding_a_newer_child_set_is_kept() {
     let setup = Setup::new();
     let old_dir = aged_binding_with_a_child_set(&setup);
     let path = old_dir.join("children.json");
-    let mut set: Value = serde_json::from_slice(&fs::read(&path).expect("set")).expect("set JSON");
+    let mut set = read_json(&path);
     set["schema"] = json!(999);
     fs::write(&path, serde_json::to_vec(&set).expect("future JSON")).expect("write future set");
     let (_, diagnostics) = setup.run_sweep(true);
@@ -1011,19 +1076,8 @@ fn an_old_binding_holding_childrens_lifecycle_evidence_is_pruned_whole() {
     let setup = Setup::new();
     let path = bound_with_child_lifecycle_evidence(&setup);
     let old_dir = setup.binding_dir();
-    setup.clock.set_unix(1);
-    setup.provider_event(
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        "00000000000000000300",
-    );
-    setup.provider_event(
-        "SessionStart",
-        "session-b",
-        json!({"source":"resume"}),
-        "00000000000000000400",
-    );
+    setup.end_session_a(1);
+    setup.start_session("session-b", "resume", "00000000000000000400");
     let relative = json!(path.strip_prefix(setup.root()).unwrap().to_str().unwrap());
     let (_, doctor) = setup.doctor();
     assert!(
@@ -1043,8 +1097,7 @@ fn an_old_binding_holding_childrens_lifecycle_evidence_is_pruned_whole() {
 fn doctor_reports_a_lead_observation_among_the_childrens_evidence() {
     let setup = Setup::new();
     let path = bound_with_child_lifecycle_evidence(&setup);
-    let mut snapshot: Value =
-        serde_json::from_slice(&fs::read(&path).expect("children's evidence")).expect("JSON");
+    let mut snapshot = read_json(&path);
     snapshot["pools"]["general"]["observations"][0]["actor"] = json!({"kind":"lead"});
     fs::write(&path, serde_json::to_vec(&snapshot).expect("JSON")).expect("rewrite");
     let relative = json!(path.strip_prefix(setup.root()).unwrap().to_str().unwrap());
@@ -1063,8 +1116,7 @@ fn doctor_reports_a_lead_observation_among_the_childrens_evidence() {
 /// included, however old they are: they go only with their binding.
 #[test]
 fn a_current_binding_keeps_its_per_child_records() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let per_child = setup.seed_per_child_records();
     let before: Vec<Vec<u8>> = per_child
         .iter()
@@ -1093,38 +1145,17 @@ fn a_current_binding_keeps_its_per_child_records() {
 
 #[test]
 fn a_session_resumed_in_a_new_pane_conflicts_only_while_both_panes_live() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let root = setup.root();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let mut resumed = address.clone();
     resumed.pane_id = "99".to_owned();
     let launch_id = "00000000-0000-4000-8000-000000000702";
-    let resumed_binding = binding_id("claude", "session-a", launch_id);
-    atomic_replace(
-        &launch_dir(&root, &resumed, launch_id)
-            .join("bindings")
-            .join(&resumed_binding)
-            .join("binding.json"),
-        &json!({
-            "kind":"binding","schema":3,"address":resumed,"launch_id":launch_id,
-            "binding_id":resumed_binding,"event_id":Uuid::new_v4().to_string(),
-            "provider":"claude","provider_session_id":"session-a","start_source":"resume",
-            "observed_mono_ns":"00000000000000000300",
-            "written_at_unix_ns":"00000000001000000000","writer_version":"1.0.0"
-        }),
-    )
-    .expect("write resumed binding");
+    write_resumed_binding(&root, &resumed, launch_id, "session-a");
 
     setup.panes.set(vec![
-        PaneRow {
-            pane_id: "42".to_owned(),
-            tty_name: Some("/dev/ttys888".to_owned()),
-        },
-        PaneRow {
-            pane_id: "99".to_owned(),
-            tty_name: Some("/dev/ttys889".to_owned()),
-        },
+        pane_row("42", "/dev/ttys888"),
+        pane_row("99", "/dev/ttys889"),
     ]);
     let (rows, diagnostics) =
         read_bindings_with_ports(&root, Some(&setup.panes), Some(&setup.processes))
@@ -1145,10 +1176,7 @@ fn a_session_resumed_in_a_new_pane_conflicts_only_while_both_panes_live() {
     assert_eq!(conflict.context["addresses"], json!([address, resumed]));
 
     // The old pane is gone. One live claim remains, so it is not a conflict.
-    setup.panes.set(vec![PaneRow {
-        pane_id: "42".to_owned(),
-        tty_name: Some("/dev/ttys888".to_owned()),
-    }]);
+    setup.panes.set(vec![pane_row("42", "/dev/ttys888")]);
     setup.processes.set(Presence::Absent);
     let (rows, diagnostics) =
         read_bindings_with_ports(&root, Some(&setup.panes), Some(&setup.processes))
@@ -1165,19 +1193,14 @@ fn a_session_resumed_in_a_new_pane_conflicts_only_while_both_panes_live() {
         .expect("live pane row");
     assert_eq!(live.pane_presence, PanePresence::Present);
     assert_eq!(live.binding_health, BindingHealth::Valid);
-    assert!(
-        !diagnostics
-            .iter()
-            .any(|item| item.code == DiagnosticCode::BindingConflict)
-    );
+    assert_no_diagnostic(&diagnostics, DiagnosticCode::BindingConflict);
 }
 
 /// Nothing a sweep removes lies outside the record tree and the tab orders:
 /// files at the top of the state root are not its to judge.
 #[test]
 fn sweep_leaves_files_at_the_top_of_the_root_alone() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let root = setup.root();
     for name in ["42", "42.agents", "42.ack", "42.review"] {
         fs::write(root.join(name), "{}\n").expect("write top-level file");
@@ -1459,11 +1482,10 @@ fn tab_order_detail(details: &[Value], window_id: u64) -> &Value {
 
 #[test]
 fn sweep_collects_a_tab_order_only_when_every_pane_it_names_is_verified_absent() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     setup.processes.set(Presence::Absent);
     let root = setup.root();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let v2 = |pane: &str| format!("v2:{}:{}:{pane}", address.realm_id, address.incarnation_id);
 
     // Pane 42 is in the mux listing; 43 and 44 are not, and the process probe
@@ -1523,11 +1545,10 @@ fn sweep_keeps_a_tab_order_whose_tabs_name_no_pane() {
 
 #[test]
 fn sweep_keeps_a_tab_order_whose_panes_could_not_be_probed() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     setup.processes.set(Presence::Unavailable);
     let root = setup.root();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let unknown = write_tab_order(
         &root,
         11,
@@ -1551,10 +1572,9 @@ fn sweep_keeps_a_tab_order_whose_panes_could_not_be_probed() {
 /// decide more, so the sweep stays complete.
 #[test]
 fn sweep_keeps_a_tab_order_naming_an_unrecorded_pane_without_calling_it_unprobed() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let root = setup.root();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let unrecorded_incarnation = format!("v2:{}:{}:7", address.realm_id, "b".repeat(64));
     let unrecorded_realm = format!("v2:{}:{}:7", "c".repeat(64), address.incarnation_id);
     let only_unrecorded = write_tab_order(&root, 9, &[&unrecorded_incarnation, &unrecorded_realm]);
@@ -1583,11 +1603,10 @@ fn sweep_keeps_a_tab_order_naming_an_unrecorded_pane_without_calling_it_unprobed
 
 #[test]
 fn a_realm_filtered_sweep_leaves_tab_orders_alone() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     setup.processes.set(Presence::Absent);
     let root = setup.root();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let dead = write_tab_order(
         &root,
         12,
@@ -1625,10 +1644,9 @@ fn an_empty_state_root_answers_completely() {
 
 #[test]
 fn a_present_row_from_an_incomplete_bindings_answer_inspects_completely() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let root = setup.root();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let launch_id = setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].clone();
     let other_id = "d".repeat(64);
     let other_dir = launch_dir(&root, &address, &launch_id)
@@ -1646,9 +1664,8 @@ fn a_present_row_from_an_incomplete_bindings_answer_inspects_completely() {
         }),
     )
     .expect("write extra binding");
-    let bindings = Command::new(env!("CARGO_BIN_EXE_attention"))
-        .env_clear()
-        .envs(&setup.env)
+    let bindings = setup
+        .command()
         .args(["bindings", "--json", "--limit", "1"])
         .output()
         .expect("run bindings");
@@ -1667,15 +1684,7 @@ fn a_present_row_from_an_incomplete_bindings_answer_inspects_completely() {
         Some(present.binding_id.clone()),
     )
     .expect("inspect scope");
-    let facts = read_pane_facts_with_ports(
-        &root,
-        &scope,
-        &FileRecords,
-        &setup.clock,
-        Some(&setup.panes),
-        Some(&setup.processes),
-    )
-    .expect("inspect");
+    let facts = setup.inspect(&scope);
     assert!(facts.complete());
     assert_eq!(
         facts.pane_presence,

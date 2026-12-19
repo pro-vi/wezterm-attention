@@ -33,26 +33,15 @@ fn hide_bindings(setup: &Setup) -> Unreadable {
 
 /// A fake `wezterm` first on PATH, so the CLI never reaches a real one.
 pub(super) fn fake_wezterm_path(setup: &Setup, rows: &str) -> PathBuf {
-    let directory = setup._scratch.0.join("fake-bin");
-    fs::create_dir_all(&directory).expect("fake bin directory");
-    let executable = directory.join("wezterm");
-    fs::write(&executable, format!("#!/bin/sh\nprintf '%s\\n' '{rows}'\n")).expect("fake wezterm");
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("chmod");
-    directory
+    setup.fake_wezterm("fake-bin", &format!("printf '%s\\n' '{rows}'"))
 }
 
 #[test]
 fn doctor_reports_a_directory_it_could_not_read() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let _hidden = hide_bindings(&setup);
     let (result, diagnostics) = setup.doctor();
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::StatePermissions),
-        "{diagnostics:?}"
-    );
+    assert_diagnostic(&diagnostics, DiagnosticCode::StatePermissions);
     let probe = |name: &str| {
         result["probes"]
             .as_array()
@@ -68,23 +57,14 @@ fn doctor_reports_a_directory_it_could_not_read() {
 
 #[test]
 fn a_realm_wide_listing_says_rows_may_be_missing() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let _hidden = hide_bindings(&setup);
-    let (rows, diagnostics) =
-        read_bindings_with_ports(&setup.root(), Some(&setup.panes), Some(&setup.processes))
-            .expect("bindings");
+    let (rows, diagnostics) = setup.read_bindings();
     assert!(rows.is_empty());
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::StatePermissions),
-        "{diagnostics:?}"
-    );
+    assert_diagnostic(&diagnostics, DiagnosticCode::StatePermissions);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
-        .env_clear()
-        .envs(&setup.env)
+    let output = setup
+        .command()
         .env("PATH", fake_wezterm_path(&setup, r#"[{"pane_id":"42"}]"#))
         .args(["bindings", "--all", "--json"])
         .output()
@@ -96,16 +76,10 @@ fn a_realm_wide_listing_says_rows_may_be_missing() {
 
 #[test]
 fn sweep_reports_a_directory_it_could_not_read() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let _hidden = hide_bindings(&setup);
     let (_, diagnostics) = setup.run_sweep(false);
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::StatePermissions),
-        "{diagnostics:?}"
-    );
+    assert_diagnostic(&diagnostics, DiagnosticCode::StatePermissions);
 }
 
 /// An apply that could not read a binding record has not swept that binding.
@@ -113,8 +87,7 @@ fn sweep_reports_a_directory_it_could_not_read() {
 /// preview decides nothing and counts none.
 #[test]
 fn an_apply_that_could_not_read_a_binding_counts_a_failed_step() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let _hidden = Unreadable::new(setup.binding_dir().join("binding.json"));
     let (preview, _) = setup.run_sweep(false);
     assert_eq!(preview.failed_steps, 0);
@@ -127,8 +100,7 @@ fn an_apply_that_could_not_read_a_binding_counts_a_failed_step() {
 /// to the state root.
 #[test]
 fn a_socket_scoped_listing_names_the_directory_it_could_not_read() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let root = setup.root();
     let hidden = hide_bindings(&setup);
     let expected = json!(hidden.0.strip_prefix(&root).unwrap().to_str().unwrap());
