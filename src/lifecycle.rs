@@ -21,8 +21,8 @@ use crate::lifecycle::outcome::{
     AdmittedHook, BindingTarget, HookPersistence, HookScope, Persistence,
 };
 use crate::observations::{
-    AnsweredQuestion, LeadPrompts, LifecycleObservation, LifecycleSnapshot, ObservationPools,
-    PromptReference, TurnEnd, TurnEndStatus,
+    LeadPrompts, LifecycleObservation, LifecycleSnapshot, ObservationPools, PromptReference,
+    TurnEnd, TurnEndStatus,
 };
 use crate::protocol::{
     AttentionError, Diagnostic, DiagnosticCode, Disposition, Provider, Result, elapsed_beyond,
@@ -130,14 +130,10 @@ fn confirm_native(resolved: &ResolvedLaunch, binding_id: &str, mutation: &Mutati
         if resolved.lapsed_now()?.is_some() {
             return Ok(None);
         }
-        let pointer = read_record_at(&resolved.root, "current_binding", &resolved.launch())?;
-        let Some(binding) = read_current(
-            &resolved.root,
-            pointer,
-            &resolved.address,
-            &resolved.launch_id,
-        )?
-        .filter(|binding| binding["binding_id"].as_str() == Some(binding_id)) else {
+        let Some(binding) = resolved
+            .selected_binding()?
+            .filter(|binding| binding["binding_id"].as_str() == Some(binding_id))
+        else {
             return Ok(None);
         };
         let event = &evidence.event;
@@ -253,6 +249,11 @@ impl ResolvedLaunch<'_> {
     /// The identity of the records of this launch's binding `binding_id`.
     fn binding(&self, binding_id: &str) -> RecordIdentity {
         RecordIdentity::binding(&self.address, &self.launch_id, binding_id)
+    }
+
+    fn selected_binding(&self) -> Result<Option<Value>> {
+        let pointer = read_record_at(&self.root, "current_binding", &self.launch())?;
+        read_current(&self.root, pointer, &self.address, &self.launch_id)
     }
 
     /// Why this event may no longer write, given the pane's claim as read
@@ -1307,31 +1308,83 @@ struct ActivityOutcome {
     written: Option<Value>,
 }
 
-// Repeated thinking can keep the activity stamp unchanged. The lead's
-// recorded events still show whether it advanced while a check ran: its
-// pooled observations, and the prompt record's latest prompt, where alone
-// a prompt typed while its turn runs is kept.
-fn has_newer_lead_observation(
-    snapshot: Option<&LifecycleSnapshot>,
-    prompt: Option<&PromptReference>,
-    observation: &str,
-) -> bool {
-    if prompt.is_some_and(|prompt| prompt.observed_mono_ns.as_str() > observation) {
-        return true;
-    }
-    snapshot.is_some_and(|snapshot| {
-        snapshot
-            .lead_observations()
-            .any(|event| event.observed_mono_ns.as_str() > observation)
-    })
+/// What the lead's history establishes before an activity or clear write.
+/// An end may still lose to a newer activity, clear or binding end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnEndHistory {
+    Replay,
+    Superseded,
+    Current,
 }
 
-fn turn_end_draft(event: &ProviderEvent) -> Option<&LifecycleObservation> {
+impl TurnEndHistory {
+    fn superseded_by(self, activity: Option<&Value>, at: &str) -> bool {
+        self == Self::Superseded
+            || activity
+                .and_then(|a| a["observed_mono_ns"].as_str())
+                .is_some_and(|order| order > at)
+    }
+}
+
+/// Read both records together inside the mutation locks, after any external
+/// checks. Only an activity can show a continuation without a new observation.
+fn turn_end_history(
+    root: &Path,
+    identity: &RecordIdentity,
+    event: &ProviderEvent,
+    at: &str,
+    activity: Option<&Value>,
+    clear: Option<&Value>,
+) -> Option<TurnEndHistory> {
     let provider = event.provider?;
-    event
+    let draft = event
         .observation
         .as_ref()
-        .filter(|draft| draft.ends_turn(provider))
+        .filter(|draft| draft.ends_turn(provider))?;
+    let read = read_lifecycle_snapshot(root, identity);
+    let snapshot = read.as_ref();
+    let prompts = read_latest_prompt(root, identity);
+    let prompt = prompts.as_reference();
+    if snapshot.is_some_and(|s| {
+        s.repeats_turn_end(
+            draft,
+            at,
+            prompt,
+            agy_active_order(s.provider, activity, clear),
+        )
+    }) {
+        return Some(TurnEndHistory::Replay);
+    }
+    // Thinking can keep its old stamp. A later prompt can also live solely
+    // in the prompt record when it was typed during the same turn.
+    let advanced = prompt.is_some_and(|p| p.observed_mono_ns.as_str() > at)
+        || snapshot.is_some_and(|s| {
+            s.lead_observations()
+                .any(|o| o.observed_mono_ns.as_str() > at)
+        });
+    Some(
+        if advanced
+            || agy_stop_superseded_by_ownership(
+                provider,
+                draft,
+                snapshot,
+                read.is_unreadable(),
+                &prompts,
+            )
+        {
+            TurnEndHistory::Superseded
+        } else {
+            TurnEndHistory::Current
+        },
+    )
+}
+
+fn replayed_end(record: Option<&Value>) -> CommitPlan<Mutation> {
+    let mut result = LifecycleResult::new(Disposition::Skipped);
+    result.event_id = record
+        .and_then(|r| r["event_id"].as_str())
+        .map(str::to_owned);
+    CommitPlan::reporting(Mutation::plain(result))
 }
 
 fn child_cleanup_transition<'a>(
@@ -1498,12 +1551,14 @@ fn reported_instead(replaced: Option<Diagnostic>, mut diagnostic: Diagnostic) ->
 // Called inside the selected launch's lock, after `ResolvedLaunch::lapsed`
 // passed there, so the claim is still the one the event was resolved against.
 // Rich rejection does not discard an independently valid legacy mutation, and
-// the sidecars are written last, the prompt record after the lifecycle file.
+// the sidecars are written last. A recovery guard can precede the lifecycle
+// write when that write could evict the evidence the guard protects.
 fn append_observation(
     resolved: &ResolvedLaunch,
     event: &ProviderEvent,
     observation: &str,
     written_at: &str,
+    selected: Option<&Value>,
     mut plan: CommitPlan<Mutation>,
 ) -> CommitPlan<Mutation> {
     if let Some(evidence) = &resolved.evidence {
@@ -1531,38 +1586,22 @@ fn append_observation(
                 if let Some(snapshot) = lifecycle_snapshot(&resolved.root, &identity) {
                     let prompt_read = read_latest_prompt(&resolved.root, &identity);
                     if let Some(recovery) = pending_agy_guard_recovery(&snapshot, &prompt_read) {
-                        let (write, restarted) = prepare_agy_guard_write(
-                            resolved,
-                            &identity,
-                            &binding_id,
-                            recovery.prompt_to_heal.as_ref(),
-                            recovery
-                                .execution_end
-                                .as_ref()
-                                .map(|(id, num)| (id.as_str(), *num)),
-                            recovery.pooled_prompt.as_ref(),
-                            false,
-                        )?;
-                        prompts_problem =
-                            restarted.then(|| started_again_diagnostic("prompt_record"));
-                        prompts_replacement = write;
+                        (prompts_replacement, prompts_problem) =
+                            recovery.prepare(resolved, &binding_id, false)?;
                     }
                 }
             }
             return Ok(None);
         };
         let binding_id = event_binding_id(event, &resolved.launch_id)?;
-        let pointer = read_record_at(&resolved.root, "current_binding", &resolved.launch())?;
-        let binding = read_current(
-            &resolved.root,
-            pointer,
-            &resolved.address,
-            &resolved.launch_id,
-        )?;
-        if binding
-            .as_ref()
-            .is_none_or(|record| record["binding_id"].as_str() != Some(binding_id.as_str()))
-        {
+        let loaded;
+        let binding = if let Some(selected) = selected {
+            Some(selected)
+        } else {
+            loaded = resolved.selected_binding()?;
+            loaded.as_ref()
+        };
+        if binding.is_none_or(|record| record["binding_id"].as_str() != Some(binding_id.as_str())) {
             return Err(AttentionError::new(
                 DiagnosticCode::ClaimStale,
                 "lifecycle binding changed",
@@ -1593,7 +1632,7 @@ fn append_observation(
             pools.general.retention_floor_mono_ns = floor;
         }
         let snapshot_was_lost = matches!(found, Replacing::Missing | Replacing::MovedAside);
-        let mut snapshot = match found {
+        let snapshot = match found {
             Replacing::Present(value) => serde_json::from_value::<LifecycleSnapshot>(value)
                 .map_err(|_| {
                     AttentionError::new(
@@ -1639,7 +1678,6 @@ fn append_observation(
                 hold_checks: checks,
             });
         }
-        let key = candidate.storage_key();
         let pending_end = candidate.turn_end.clone();
         let lead_prompt = candidate
             .is_lead_prompt()
@@ -1652,19 +1690,13 @@ fn append_observation(
         // written without it, and one the record alone would store is
         // rejected.
         if let Some(prompt) = &lead_prompt {
-            match prepare_prompts(
-                resolved,
-                &identity,
-                &binding_id,
-                prompt,
-                &event.answered_questions,
-            ) {
-                Ok((write, restarted)) => {
-                    prompts_replacement = write;
-                    prompts_problem = restarted.then(|| started_again_diagnostic("prompt_record"));
-                }
-                Err(error) => prompts_problem = Some(error.diagnostic),
-            }
+            (prompts_replacement, prompts_problem) =
+                prepare_prompts(resolved, &binding_id, |prompts, limit| {
+                    let moved = prompts.record_prompt(prompt);
+                    let answered = prompts.record_answers(prompt, &event.answered_questions, limit);
+                    moved || answered
+                })
+                .unwrap_or_else(|error| (None, Some(error.diagnostic)));
         }
         let prompt_read = (ends_turn
             || (provider == Provider::Agy && prompts_replacement.is_none()))
@@ -1697,17 +1729,16 @@ fn append_observation(
         } else {
             false
         };
-        if !snapshot.reduce_with_continuation(
-            candidate,
-            recorded_prompt,
-            continued_at.as_deref(),
-        )? {
+        let Some(snapshot) =
+            snapshot.with_observation(candidate, recorded_prompt, continued_at.as_deref())?
+        else {
+            let key = draft.storage_key_parts();
             let stored = snapshot
                 .pools
                 .general
                 .observations
                 .iter()
-                .find(|item| item.storage_key() == key);
+                .find(|item| item.storage_key_parts() == key);
             // A turn end the pools hold is confirmed as that end. A prompt
             // whose turn's prompt the pool holds is kept in the prompt record
             // alone; it is confirmed under its own observation id once that
@@ -1729,117 +1760,54 @@ fn append_observation(
                     _ => evidence.persistence.lifecycle = Persistence::Rejected,
                 }
             }
-            if let Some(recovery) = pre_reduce_recovery {
-                match prepare_agy_guard_write(
-                    resolved,
-                    &identity,
-                    &binding_id,
-                    recovery.prompt_to_heal.as_ref(),
-                    recovery
-                        .execution_end
-                        .as_ref()
-                        .map(|(id, num)| (id.as_str(), *num)),
-                    recovery.pooled_prompt.as_ref(),
-                    agy_snapshot_lost,
-                ) {
-                    Ok((write, restarted)) => {
-                        prompts_replacement = write;
-                        prompts_problem =
-                            restarted.then(|| started_again_diagnostic("prompt_record"));
-                    }
-                    Err(error) => prompts_problem = Some(error.diagnostic),
-                }
-            } else if agy_snapshot_lost {
-                match prepare_agy_guard_write(
-                    resolved,
-                    &identity,
-                    &binding_id,
-                    None,
-                    None,
-                    None,
-                    true,
-                ) {
-                    Ok((write, restarted)) => {
-                        prompts_replacement = write;
-                        prompts_problem =
-                            restarted.then(|| started_again_diagnostic("prompt_record"));
-                    }
-                    Err(error) => prompts_problem = Some(error.diagnostic),
-                }
+            if pre_reduce_recovery.is_some() || agy_snapshot_lost {
+                (prompts_replacement, prompts_problem) = pre_reduce_recovery
+                    .unwrap_or_default()
+                    .prepare(resolved, &binding_id, agy_snapshot_lost)
+                    .unwrap_or_else(|error| (None, Some(error.diagnostic)));
             }
             return Ok(None);
+        };
+        // Preparing the write checks shape and semantics together. On failure,
+        // report semantic errors before guard recovery and wire errors after it.
+        let value = serde_json::to_value(&snapshot).map_err(AttentionError::record_json)?;
+        let prepared = PreparedRecordWrite::new(path, &value);
+        if prepared.is_err() {
+            snapshot.validate_semantics()?;
         }
         let fresh_current_turn_end = ends_turn
             && pending_end
                 .as_ref()
                 .is_some_and(|end| end.status == TurnEndStatus::Recorded)
             && matches_current_turn;
-        let fresh_agy_ordinal = if fresh_current_turn_end
+        let mut recovery = pre_reduce_recovery;
+        let fresh_ordinal = if fresh_current_turn_end
             && let crate::observations::ObservationBody::ResponseFinished {
                 execution_num: Some(num),
                 ..
             } = &draft.body
             && let Some(turn_id) = draft.turn_id()
         {
-            let pooled_prompt = latest(
-                snapshot
-                    .lead_observations()
-                    .filter(|item| item.is_lead_prompt()),
-            )
-            .map(|item| PromptReference::of_for(Provider::Agy, item));
-            let prompt_to_heal = pre_reduce_recovery
+            let guard = recovery.get_or_insert_default();
+            let max_num = guard
+                .execution_end
                 .as_ref()
-                .and_then(|recovery| recovery.prompt_to_heal.clone());
-            let max_num = pre_reduce_recovery
-                .as_ref()
-                .and_then(|recovery| recovery.execution_end.as_ref())
                 .filter(|(prev_turn, _)| prev_turn == turn_id)
                 .map_or(*num, |(_, prev)| (*num).max(*prev));
-            Some((turn_id.to_owned(), max_num, prompt_to_heal, pooled_prompt))
+            guard.execution_end = Some((turn_id.to_owned(), max_num));
+            guard.pooled_prompt = agy_pooled_prompt(&snapshot);
+            true
         } else {
-            None
+            false
         };
-        if let Some((turn_id, num, prompt_to_heal, pooled_prompt)) = fresh_agy_ordinal {
-            // Write lifecycle.json first so prompts.json never records an
-            // execution ordinal ahead of a confirmed Stop; if the second write
-            // fails, continuation and subsequent writes heal prompts.json
-            // before lifecycle.json can evict the recorded Stop.
-            let (write, restarted) = prepare_agy_guard_write(
-                resolved,
-                &identity,
-                &binding_id,
-                prompt_to_heal.as_ref(),
-                Some((&turn_id, num)),
-                pooled_prompt.as_ref(),
-                agy_snapshot_lost,
-            )?;
-            prompts_problem = restarted.then(|| started_again_diagnostic("prompt_record"));
-            prompts_replacement = write;
-        } else if pre_reduce_recovery.is_some() || agy_snapshot_lost {
-            // Either a prompt/Stop is already in lifecycle.json or
-            // lifecycle.json was just lost/rebuilt mid-execution; persist the
-            // guard into prompts.json BEFORE this write lands in lifecycle.json.
-            let (write, restarted) = prepare_agy_guard_write(
-                resolved,
-                &identity,
-                &binding_id,
-                pre_reduce_recovery
-                    .as_ref()
-                    .and_then(|r| r.prompt_to_heal.as_ref()),
-                pre_reduce_recovery
-                    .as_ref()
-                    .and_then(|r| r.execution_end.as_ref())
-                    .map(|(id, num)| (id.as_str(), *num)),
-                pre_reduce_recovery
-                    .as_ref()
-                    .and_then(|r| r.pooled_prompt.as_ref()),
-                agy_snapshot_lost,
-            )?;
-            prompts_problem = restarted.then(|| started_again_diagnostic("prompt_record"));
-            if let Some(write) = write {
-                prompts_replacement = Some(write);
-                prompts_before_lifecycle = true;
-            }
+        if recovery.is_some() || agy_snapshot_lost {
+            // A fresh Stop must land before its ordinal. When repairing an
+            // earlier Stop, save the guard before this write can evict it.
+            (prompts_replacement, prompts_problem) =
+                recovery
+                    .unwrap_or_default()
+                    .prepare(resolved, &binding_id, agy_snapshot_lost)?;
+            prompts_before_lifecycle = !fresh_ordinal && prompts_replacement.is_some();
         }
         if let Some(evidence) = &resolved.evidence {
             let mut evidence = evidence.borrow_mut();
@@ -1848,8 +1816,7 @@ fn append_observation(
             evidence.pending_turn_end = pending_end;
             evidence.pending_reply_transcript_attributable = fresh_current_turn_end;
         }
-        let value = serde_json::to_value(snapshot).map_err(AttentionError::record_json)?;
-        Ok(Some(PreparedRecordWrite::new(path, &value)?))
+        prepared.map(Some)
     })();
     // Reported first, so that an error preparing the new file, or a failed
     // write of it, is reported over it and keeps it under `replaced`.
@@ -1900,6 +1867,7 @@ fn apply_observation(
                 event,
                 observation,
                 written_at,
+                None,
                 CommitPlan::reporting(Mutation::plain(LifecycleResult::new(Disposition::Applied))),
             ))
         },
@@ -2033,17 +2001,14 @@ fn read_or_move_aside(
     }
 }
 
-/// The lead's prompt record with `prompt` and the questions it answered
-/// added, prepared for writing unless nothing changed, and whether an invalid
-/// record was moved aside first. Runs inside the locks the lifecycle write
-/// takes, whether or not that write stores the prompt.
+/// Load and prepare the prompt record once under the lifecycle locks.
+/// An invalid record is set aside and replaced even if the edit is empty.
 fn prepare_prompts(
     resolved: &ResolvedLaunch,
-    identity: &RecordIdentity,
     binding_id: &str,
-    prompt: &PromptReference,
-    answered: &[AnsweredQuestion],
-) -> Result<(Option<PreparedRecordWrite>, bool)> {
+    update: impl FnOnce(&mut LeadPrompts, usize) -> bool,
+) -> Result<(Option<PreparedRecordWrite>, Option<Diagnostic>)> {
+    let identity = &resolved.binding(binding_id);
     let path = identity.path(&resolved.root, "lead_prompts")?;
     let found = read_or_move_aside(&path, "lead_prompts", identity, None)?;
     let protocol = manifest()?;
@@ -2059,72 +2024,16 @@ fn prepare_prompts(
             protocol.record_schema,
         ),
     };
-    let moved = prompts.record_prompt(prompt);
-    let answered =
-        prompts.record_answers(prompt, answered, protocol.limits.lifecycle_pool_max_count);
-    if !(moved || answered || restarted) {
-        return Ok((None, restarted));
-    }
-    let value = serde_json::to_value(&prompts).map_err(AttentionError::record_json)?;
-    Ok((Some(PreparedRecordWrite::new(path, &value)?), restarted))
-}
-
-fn prepare_agy_guard_write(
-    resolved: &ResolvedLaunch,
-    identity: &RecordIdentity,
-    binding_id: &str,
-    prompt_to_heal: Option<&PromptReference>,
-    execution_end: Option<(&str, u64)>,
-    pooled_prompt: Option<&PromptReference>,
-    mark_history_lost: bool,
-) -> Result<(Option<PreparedRecordWrite>, bool)> {
-    let path = identity.path(&resolved.root, "lead_prompts")?;
-    let found = read_or_move_aside(&path, "lead_prompts", identity, None)?;
-    let protocol = manifest()?;
-    let restarted = matches!(found, Replacing::MovedAside);
-    let mut prompts = match found {
-        Replacing::Present(value) => {
-            serde_json::from_value(value).map_err(AttentionError::record_json)?
-        }
-        Replacing::Missing | Replacing::MovedAside => LeadPrompts::empty(
-            resolved.address.clone(),
-            &resolved.launch_id,
-            binding_id,
-            protocol.record_schema,
-        ),
+    let write = if update(&mut prompts, protocol.limits.lifecycle_pool_max_count) || restarted {
+        let value = serde_json::to_value(prompts).map_err(AttentionError::record_json)?;
+        Some(PreparedRecordWrite::new(path, &value)?)
+    } else {
+        None
     };
-    let mut changed = false;
-    if let Some(prompt) = prompt_to_heal {
-        if prompts.record_prompt(prompt) {
-            changed = true;
-        } else if let Some(latest) = &mut prompts.latest
-            && latest.turn_id.is_none()
-            && prompt.turn_id.is_some()
-            && latest.observation_id == prompt.observation_id
-            && latest.observed_mono_ns == prompt.observed_mono_ns
-        {
-            latest.turn_id = prompt.turn_id.clone();
-            changed = true;
-        }
-    } else if prompts.latest.is_none()
-        && let Some(prompt) = pooled_prompt
-        && prompts.record_prompt(prompt)
-    {
-        changed = true;
-    }
-    if let Some((turn_id, execution_num)) = execution_end
-        && prompts.record_agy_execution_end(turn_id, execution_num, pooled_prompt)
-    {
-        changed = true;
-    }
-    if mark_history_lost && prompts.mark_execution_history_lost() {
-        changed = true;
-    }
-    if !(changed || restarted) {
-        return Ok((None, restarted));
-    }
-    let value = serde_json::to_value(&prompts).map_err(AttentionError::record_json)?;
-    Ok((Some(PreparedRecordWrite::new(path, &value)?), restarted))
+    Ok((
+        write,
+        restarted.then(|| started_again_diagnostic("prompt_record")),
+    ))
 }
 
 /// What a hook reports when it moved an invalid record of `kind` aside:
@@ -2238,19 +2147,25 @@ fn plan_children_transitions(
     Ok(result)
 }
 
-fn apply_activity(
+/// An activity and its clear both change the current binding. A refused
+/// child update makes the hook partial without retracting the native change.
+fn commit_activity(
     resolved: &ResolvedLaunch,
     event: &ProviderEvent,
     observation: &str,
     written_at: &str,
-    parent_stop: bool,
+    binding_id: &str,
+    review_lock: Option<&Path>,
+    decide: impl FnOnce(&Value) -> Result<(CommitPlan<Mutation>, bool)>,
 ) -> Result<LifecycleResult> {
-    let binding_id = event_binding_id(event, &resolved.launch_id)?;
-    let identity = resolved.binding(&binding_id);
-    let activity_path = identity.path(&resolved.root, "activity")?;
+    let (launch, claim) = (resolved.launch_lock(), resolved.claim_lock());
+    let locks: &[&Path] = match review_lock {
+        Some(review) => &[&launch, &claim, review],
+        None => &[&launch, &claim],
+    };
     let (mutation, ()) = commit(
         &resolved.root,
-        &[&resolved.launch_lock(), &resolved.claim_lock()],
+        locks,
         "current_binding",
         &resolved.launch(),
         |pointer| {
@@ -2263,17 +2178,66 @@ fn apply_activity(
                 &resolved.address,
                 &resolved.launch_id,
             )?;
-            let Some(current_binding) = current.as_ref().filter(|record| {
-                record.get("binding_id").and_then(Value::as_str) == Some(binding_id.as_str())
-            }) else {
+            let Some(binding) = current
+                .as_ref()
+                .filter(|r| r["binding_id"].as_str() == Some(binding_id))
+            else {
+                let message = if event.action == ProviderAction::Clear {
+                    "clear event is not for the current binding"
+                } else {
+                    "activity event is not for the current binding"
+                };
                 return Ok(CommitPlan::reporting(Mutation::plain(
                     LifecycleResult::diagnosed(
                         Disposition::Ignored,
                         DiagnosticCode::ClaimStale,
-                        "activity event is not for the current binding",
+                        message,
                     ),
                 )));
             };
+            let (plan, refused) = decide(binding)?;
+            if refused && let Some(evidence) = &resolved.evidence {
+                evidence.borrow_mut().native_refused = true;
+            }
+            // Neither planning step writes the selection or releases the
+            // locks. Delivery rechecks it after the native writes.
+            let mut plan = append_observation(
+                resolved,
+                event,
+                observation,
+                written_at,
+                Some(binding),
+                plan,
+            );
+            let result = &mut plan.result.result;
+            if refused && accepted(result) {
+                result.disposition = Disposition::Partial;
+            }
+            Ok(plan)
+        },
+        |mutation| apply_observed_outputs(resolved, binding_id, mutation),
+    )?;
+    Ok(mutation.result)
+}
+
+fn apply_activity(
+    resolved: &ResolvedLaunch,
+    event: &ProviderEvent,
+    observation: &str,
+    written_at: &str,
+    parent_stop: bool,
+) -> Result<LifecycleResult> {
+    let binding_id = event_binding_id(event, &resolved.launch_id)?;
+    let identity = resolved.binding(&binding_id);
+    let activity_path = identity.path(&resolved.root, "activity")?;
+    commit_activity(
+        resolved,
+        event,
+        observation,
+        written_at,
+        &binding_id,
+        None,
+        |current_binding| {
             let existing = read_record(&activity_path, Some("activity"), &identity)?;
             let clear = read_record_at(&resolved.root, "activity_clear", &identity)?;
             let visible = activity_visible(
@@ -2283,33 +2247,16 @@ fn apply_activity(
                 clear.as_ref(),
                 written_at,
             );
-            // A native replay names an end of a turn whose end the pools hold
-            // (see `LifecycleSnapshot::repeats`), even when its hook receives a
-            // later local timestamp. Keep its stored decision and leave
-            // later activity and children untouched.
-            let replay = turn_end_draft(event).is_some_and(|draft| {
-                lifecycle_snapshot(&resolved.root, &identity).is_some_and(|snapshot| {
-                    snapshot.repeats_turn_end(
-                        draft,
-                        observation,
-                        latest_prompt(&resolved.root, &identity).as_ref(),
-                        agy_active_order(snapshot.provider, existing.as_ref(), clear.as_ref()),
-                    )
-                })
-            });
-            if replay {
-                let mut result = LifecycleResult::new(Disposition::Skipped);
-                result.event_id = existing
-                    .as_ref()
-                    .and_then(|activity| activity["event_id"].as_str())
-                    .map(str::to_owned);
-                return Ok(append_observation(
-                    resolved,
-                    event,
-                    observation,
-                    written_at,
-                    CommitPlan::reporting(Mutation::plain(result)),
-                ));
+            let history = turn_end_history(
+                &resolved.root,
+                &identity,
+                event,
+                observation,
+                existing.as_ref(),
+                clear.as_ref(),
+            );
+            if history == Some(TurnEndHistory::Replay) {
+                return Ok((replayed_end(existing.as_ref()), false));
             }
             // Checks ran without native locks. A decision from an older window
             // cannot suppress a call after a new prompt or permission request.
@@ -2442,34 +2389,18 @@ fn apply_activity(
                 result,
                 standing: activity,
                 written,
-            } = if let Some(draft) = turn_end_draft(event)
-                && ({
-                    let snapshot_read = read_lifecycle_snapshot(&resolved.root, &identity);
-                    let prompt_read = read_latest_prompt(&resolved.root, &identity);
-                    existing.as_ref().is_some_and(|a| {
-                        a["observed_mono_ns"]
-                            .as_str()
-                            .is_some_and(|order| order > observation)
-                    }) || has_newer_lead_observation(
-                        snapshot_read.as_ref(),
-                        prompt_read.as_reference(),
-                        observation,
-                    ) || agy_stop_superseded_by_ownership(
-                        event_provider(event)?,
-                        draft,
-                        snapshot_read.as_ref(),
-                        snapshot_read.is_unreadable(),
-                        &prompt_read,
-                    ) || covered_by_clear(observation, clear.as_ref())
-                        || {
-                            let end = read_record_at(&resolved.root, "binding_end", &identity)?;
-                            let ended = end
-                                .as_ref()
-                                .is_some_and(|end| ends_binding(end, current_binding));
-                            loaded_end = Some(end);
-                            ended
-                        }
-                }) {
+            } = if let Some(history) = history
+                && (history.superseded_by(existing.as_ref(), observation)
+                    || covered_by_clear(observation, clear.as_ref())
+                    || {
+                        let end = read_record_at(&resolved.root, "binding_end", &identity)?;
+                        let ended = end
+                            .as_ref()
+                            .is_some_and(|end| ends_binding(end, current_binding));
+                        loaded_end = Some(end);
+                        ended
+                    })
+            {
                 ActivityOutcome {
                     result: turn_end_superseded(),
                     standing: existing,
@@ -2624,30 +2555,15 @@ fn apply_activity(
             if let Some(diagnostic) = diagnostic {
                 report_instead(&mut result.diagnostic, diagnostic);
             }
-            if refused && let Some(evidence) = &resolved.evidence {
-                evidence.borrow_mut().native_refused = true;
-            }
-            let mut plan = append_observation(
-                resolved,
-                event,
-                observation,
-                written_at,
+            Ok((
                 CommitPlan {
                     replacements,
                     ..CommitPlan::reporting(Mutation::plain(result))
                 },
-            );
-            // Partial only after the observation is planned, so the activity
-            // itself still counts as written.
-            let result = &mut plan.result.result;
-            if refused && accepted(result) {
-                result.disposition = Disposition::Partial;
-            }
-            Ok(plan)
+                refused,
+            ))
         },
-        |mutation| apply_observed_outputs(resolved, &binding_id, mutation),
-    )?;
-    Ok(mutation.result)
+    )
 }
 
 /// Plans a child-set change that an activity carries, adding its
@@ -3423,6 +3339,7 @@ fn apply_child(
                 event,
                 observation,
                 written_at,
+                None,
                 CommitPlan {
                     replacements,
                     ..CommitPlan::reporting(Mutation::plain(result))
@@ -3536,13 +3453,7 @@ fn apply_review_event(
             if let Some(lapsed) = resolved.lapsed(claim.as_ref()) {
                 return Ok(CommitPlan::reporting(Mutation::plain(lapsed)));
             }
-            let pointer = read_record_at(&resolved.root, "current_binding", &resolved.launch())?;
-            let current = read_current(
-                &resolved.root,
-                pointer,
-                &resolved.address,
-                &resolved.launch_id,
-            )?;
+            let current = resolved.selected_binding()?;
             if current
                 .as_ref()
                 .and_then(|record| record.get("binding_id"))
@@ -3627,59 +3538,16 @@ fn apply_clear_event(
             RecordIdentity::review(&resolved.address, &owner_key).path(&resolved.root, "review")
         })
         .transpose()?;
-    let decide = |pointer: Option<Value>| {
-        let ignored = |message| {
-            Ok(CommitPlan::reporting(Mutation::plain(
-                LifecycleResult::diagnosed(
-                    Disposition::Ignored,
-                    DiagnosticCode::ClaimStale,
-                    message,
-                ),
-            )))
-        };
-        let claim = read_claim(&resolved.root, &resolved.address)?;
-        if let Some(lapsed) = resolved.lapsed(claim.as_ref()) {
-            return Ok(CommitPlan::reporting(Mutation::plain(lapsed)));
-        }
-        let current = read_current(
-            &resolved.root,
-            pointer,
-            &resolved.address,
-            &resolved.launch_id,
-        )?;
-        let Some(current_binding) = current.as_ref().filter(|record| {
-            record.get("binding_id").and_then(Value::as_str) == Some(binding_id.as_str())
-        }) else {
-            return ignored("clear event is not for the current binding");
-        };
+    let decide = |current_binding: &Value| {
         let mut loaded_end: Option<Option<Value>> = None;
-        if let Some(draft) = turn_end_draft(event) {
-            let identity = resolved.binding(&binding_id);
-            let snapshot_read = read_lifecycle_snapshot(&resolved.root, &identity);
-            let mut prompt_loaded: Option<PromptRecordRead> = None;
-            // A replayed turn-ending clear (such as a repeated USER_CANCELED
-            // Stop or Codex Interrupt) must not write a fresh clear watermark
-            // over a newer turn's activity.
-            if let Some(snapshot) = snapshot_read.as_ref() {
-                let prompt = prompt_loaded
-                    .get_or_insert_with(|| read_latest_prompt(&resolved.root, &identity))
-                    .as_reference();
-                if snapshot.repeats_turn_end(draft, observation, prompt, None) {
-                    let existing_clear =
-                        read_record_at(&resolved.root, "activity_clear", &identity)?;
-                    let mut result = LifecycleResult::new(Disposition::Skipped);
-                    result.event_id = existing_clear
-                        .as_ref()
-                        .and_then(|record| record["event_id"].as_str())
-                        .map(str::to_owned);
-                    return Ok(append_observation(
-                        resolved,
-                        event,
-                        observation,
-                        written_at,
-                        CommitPlan::reporting(Mutation::plain(result)),
-                    ));
-                }
+        let identity = resolved.binding(&binding_id);
+        if let Some(history) =
+            turn_end_history(&resolved.root, &identity, event, observation, None, None)
+        {
+            // A replayed interrupt must not clear the next turn's activity.
+            if history == TurnEndHistory::Replay {
+                let clear = read_record_at(&resolved.root, "activity_clear", &identity)?;
+                return Ok((replayed_end(clear.as_ref()), false));
             }
             let activity = read_record_at(&resolved.root, "activity", &identity)?;
             let end = read_record_at(&resolved.root, "binding_end", &identity)?;
@@ -3687,35 +3555,9 @@ fn apply_clear_event(
                 .as_ref()
                 .is_some_and(|end| ends_binding(end, current_binding));
             loaded_end = Some(end);
-            let prompt_read =
-                prompt_loaded.get_or_insert_with(|| read_latest_prompt(&resolved.root, &identity));
-            if activity.as_ref().is_some_and(|a| {
-                a["observed_mono_ns"]
-                    .as_str()
-                    .is_some_and(|order| order > observation)
-            }) || ended
-                || has_newer_lead_observation(
-                    snapshot_read.as_ref(),
-                    prompt_read.as_reference(),
-                    observation,
-                )
-                || agy_stop_superseded_by_ownership(
-                    event_provider(event)?,
-                    draft,
-                    snapshot_read.as_ref(),
-                    snapshot_read.is_unreadable(),
-                    prompt_read,
-                )
-            {
-                return Ok(append_observation(
-                    resolved,
-                    event,
-                    observation,
-                    written_at,
-                    CommitPlan::reporting(Mutation::plain(LifecycleResult::new(
-                        Disposition::Ignored,
-                    ))),
-                ));
+            if ended || history.superseded_by(activity.as_ref(), observation) {
+                let ignored = LifecycleResult::new(Disposition::Ignored);
+                return Ok((CommitPlan::reporting(Mutation::plain(ignored)), false));
             }
         }
         let (mut result, replacement) = activity_clear_plan(
@@ -3753,9 +3595,6 @@ fn apply_clear_event(
                 Err(diagnostic) => {
                     refused = true;
                     report_instead(&mut result.diagnostic, diagnostic);
-                    if let Some(evidence) = &resolved.evidence {
-                        evidence.borrow_mut().native_refused = true;
-                    }
                 }
             }
         }
@@ -3768,39 +3607,27 @@ fn apply_clear_event(
             }
             removals.push(review_path.clone());
         }
-        let mut plan = append_observation(
-            resolved,
-            event,
-            observation,
-            written_at,
+        Ok((
             CommitPlan {
                 replacements,
                 removals,
                 ..CommitPlan::reporting(Mutation::plain(result))
             },
-        );
-        if refused && accepted(&plan.result.result) {
-            plan.result.result.disposition = Disposition::Partial;
-        }
-        Ok(plan)
+            refused,
+        ))
     };
-    let after_apply = |mutation: &Mutation| apply_observed_outputs(resolved, &binding_id, mutation);
-    let (launch_lock, claim_lock) = (resolved.launch_lock(), resolved.claim_lock());
-    let review_lock = review_lock(&resolved.root, &resolved.address, &owner_key);
-    let locks: &[&Path] = if review_path.is_some() {
-        &[&launch_lock, &claim_lock, &review_lock]
-    } else {
-        &[&launch_lock, &claim_lock]
-    };
-    let (mutation, ()) = commit(
-        &resolved.root,
-        locks,
-        "current_binding",
-        &resolved.launch(),
+    let review_lock = review_path
+        .as_ref()
+        .map(|_| review_lock(&resolved.root, &resolved.address, &owner_key));
+    commit_activity(
+        resolved,
+        event,
+        observation,
+        written_at,
+        &binding_id,
+        review_lock.as_deref(),
         decide,
-        after_apply,
-    )?;
-    Ok(mutation.result)
+    )
 }
 
 pub fn prompt_return(env: &BTreeMap<String, String>, observation: &str) -> Result<LifecycleResult> {
@@ -4547,6 +4374,7 @@ pub(crate) fn record_codex_turn_failure(
                     event,
                     &after_turn,
                     &written_at,
+                    None,
                     CommitPlan::reporting(Mutation::plain(turn_end_superseded())),
                 ));
             }
@@ -4594,6 +4422,7 @@ pub(crate) fn record_codex_turn_failure(
                 event,
                 &end_observation,
                 &written_at,
+                None,
                 CommitPlan {
                     replacements: written
                         .map(|record| Replacement::always(activity_path.clone(), record))
@@ -4883,10 +4712,58 @@ fn effective_agy_prompt(
     }
 }
 
+#[derive(Default)]
 struct AgyGuardRecovery {
     prompt_to_heal: Option<PromptReference>,
     execution_end: Option<(String, u64)>,
     pooled_prompt: Option<PromptReference>,
+}
+
+impl AgyGuardRecovery {
+    fn prepare(
+        self,
+        resolved: &ResolvedLaunch,
+        binding_id: &str,
+        mark_history_lost: bool,
+    ) -> Result<(Option<PreparedRecordWrite>, Option<Diagnostic>)> {
+        prepare_prompts(resolved, binding_id, |prompts, _| {
+            let pooled = self.pooled_prompt.as_ref();
+            let mut changed = false;
+            if let Some(prompt) = &self.prompt_to_heal {
+                if prompts.record_prompt(prompt) {
+                    changed = true;
+                } else if let Some(latest) = &mut prompts.latest
+                    && latest.turn_id.is_none()
+                    && prompt.turn_id.is_some()
+                    && latest.observation_id == prompt.observation_id
+                    && latest.observed_mono_ns == prompt.observed_mono_ns
+                {
+                    latest.turn_id.clone_from(&prompt.turn_id);
+                    changed = true;
+                }
+            } else if prompts.latest.is_none()
+                && let Some(prompt) = pooled
+            {
+                changed = prompts.record_prompt(prompt);
+            }
+            if let Some((id, num)) = &self.execution_end {
+                changed |= prompts.record_agy_execution_end(id, *num, pooled);
+            }
+            if mark_history_lost {
+                changed |= prompts.mark_execution_history_lost();
+            }
+            changed
+        })
+    }
+}
+
+fn agy_pooled_prompt(snapshot: &LifecycleSnapshot) -> Option<PromptReference> {
+    latest(
+        snapshot
+            .lead_observations()
+            .filter(|item| item.is_lead_prompt()),
+    )
+    .map(|item| PromptReference::of_for(Provider::Agy, item))
 }
 
 fn pending_agy_guard_recovery(
@@ -4908,16 +4785,10 @@ fn pending_agy_guard_recovery(
     if prompt_to_heal.is_none() && execution_end.is_none() {
         return None;
     }
-    let pooled_prompt = latest(
-        snapshot
-            .lead_observations()
-            .filter(|item| item.is_lead_prompt()),
-    )
-    .map(|item| PromptReference::of_for(Provider::Agy, item));
     Some(AgyGuardRecovery {
         prompt_to_heal,
         execution_end,
-        pooled_prompt,
+        pooled_prompt: agy_pooled_prompt(snapshot),
     })
 }
 
@@ -5264,6 +5135,7 @@ pub(crate) fn record_prompt_turn_interrupt(
                 event,
                 &observation,
                 &written_at,
+                None,
                 CommitPlan {
                     replacements: clear.into_iter().collect(),
                     ..CommitPlan::reporting(Mutation::plain(result))
