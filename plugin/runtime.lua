@@ -126,6 +126,7 @@ return function()
       { name = "binding_id", public = true },
       { name = "provider_session_id", public = true },
       { name = "transcript_path", public = true },
+      { name = "config_dir", public = true },
       { name = "address", public = true, nested = true },
       { name = "launch_id", public = true },
       { name = "marker_id", public = true },

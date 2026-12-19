@@ -27,6 +27,7 @@ Use the full pane object. A server pane ID alone is not globally unique across m
 | `subagents`, `subagents_uncertain` | How many of the pane's sub-agents are running, and whether that count could not be read; `subagents` is 0 when it could not |
 | `provider`, `binding_id`, `binding_phase` | Validated provider binding; a quiet binding can still identify its provider |
 | `provider_session_id`, `transcript_path` | The binding's provider session id and session file ([what that is](#discover-bindings-for-an-existing-socket)), also after the binding ended; nil when the plugin has no binding record for the pane |
+| `config_dir` | The profile folder the binding's agent ran under, from its `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `PI_CODING_AGENT_DIR`; `""` when it ran under none, so under its default profile. It names the account where the session file cannot: Codex accounts can share one sessions folder, and a session resumed under another account keeps writing the file it began in. Also after the binding ended; nil when the plugin has no binding record for the pane. Attention 1.20.0 and earlier omit it |
 | `address`, `launch_id`, `marker_id` | Full realm/incarnation/pane address, launch, and the scalar pane id `pane_marker_id` returns; for a pane read from another machine through `remote_domains`, the pane id there |
 | `pane_presence`, `reader_confidence`, `binding_health` | Read assessment; preserve uncertainty instead of treating it as absence |
 | `lifecycle` | Optional bounded observations, derived request evidence and the lead's latest prompt |

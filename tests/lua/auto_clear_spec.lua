@@ -6082,6 +6082,8 @@ test("get_attention_view returns cached provider facts without exposing the cach
   assert(view.provider_session_id == binding.provider_session_id
       and view.transcript_path == binding.transcript_path,
     "the view must name the binding's provider session and its session file")
+  assert(binding.config_dir and view.config_dir == binding.config_dir,
+    "the view must name the profile folder the binding's agent ran under")
   assert(view.binding_phase == "ended" and view.type == "notify"
       and view.subagents == 0 and view.subagents_uncertain == false and view.review == true
       and view.reader_confidence == "confirmed",
@@ -6780,7 +6782,8 @@ test("GUI callback preserves binding targets through unavailable reads and repla
   local count=#messages;write_json_path(launch.."/current-binding.json",pointer);instance.poll(window,options)
   assert(#messages==count+2 and messages[count+1].kind=="scope_lost" and messages[count+2].kind=="initial")
   assert(messages[count+2].scope.target.binding_id==pointer.binding_id and messages[count+2].view.provider==nil
-    and messages[count+2].view.provider_session_id==nil and messages[count+2].view.transcript_path==nil,"new unreadable binding cannot inherit old facts")
+    and messages[count+2].view.provider_session_id==nil and messages[count+2].view.transcript_path==nil
+    and messages[count+2].view.config_dir==nil,"new unreadable binding cannot inherit old facts")
   os.remove(launch.."/current-binding.json");instance.poll(window,options)
   assert(messages[#messages].kind=="initial" and messages[#messages].scope.target.kind=="launch")
   pointer.binding_id=samples.binding.binding_id;write_json_path(launch.."/current-binding.json",pointer);instance.poll(window,options)
@@ -6790,6 +6793,10 @@ test("GUI callback preserves binding targets through unavailable reads and repla
   assert(messages[#messages].kind=="updated" and messages[#messages].view.binding_phase=="ended")
   assert(messages[#messages].view.provider_session_id==samples.binding.provider_session_id
     and messages[#messages].view.transcript_path==samples.binding.transcript_path,"an ended binding's delivered view still names its session file")
+  assert(messages[#messages].view.config_dir==samples.binding.config_dir,"an ended binding's delivered view still names its profile folder")
+  local binding_path=launch.."/bindings/"..pointer.binding_id.."/binding.json"
+  local unnamed=read_json_fixture(binding_path);unnamed.config_dir=nil;write_json_path(binding_path,unnamed);instance.poll(window,options)
+  assert(messages[#messages].view.config_dir=="","a binding whose agent ran under no profile folder names an empty one")
   local unclaimed=window_double({window_id=13020,tabs={{13020}},focused=false})
   instance.poll(unclaimed,options);assert(messages[#messages].kind=="scope_lost")
   count=#messages;instance.poll(unclaimed,options);assert(#messages==count,"an unclaimed pane cannot fabricate a scope")

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`get_attention_view` gives the binding's profile folder.** The view now carries `config_dir`: the `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `PI_CODING_AGENT_DIR` the binding's agent ran under, `""` when it ran under none, and nil when the plugin has no binding record for the pane. A reader that names a pane's account from `transcript_path` names the wrong one for a Codex session resumed under another account, which keeps writing the session file it began in. The binding record already held the folder, so no record or schema changes. A pane read from another machine through `remote_domains` gets the field once that machine's `attention` has it.
+
 ## 1.20.0 — 2026-12-17
 
 ### Added

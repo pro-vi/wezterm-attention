@@ -898,6 +898,9 @@ return function(context)
       provider = binding and binding.provider or nil,
       provider_session_id = binding and binding.provider_session_id or nil,
       transcript_path = binding and binding.transcript_path or nil,
+      -- The profile folder the binding's agent ran under, "" when it ran
+      -- under none; a session file can sit in another profile's folder.
+      config_dir = binding and (binding.config_dir or "") or nil,
       event_id = activity and activity.event_id or nil,
       lifecycle = lifecycle,
       type = effective_type,
