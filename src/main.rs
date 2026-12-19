@@ -829,7 +829,8 @@ fn run(cli: &Cli, name: &'static str) -> Result<ExitCode, AttentionError> {
         }) => run_hooks_publish(args, name, &environment),
         Some(Command::Hooks {
             command: Some(HookCommand::Event(args)),
-        }) => run_hooks_event(args, name, &environment),
+        }) => Ok(run_hooks_event(args, name, &environment)
+            .unwrap_or_else(|error| emit_hook_error(&error, args.debug, args.strict, name))),
         Some(Command::Hooks {
             command: Some(HookCommand::FollowTurn(args)),
         }) => run_hooks_follow_turn(args, &environment),
@@ -1006,14 +1007,11 @@ fn run_hooks_event(
         wezterm_attention::hold_check::DEFAULT_BUDGET,
         std::time::Duration::from_millis,
     );
-    let line_checks = match wezterm_attention::hold_check::validate_checks(
+    let line_checks = wezterm_attention::hold_check::validate_checks(
         &args.hold_check,
         &args.quiet_check,
         check_budget,
-    ) {
-        Ok(registrations) => registrations,
-        Err(error) => return Ok(emit_hook_error(&error, args.debug, args.strict, name)),
-    };
+    )?;
     // A root that cannot be resolved fails the event below.
     let check_file = wezterm_attention::records::state_root(environment)
         .map_or(wezterm_attention::check_file::Read::Absent, |root| {
@@ -1030,48 +1028,26 @@ fn run_hooks_event(
         &args.provider,
         &args.event,
     );
-    let consumer_timeout = match wezterm_attention::consumer::validate_consumers(
-        &args.consumer,
-        args.consumer_timeout_ms,
-    ) {
-        Ok(timeout) => timeout,
-        Err(error) => {
-            return Ok(emit_hook_error(&error, args.debug, args.strict, name));
-        }
-    };
-    let observation = match ports.clock.monotonic_ns20() {
-        Ok(observation) => observation,
-        Err(error) => {
-            return Ok(emit_hook_error(&error, args.debug, args.strict, name));
-        }
-    };
+    let consumer_timeout =
+        wezterm_attention::consumer::validate_consumers(&args.consumer, args.consumer_timeout_ms)?;
+    // The hook was observed before waiting for its payload on stdin.
+    let observation = ports.clock.monotonic_ns20()?;
     let mut stdin = std::io::stdin();
     if stdin.is_terminal() {
-        let error = AttentionError::usage("hooks event requires JSON on stdin");
-        return Ok(emit_hook_error(&error, args.debug, args.strict, name));
+        return Err(AttentionError::usage("hooks event requires JSON on stdin"));
     }
-    let maximum = match wezterm_attention::protocol::manifest() {
-        Ok(manifest) => manifest.limits.max_json_bytes,
-        Err(error) => {
-            return Ok(emit_hook_error(&error, args.debug, args.strict, name));
-        }
-    };
-    let Ok(bytes) = read_bounded(&mut stdin, maximum) else {
-        let error = AttentionError::usage("hooks event could not read stdin");
-        return Ok(emit_hook_error(&error, args.debug, args.strict, name));
-    };
-    let payload: serde_json::Value = if bytes.is_empty() || bytes.len() > maximum {
-        let error = AttentionError::usage("hooks event received empty or oversized stdin");
-        return Ok(emit_hook_error(&error, args.debug, args.strict, name));
-    } else {
-        match serde_json::from_slice(&bytes) {
-            Ok(payload) => payload,
-            Err(_) => {
-                let error = AttentionError::usage("hooks event received invalid JSON");
-                return Ok(emit_hook_error(&error, args.debug, args.strict, name));
-            }
-        }
-    };
+    let maximum = wezterm_attention::protocol::manifest()?
+        .limits
+        .max_json_bytes;
+    let bytes = read_bounded(&mut stdin, maximum)
+        .map_err(|_| AttentionError::usage("hooks event could not read stdin"))?;
+    if bytes.is_empty() || bytes.len() > maximum {
+        return Err(AttentionError::usage(
+            "hooks event received empty or oversized stdin",
+        ));
+    }
+    let payload = serde_json::from_slice(&bytes)
+        .map_err(|_| AttentionError::usage("hooks event received invalid JSON"))?;
     let event = wezterm_attention::providers::parse_provider_event(
         &args.provider,
         &args.event,
@@ -1114,31 +1090,30 @@ fn run_hooks_event(
             &ports,
             &request,
         );
-        let reply = wezterm_attention::providers::reply_content_for_outcome(
-            &event,
-            &payload,
-            args.include_reply,
-            &outcome,
-        );
-        let prompt =
-            wezterm_attention::providers::prompt_content(&event, &payload, args.include_prompt);
-        let delivery = delivery_bytes(&outcome, reply, prompt);
-        #[expect(
-            clippy::expect_used,
-            reason = "`validate_consumers` returned above, and it gives a timeout whenever there is a consumer"
-        )]
-        let consumers = args
-            .consumer
-            .iter()
-            .map(|executable| match &delivery {
-                Ok(bytes) => dispatch(
-                    executable,
-                    bytes,
-                    consumer_timeout.expect("validated consumer timeout"),
-                ),
-                Err(reason) => not_dispatched(executable, *reason),
-            })
-            .collect::<Vec<_>>();
+        // A check can run without a consumer. Only a consumer needs a
+        // delivery envelope or the transcript lookup for a missing reply.
+        let consumers = if let Some(timeout) = consumer_timeout
+            && !args.consumer.is_empty()
+        {
+            let reply = wezterm_attention::providers::reply_content_for_outcome(
+                &event,
+                &payload,
+                args.include_reply,
+                &outcome,
+            );
+            let prompt =
+                wezterm_attention::providers::prompt_content(&event, &payload, args.include_prompt);
+            let delivery = delivery_bytes(&outcome, reply, prompt);
+            args.consumer
+                .iter()
+                .map(|executable| match &delivery {
+                    Ok(bytes) => dispatch(executable, bytes, timeout),
+                    Err(reason) => not_dispatched(executable, *reason),
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         // An event skipped on purpose admits no scope, so it owes its
         // consumers no delivery.
         let skipped_on_purpose = event.skip_reason.is_some();
@@ -1179,17 +1154,12 @@ fn run_hooks_event(
             ExitCode::SUCCESS
         });
     }
-    let result = match wezterm_attention::lifecycle::apply_provider_event(
+    let result = wezterm_attention::lifecycle::apply_provider_event(
         &event,
         environment,
         &observation,
         &ports,
-    ) {
-        Ok(result) => result,
-        Err(error) => {
-            return Ok(emit_hook_error(&error, args.debug, args.strict, name));
-        }
-    };
+    )?;
     let failed = matches!(
         result.disposition,
         Disposition::Ignored | Disposition::Conflict | Disposition::Partial
