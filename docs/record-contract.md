@@ -270,10 +270,11 @@ The same follower can replace a lead `PermissionRequest`'s `notify` with `thinki
 a [permission wait followed by work](accepted-limitations.md#a-claude-permission-wait-can-fall-between-polls)
 while the same prompt and notification stand. A matching permission notice or successful tool
 result can accompany that request. A different request, denial, failed or interrupted tool,
-turn end, activity clear or waiting child prevents the update. A Claude notification with no
-observation gets a new activity id when it replaces such a permission request, so the follower
-cannot take it back. The new `thinking` is ordered just after the `notify`, leaving later hooks
-in order. It writes no answer, acknowledgement or lifecycle observation.
+turn end, activity clear or waiting child prevents the update. When a notification with no
+observation replaces a lead permission request, it gets a new activity id so the follower
+leaves it alone. A `notify` held by a child keeps its id and timestamp so the lead's next tool
+call cannot hide it. The follower orders `thinking` just after the `notify`, before any later
+hooks. It writes no answer, acknowledgement or lifecycle observation.
 
 An `agy` turn the user stops with Esc (or `SIGINT` in print mode) runs no `Stop` hook as of `agy`
 1.5.16. On macOS, where its lead `PreInvocation(invocationNum: 0)` prompt hook proved its host,

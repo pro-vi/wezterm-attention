@@ -5030,7 +5030,10 @@ pub(crate) fn record_prompt_turn_interrupt(
 /// denial, failed tool or turn end. A notice about the prompt and a successful
 /// result can arrive before the follower sees work resume.
 fn claude_permission(root: &Path, identity: &RecordIdentity, activity: &Value) -> bool {
-    if activity["type"] != "notify" || activity["source"] != "claude" {
+    if activity["type"] != "notify"
+        || activity["source"] != "claude"
+        || read_child_set(root, identity, |set, end| set.waits_since(end, "")) != Some(false)
+    {
         return false;
     }
     let Some(snapshot) = lifecycle_snapshot(root, identity) else {
@@ -5118,17 +5121,23 @@ pub(crate) fn resume_claude_permission(
         &identity,
         |binding| {
             let mut plan = CommitPlan::reporting(());
-            if follower_refusal(&resolved, &binding_id, host, ports).is_some()
-                || !binding.is_some_and(|record| {
-                    record["provider"] == "claude"
-                        && record["provider_session_id"] == request.session_id
-                        && record["observed_mono_ns"]
-                            .as_str()
-                            .is_some_and(|start| start < turn.observed_mono_ns)
-                })
+            let Some(binding) = binding else {
+                return Ok(plan);
+            };
+            // A damaged end record cannot establish that this session is still open.
+            let state = BindingState::read(&FileRecords, root, address, launch_id, &binding_id);
+            if !state.current(launch_id, &binding_id)
+                || state
+                    .end
+                    .into_result()?
+                    .is_some_and(|end| ends_binding(&end, &binding))
+                || binding["provider"] != "claude"
+                || binding["provider_session_id"] != request.session_id
+                || binding["observed_mono_ns"]
+                    .as_str()
+                    .is_none_or(|start| start >= turn.observed_mono_ns)
+                || owner_state(host, ports.processes) != OwnerState::Alive
                 || !latest_prompt_is(root, address, launch_id, &binding_id, turn)
-                || known_child_wait(&resolved, &binding_id, |set, end| set.waits_since(end, ""))
-                    != Some(false)
             {
                 return Ok(plan);
             }

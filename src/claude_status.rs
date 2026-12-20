@@ -59,7 +59,7 @@ pub fn config_directory(config_dir: Option<&str>, home: Option<&str>) -> Option<
 pub enum Reading {
     /// A turn is working.
     Working { updated_at: u64 },
-    /// Still in the turn. Only a known permission prompt can resume a notify.
+    /// An open dialog still counts as work for Esc, even when its purpose is unknown.
     Waiting { updated_at: u64, permission: bool },
     /// No turn is working: the process waits for the next prompt.
     Ended {

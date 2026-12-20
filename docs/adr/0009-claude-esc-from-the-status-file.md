@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-15
+- **Amended:** 2026-12-19 — the follower also detects a return to work after a lead permission wait
 
 ## Context
 
@@ -30,10 +31,14 @@ rollout by a follower process the prompt hook starts.
 - **The Claude prompt hook starts a follower for its prompt** when the hook
   proved its host, since the file is named by that process. The follower
   records a lead `user_interrupt` with `source_event` `session_status` and
-  clears the activity, through `record_claude_turn_interrupt` under the launch
+  clears the activity, through `record_prompt_turn_interrupt` under the launch
   and claim locks, only after it read the turn working and then a newer reading
   of no turn, and only while the prompt is the lead's latest and the lead's
   last record after it is not a turn end.
+- **A return to work changes only the activity.** The same follower can
+  replace the lead's notification when it observes the
+  [return to work after a permission wait](../accepted-limitations.md#a-claude-permission-wait-can-fall-between-polls).
+  This transition gives no decision or tool result to record.
 - **Doubt writes nothing.** A file the reader does not understand, or that is
   not this session's and process's, ends in today's behaviour, never in a
   record. `attention doctor`'s `claude_status` probe reports such a file with
@@ -73,16 +78,17 @@ Negative:
 
 ## Revisit Triggers
 
-- Claude Code gains a hook for a turn the user stopped: record from it and
-  drop the Claude follower.
+- If Claude Code gains a hook for a turn the user stopped, record from it.
+  Retire the follower only when hooks also cover the end of a permission wait.
 - `attention doctor` reports `claude_status` findings after a Claude Code
   update.
 - Claude Code documents the status file, or stops writing it.
 
 ## References
 
-- `src/claude_status.rs`, `src/turn_follower.rs`, `record_claude_turn_interrupt`
-  in `src/lifecycle.rs`, `claude_status_probe` in `src/maintenance.rs`
+- `src/claude_status.rs`, `src/turn_follower.rs`, `record_prompt_turn_interrupt`
+  and `resume_claude_permission` in `src/lifecycle.rs`, `claude_status_probe`
+  in `src/maintenance.rs`
 - [Accepted limitations: A Claude turn stopped with Esc is recorded only from its status file](../accepted-limitations.md#a-claude-turn-stopped-with-esc-is-recorded-only-from-its-status-file)
 - `tests/rust/lifecycle_spec/claude_esc_turn_end.rs`,
   `tests/rust/lifecycle_spec/claude_status.rs`, `tests/python/claude_esc_probe.py`

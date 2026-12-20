@@ -372,6 +372,28 @@ fn a_permission_wait_cannot_replace_another_notification_or_a_failure() {
 }
 
 #[test]
+fn a_permission_wait_shared_with_a_child_still_holds_after_an_untracked_notice() {
+    let (setup, _) = prompted();
+    permission_request(&setup);
+    hook(
+        &setup,
+        "PermissionRequest",
+        json!({"tool_name":"Bash","agent_id":"child","agent_type":"Explore"}),
+        "00000000000000000500",
+    );
+    hook(
+        &setup,
+        "Notification",
+        json!({"notification_type":"auth_success"}),
+        "00000000000000000600",
+    );
+    let call = event("claude", "PreToolUse", SESSION, json!({"tool_name":"Bash"}));
+    let result = apply_named(&setup, &call, "00000000000000000700");
+    assert_eq!(shown_activity(&setup).as_deref(), Some("notify"));
+    assert_eq!(result.disposition, "ignored");
+}
+
+#[test]
 fn a_permission_wait_can_end_after_a_notice_or_a_successful_tool_result() {
     for (name, payload) in [
         (
@@ -437,6 +459,11 @@ fn a_permission_wait_needs_the_leads_current_uncleared_request() {
     let resumed = apply_named(&setup, &start, "00000000000000000500");
     assert_eq!(resumed.disposition, "confirmed");
     assert_no_resume(&setup, &request, "session resumed");
+
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    fs::write(setup.binding_dir("claude", SESSION).join("end.json"), b"{").unwrap();
+    assert_no_resume(&setup, &request, "unreadable binding end");
 }
 
 #[test]
