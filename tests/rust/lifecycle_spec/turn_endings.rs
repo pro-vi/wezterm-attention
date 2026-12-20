@@ -87,6 +87,91 @@ fn an_interrupted_codex_turn_clears_its_activity_and_keeps_its_observation() {
     );
 }
 
+// A nonblocking writer can open a FIFO only once a reader is waiting. Send
+// the original bytes then, restoring the file first for any subsequent reads.
+fn turn_end_opens_history(provider: &str, invalid: Option<&str>) -> bool {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    let setup = prompted_session(provider, SESSION);
+    let dir = setup.binding_dir(provider, SESSION);
+    let (end, history) = match provider {
+        "claude" => (lead(provider, "Stop"), "lifecycle.json"),
+        "codex" => {
+            // Without a snapshot, an interrupt can rule out a replay
+            // without looking at prompts.
+            fs::remove_file(dir.join("lifecycle.json")).unwrap();
+            let interrupt = event(provider, "Interrupt", SESSION, json!({"turn_id":"turn-1"}));
+            (interrupt, "prompts.json")
+        }
+        _ => unreachable!(),
+    };
+    if let Some(name) = invalid {
+        fs::write(dir.join(name), br#"{"schema":99}"#).unwrap();
+    }
+    let path = dir.join(history);
+    let saved = dir.join("saved");
+    fs::rename(&path, &saved).unwrap();
+    let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+    let hook = thread::spawn(move || {
+        let result = apply_provider_event(&end, &setup.env, &mono(400), &setup.ports());
+        (setup, result) // Keep the directory alive until the observer is done.
+    });
+    let mut opened = false;
+    let mut writer = fs::OpenOptions::new();
+    writer.write(true).custom_flags(libc::O_NONBLOCK);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !hook.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{provider} hook stalled"
+        );
+        if !opened {
+            match writer.open(&path) {
+                Ok(mut pipe) => {
+                    assert!(pipe.metadata().unwrap().file_type().is_fifo());
+                    fs::rename(&saved, &path).unwrap();
+                    pipe.write_all(&fs::read(&path).unwrap()).unwrap();
+                    opened = true;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {}
+                Err(e) => panic!("opening {history}: {e}"),
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (_setup, result) = hook.join().unwrap();
+    if let Some(name) = invalid {
+        assert_eq!(
+            result.unwrap_err().diagnostic.code,
+            DiagnosticCode::FutureSchema,
+            "{name}"
+        );
+    } else {
+        assert_eq!(result.unwrap().disposition, "applied");
+    }
+    opened
+}
+
+#[test]
+fn a_stop_checks_activity_and_clear_before_opening_history() {
+    let invalid_records = [None, Some("activity.json"), Some("activity-clear.json")];
+    assert_eq!(
+        invalid_records.map(|bad| turn_end_opens_history("claude", bad)),
+        [true, false, false]
+    );
+}
+
+#[test]
+fn an_interrupt_without_a_snapshot_checks_activity_and_end_before_opening_prompts() {
+    let invalid_records = [None, Some("activity.json"), Some("end.json")];
+    assert_eq!(
+        invalid_records.map(|bad| turn_end_opens_history("codex", bad)),
+        [true, false, false]
+    );
+}
+
 // A sub-agent blocked on a permission prompt is waiting for the user just as
 // the lead would be. Codex has no Notification hook, so this is the only
 // signal that the tab needs attention.
