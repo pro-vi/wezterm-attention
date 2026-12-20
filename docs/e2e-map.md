@@ -19,6 +19,8 @@ process. The other checks call the library to control event times and writes.
 | Replace the binding during a check | `hold_check::binding_rotation_during_hold_check_cannot_follow_new_occupant` | The old hook has no admitted scope or confirmed end. |
 | Resume observation after eviction | `observe::retention_past_the_cursor_is_a_gap_not_the_survivors` | The reply reports a gap. |
 | Stop with unreadable history | `a_stop_cannot_quarantine_an_unreadable_history` | The hook reports a partial write and leaves the path intact. |
+| Claude Stop with a newer activity or clear schema | `turn_endings::a_stop_checks_activity_and_clear_before_opening_history` | The hook reports the schema error without opening the lifecycle history. |
+| Codex Interrupt without a snapshot and with a newer activity or end schema | `turn_endings::an_interrupt_without_a_snapshot_checks_activity_and_end_before_opening_prompts` | The hook reports the schema error without opening the prompt record. |
 
 Run `cargo test --lib failure_of_snapshot_write_reports_partial_state`
 to fail individual writes. A fresh Antigravity Stop must be on disk before
