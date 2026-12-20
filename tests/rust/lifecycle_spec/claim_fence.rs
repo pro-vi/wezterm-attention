@@ -3,8 +3,8 @@
 //! compared again there, and held until the last record is written.
 
 use super::self_claim::{
-    AGENT_LAUNCH, apply_as, delivered, every_action, install, launch_of, records, self_owned_claim,
-    start, stored_claim,
+    AGENT_LAUNCH, MARK_WRITERS, apply_as, binding_dir, claim_path, delivered, every_action,
+    launch_of, records, seeded_agent_claim, shell_claim_with_sessions, start, stored_claim,
 };
 use super::*;
 
@@ -12,79 +12,42 @@ use std::sync::mpsc;
 use wezterm_attention::lifecycle::apply_provider_event_with_outcome;
 use wezterm_attention::lifecycle::outcome::Persistence;
 
-/// A pane whose shell claim has bound a Codex and a Pi session "s", so every
-/// action has something to act on.
-fn bound() -> Setup {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event("codex", "SessionStart", "s", json!({"source":"startup"})),
-        "00000000000000000200",
-    );
-    setup.apply(
-        &event(
-            "pi",
-            "session_start",
-            "s",
-            json!({"start_source":"startup"}),
-        ),
-        "00000000000000000210",
-    );
-    setup
+fn codex_agent_session() -> (Setup, BTreeMap<String, String>) {
+    let setup = seeded_agent_claim();
+    let env = setup.agent_env();
+    apply_as(&setup, &env, &start("codex", "s"), "00000000000000000200");
+    (setup, env)
 }
 
-fn claim_lock(setup: &Setup) -> PathBuf {
-    let (address, _) = pane_address(&setup.env).expect("address");
-    pane_dir(&state_root(&setup.env).expect("state root"), &address).join(".claim.lock")
+fn shell_launch_env(setup: &Setup, launch: &str) -> BTreeMap<String, String> {
+    let mut env = setup.env.clone();
+    env.insert("WEZTERM_ATTENTION_LAUNCH_ID".into(), launch.into());
+    env
 }
 
 /// One writer an event or a mark can reach, run against a pane.
 type Writer = Box<dyn Fn(&Setup) -> wezterm_attention::protocol::Result<()> + Send + Sync>;
 
 /// Every writer an event or a mark can reach.
-fn every_writer() -> Vec<(String, Writer)> {
-    let mut writers: Vec<(String, Writer)> = every_action()
-        .into_iter()
-        .map(|event| {
-            let label = format!("{} {:?}", event.source_event, event.action);
-            let writer: Writer = Box::new(move |setup: &Setup| {
-                apply_provider_event(&event, &setup.env, "00000000000000000900", &setup.ports())
-                    .map(|_| ())
-            });
-            (label, writer)
-        })
-        .collect();
-    writers.push((
-        "mark activity".into(),
-        Box::new(|setup: &Setup| {
-            apply_mark_activity(
-                &setup.env,
-                "notify",
-                "tester",
-                None,
-                None,
-                None,
-                "00000000000000000900",
-                "00000000012345678900",
-            )
-            .map(|_| ())
-        }),
-    ));
-    writers.push((
-        "mark review".into(),
-        Box::new(|setup: &Setup| apply_mark_review(&setup.env, "tester").map(|_| ())),
-    ));
-    writers.push((
-        "mark clear".into(),
-        Box::new(|setup: &Setup| {
-            apply_mark_clear(&setup.env, "tester", "00000000000000000900").map(|_| ())
-        }),
-    ));
-    writers.push((
-        "prompt return".into(),
-        Box::new(|setup: &Setup| prompt_return(&setup.env, "00000000000000000900").map(|_| ())),
-    ));
-    writers
+fn every_writer() -> impl Iterator<Item = (String, Writer)> {
+    let events = every_action().into_iter().map(|event| {
+        let label = format!("{} {:?}", event.source_event, event.action);
+        let writer: Writer = Box::new(move |setup| {
+            apply_provider_event(&event, &setup.env, "00000000000000000900", &setup.ports())
+                .map(|_| ())
+        });
+        (label, writer)
+    });
+    let marks = MARK_WRITERS.into_iter().map(|(label, write)| {
+        let writer: Writer =
+            Box::new(move |setup| write(&setup.env, "00000000000000000900").map(|_| ()));
+        (label.into(), writer)
+    });
+    let prompt_writer: Writer =
+        Box::new(|setup| prompt_return(&setup.env, "00000000000000000900").map(|_| ()));
+    events
+        .chain(marks)
+        .chain(std::iter::once(("prompt return".into(), prompt_writer)))
 }
 
 #[test]
@@ -93,15 +56,13 @@ fn every_writer_waits_for_the_pane_claim_lock() {
     // wait, all at once, so the whole table costs one wait.
     let failures: Vec<String> = thread::scope(|scope| {
         let cases: Vec<_> = every_writer()
-            .into_iter()
             .map(|(label, writer)| {
                 scope.spawn(move || {
-                    let setup = bound();
+                    let setup = shell_claim_with_sessions();
                     let before = records(&setup);
-                    let outcome = with_lock(&claim_lock(&setup), Duration::from_secs(1), || {
-                        Ok(writer(&setup))
-                    })
-                    .expect("the test holds the claim lock");
+                    let lock = claim_path(&setup).with_file_name(".claim.lock");
+                    let outcome = with_lock(&lock, Duration::from_secs(1), || Ok(writer(&setup)))
+                        .expect("the test holds the claim lock");
                     match outcome {
                         Err(error) if error.diagnostic.code == DiagnosticCode::ProbeUnavailable => {
                             (records(&setup) != before)
@@ -155,10 +116,7 @@ fn resolve_then(
         let pending = scope.spawn(|| {
             let ports = RuntimePorts {
                 clock: &clock,
-                tty: &setup.tty,
-                panes: &setup.panes,
-                processes: &setup.processes,
-                followers: &setup.followers,
+                ..setup.ports()
             };
             apply_provider_event_with_outcome(event, env, "00000000000000000900", &ports)
         });
@@ -171,35 +129,29 @@ fn resolve_then(
 
 /// The records an event can write: everything but the claim and the realm
 /// and incarnation manifests a claim writes beside it.
-fn event_records(mut records: BTreeMap<PathBuf, String>) -> BTreeMap<PathBuf, String> {
-    records.retain(|path, _| {
+fn event_records(setup: &Setup) -> BTreeMap<PathBuf, String> {
+    let mut recorded = records(setup);
+    recorded.retain(|path, _| {
         path.file_name().is_none_or(|name| {
             !["claim.json", "realm.json", "incarnation.json"].contains(&name.to_str().unwrap_or(""))
         })
     });
-    records
+    recorded
 }
 
 #[test]
 fn a_claim_replaced_after_resolution_refuses_every_event_before_it_writes() {
     for event in every_action() {
-        let setup = bound();
-        let before = records(&setup);
-        let mut newer = setup.env.clone();
-        newer.insert(
-            "WEZTERM_ATTENTION_LAUNCH_ID".into(),
-            "00000000-0000-4000-8000-0000000009aa".into(),
-        );
+        let setup = shell_claim_with_sessions();
+        let before = event_records(&setup);
+        let newer = shell_launch_env(&setup, "00000000-0000-4000-8000-0000000009aa");
         let result = resolve_then(&setup, &setup.env, &event, || {
             let ports = RuntimePorts {
                 clock: &FixedClock {
                     monotonic: "00000000000000000500",
                     unix: "00000000012345678900",
                 },
-                tty: &setup.tty,
-                panes: &setup.panes,
-                processes: &setup.processes,
-                followers: &setup.followers,
+                ..setup.ports()
             };
             wezterm_attention::claim_launch(&newer, &ports).expect("newer claim");
         })
@@ -213,8 +165,8 @@ fn a_claim_replaced_after_resolution_refuses_every_event_before_it_writes() {
             "{label}"
         );
         assert_eq!(
-            event_records(records(&setup)),
-            event_records(before),
+            event_records(&setup),
+            before,
             "{label}: nothing is written, in the old launch or the new one"
         );
     }
@@ -222,16 +174,9 @@ fn a_claim_replaced_after_resolution_refuses_every_event_before_it_writes() {
 
 #[test]
 fn an_agent_s_claim_taken_over_after_resolution_refuses_its_event() {
-    let setup = Setup::new();
-    install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
-    let env = setup.agent_env();
-    apply_as(&setup, &env, &start("codex", "s"), "00000000000000000200");
-    let before = records(&setup);
-    let mut shell = setup.env.clone();
-    shell.insert(
-        "WEZTERM_ATTENTION_LAUNCH_ID".into(),
-        "00000000-0000-4000-8000-0000000009ab".into(),
-    );
+    let (setup, env) = codex_agent_session();
+    let before = event_records(&setup);
+    let shell = shell_launch_env(&setup, "00000000-0000-4000-8000-0000000009ab");
     let tool = event(
         "codex",
         "PreToolUse",
@@ -243,7 +188,7 @@ fn an_agent_s_claim_taken_over_after_resolution_refuses_its_event() {
     });
     let result = outcome.result.as_ref().expect("a refusal is a result");
     assert_eq!(result.disposition, "ignored", "{result:?}");
-    assert_eq!(event_records(records(&setup)), event_records(before));
+    assert_eq!(event_records(&setup), before);
     assert_ne!(outcome.persistence.lifecycle, Persistence::Confirmed);
     assert!(delivered(&outcome).is_none());
 }
@@ -261,22 +206,15 @@ fn an_agent_gone_after_its_event_resolved_keeps_no_lifecycle_fact_and_reaches_no
         ),
         ("Stop", json!({"stop_hook_active":false})),
     ] {
-        let setup = Setup::new();
-        install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
-        let env = setup.agent_env();
-        apply_as(&setup, &env, &start("codex", "s"), "00000000000000000200");
-        let before = records(&setup);
+        let (setup, env) = codex_agent_session();
+        let before = event_records(&setup);
         let hook = event("codex", name, "s", patch);
         let outcome = resolve_then(&setup, &env, &hook, || {
             setup.processes.set(AGENT_PID, ProcessRead::Gone);
         });
         let result = outcome.result.as_ref().expect("a refusal is a result");
         assert_eq!(result.disposition, "ignored", "{name}: {result:?}");
-        assert_eq!(
-            event_records(records(&setup)),
-            event_records(before),
-            "{name}: nothing is written"
-        );
+        assert_eq!(event_records(&setup), before, "{name}: nothing is written");
         assert_ne!(
             outcome.persistence.lifecycle,
             Persistence::Confirmed,
@@ -289,11 +227,13 @@ fn an_agent_gone_after_its_event_resolved_keeps_no_lifecycle_fact_and_reaches_no
 
 #[test]
 fn a_claim_change_waits_while_an_admitted_event_writes() {
-    let setup = Setup::new();
-    install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
-    let env = setup.agent_env();
-    apply_as(&setup, &env, &start("codex", "s"), "00000000000000000200");
+    let (setup, env) = codex_agent_session();
     let claim = stored_claim(&setup).expect("agent claim");
+    assert_eq!(
+        launch_of(&claim),
+        AGENT_LAUNCH,
+        "the agent keeps its launch"
+    );
     // Resolving reads the agent twice; the third reading is the one the event
     // takes under its locks, just before it writes.
     let (entered_tx, entered) = mpsc::channel();
@@ -312,11 +252,7 @@ fn a_claim_change_waits_while_an_admitted_event_writes() {
         }
         None
     }));
-    let mut shell = setup.env.clone();
-    shell.insert(
-        "WEZTERM_ATTENTION_LAUNCH_ID".into(),
-        "00000000-0000-4000-8000-0000000009ac".into(),
-    );
+    let shell = shell_launch_env(&setup, "00000000-0000-4000-8000-0000000009ac");
     let replaced = std::sync::atomic::AtomicBool::new(false);
     thread::scope(|scope| {
         let pending = scope.spawn(|| {
@@ -349,13 +285,7 @@ fn a_claim_change_waits_while_an_admitted_event_writes() {
             .expect("the claim changes afterwards");
     });
     *setup.processes.on_read.lock().unwrap() = None;
-    let binding = launch_dir(
-        &state_root(&setup.env).unwrap(),
-        &pane_address(&setup.env).unwrap().0,
-        &launch_of(&claim),
-    )
-    .join("bindings")
-    .join(binding_id("codex", "s", AGENT_LAUNCH));
+    let binding = binding_dir(&setup, "codex", "s", AGENT_LAUNCH);
     assert!(binding.join("activity.json").exists());
     assert_eq!(
         launch_of(&stored_claim(&setup).unwrap()),

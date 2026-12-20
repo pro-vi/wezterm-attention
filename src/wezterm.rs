@@ -65,10 +65,7 @@ pub fn parse_gui_window_ids(bytes: &[u8]) -> Result<BTreeSet<u64>> {
         window_id: u64,
     }
     let invalid = || {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "GUI inventory contains invalid pane or window identities",
-        )
+        AttentionError::invalid_record("GUI inventory contains invalid pane or window identities")
     };
     if bytes.len() > manifest()?.limits.max_json_bytes {
         return Err(invalid());
@@ -333,10 +330,7 @@ impl TurnFollowers for SpawnedFollowers {
             .and_then(|mut command| command.spawn())
             .map(drop)
             .map_err(|_| {
-                AttentionError::new(
-                    DiagnosticCode::ProbeUnavailable,
-                    "the turn follower could not be started",
-                )
+                AttentionError::probe_unavailable("the turn follower could not be started")
             })
     }
 }
@@ -1153,17 +1147,12 @@ pub fn wezterm_executable() -> Result<PathBuf> {
 
 pub fn parse_pane_rows(bytes: &[u8]) -> Result<Vec<PaneRow>> {
     if bytes.len() > manifest()?.limits.max_json_bytes {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "wezterm cli list exceeded its JSON bound",
         ));
     }
-    serde_json::from_slice::<Vec<PaneRow>>(bytes).map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "wezterm cli list returned malformed rows",
-        )
-    })
+    serde_json::from_slice::<Vec<PaneRow>>(bytes)
+        .map_err(|_| AttentionError::invalid_record("wezterm cli list returned malformed rows"))
 }
 
 impl PaneLister for WeztermPaneLister {
@@ -1715,8 +1704,7 @@ pub fn publication_bytes(address: &PaneAddress, launch_id: Option<&str>) -> Resu
             "launch_id": launch_id,
         });
         if parse_wire_value(&wire, manifest()?) != Verdict::Valid {
-            return Err(AttentionError::new(
-                DiagnosticCode::RecordInvalid,
+            return Err(AttentionError::invalid_record(
                 "outgoing publication does not match the wire manifest",
             ));
         }
@@ -1724,8 +1712,7 @@ pub fn publication_bytes(address: &PaneAddress, launch_id: Option<&str>) -> Resu
         bytes.extend(osc("WEZTERM_ATTENTION", &encoded));
     }
     if bytes.len() > 8192 {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "OSC publication exceeds its 8192-byte bound",
         ));
     }
@@ -1736,6 +1723,10 @@ pub fn tty_path_from_fd(fd: libc::c_int) -> Result<String> {
     ttyname(fd)
         .ok_or_else(|| AttentionError::new(DiagnosticCode::UnsafeTty, "descriptor is not a tty"))?
 }
+
+#[cfg(test)]
+#[path = "../tests/rust/support/pty.rs"]
+mod pty;
 
 #[cfg(test)]
 mod tests {
@@ -2332,19 +2323,7 @@ mod tests {
         );
         traced.wait().expect("reap the traced sleeper");
 
-        let (mut master, mut slave) = (0, 0);
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
+        let (master, slave) = super::pty::open_pty();
         let mut attached = sleeper_in_its_own_session(Some(slave), false);
         let pid = i32::try_from(attached.id()).expect("pid");
         let facts = agrees_with_proc_pidinfo(pid);
@@ -2391,20 +2370,7 @@ mod tests {
     #[test]
     fn only_a_character_device_names_a_terminal_device() {
         use super::{ProcessInspector, SystemProcessInspector};
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
+        let (master, slave) = super::pty::open_pty();
         let path = tty_path_from_fd(slave).expect("tty path");
         let device = SystemProcessInspector.terminal_device(&path);
         use std::os::unix::fs::MetadataExt;
@@ -2424,34 +2390,8 @@ mod tests {
 
     #[test]
     fn write_revalidates_the_descriptor_returned_by_open() {
-        let mut first_master = 0;
-        let mut first_slave = 0;
-        let mut second_master = 0;
-        let mut second_slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut first_master,
-                    &mut first_slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut second_master,
-                    &mut second_slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
+        let (first_master, first_slave) = super::pty::open_pty();
+        let (second_master, second_slave) = super::pty::open_pty();
         let first_path = tty_path_from_fd(first_slave).expect("first tty path");
         let second_path = tty_path_from_fd(second_slave).expect("second tty path");
         let expected = tty_fingerprint(&first_path).expect("first fingerprint");

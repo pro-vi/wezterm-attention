@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,8 +26,7 @@ use crate::records::{
     BINDING_FILE, BindingState, FileRecords, RecordIdentity, RecordRead, RecordReader,
     binding_ended, collect_binding_files, ends_binding, incarnation_dir,
     indexed_session_binding_files, name_address, name_path, naming_record, read_record,
-    read_record_typed, read_record_typed_at, record_address, reviews_dir, session_index_complete,
-    unreadable_state,
+    read_record_typed, read_record_typed_at, reviews_dir, session_index_complete, unreadable_state,
 };
 use crate::wezterm::{Clock, GuiWindowLister, PaneLister, ProcessInspector, ProcessProbe};
 
@@ -171,6 +170,25 @@ impl RecordFacet {
             diagnostics,
         }
     }
+    pub(crate) fn selected_binding(
+        reader: &dyn RecordReader,
+        root: &Path,
+        identity: &RecordIdentity,
+    ) -> Self {
+        let mut binding = Self::at(reader, root, "binding", identity, "binding");
+        if binding.availability == RecordAvailability::Absent {
+            binding.availability = RecordAvailability::Invalid;
+            binding.diagnostics.push(
+                Diagnostic::new(
+                    DiagnosticCode::RecordInvalid,
+                    "selected binding record is absent",
+                )
+                .with("facet", "binding"),
+            );
+        }
+        binding
+    }
+
     fn failed(&self) -> bool {
         matches!(
             self.availability,
@@ -190,6 +208,104 @@ impl RecordFacet {
                 .map_or(DiagnosticCode::RecordInvalid, |diagnostic| diagnostic.code),
         )
     }
+}
+
+pub(crate) enum ScopeSelectionError {
+    Read(RecordFacet),
+    NoClaim,
+    LaunchChanged,
+}
+
+/// The claim and pointer that select a scope's binding. Read these again
+/// after reading the binding's files to detect replacements during assembly.
+pub(crate) struct ScopeSelection {
+    claim: RecordFacet,
+    pointer: RecordFacet,
+}
+
+impl ScopeSelection {
+    fn claim(reader: &dyn RecordReader, root: &Path, scope: &PaneScope) -> RecordFacet {
+        RecordFacet::at(
+            reader,
+            root,
+            "claim",
+            &RecordIdentity::pane(scope.address()),
+            "claim",
+        )
+    }
+
+    fn pointer(reader: &dyn RecordReader, root: &Path, scope: &PaneScope) -> RecordFacet {
+        RecordFacet::at(
+            reader,
+            root,
+            "current_binding",
+            &RecordIdentity::launch(scope.address(), scope.launch_id()),
+            "binding_selection",
+        )
+    }
+
+    pub(crate) fn read(
+        reader: &dyn RecordReader,
+        root: &Path,
+        scope: &PaneScope,
+    ) -> std::result::Result<Self, ScopeSelectionError> {
+        let claim = Self::claim(reader, root, scope);
+        if claim.failed() {
+            return Err(ScopeSelectionError::Read(claim));
+        }
+        let Some(record) = claim.record.as_ref() else {
+            return Err(ScopeSelectionError::NoClaim);
+        };
+        if record["launch_id"].as_str() != Some(scope.launch_id()) {
+            return Err(ScopeSelectionError::LaunchChanged);
+        }
+        let pointer = Self::pointer(reader, root, scope);
+        if pointer.failed() {
+            return Err(ScopeSelectionError::Read(pointer));
+        }
+        Ok(Self { claim, pointer })
+    }
+
+    pub(crate) fn selected(&self) -> Option<&str> {
+        self.pointer.record.as_ref()?.get("binding_id")?.as_str()
+    }
+
+    pub(crate) fn binding_changed(&self, scope: &PaneScope) -> bool {
+        scope
+            .binding_id()
+            .is_some_and(|expected| Some(expected) != self.selected())
+    }
+
+    pub(crate) fn reread(reader: &dyn RecordReader, root: &Path, scope: &PaneScope) -> Self {
+        Self {
+            claim: Self::claim(reader, root, scope),
+            pointer: Self::pointer(reader, root, scope),
+        }
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.claim.failed() || self.pointer.failed()
+    }
+
+    pub(crate) fn same_records(&self, other: &Self) -> bool {
+        self.claim.record == other.claim.record && self.pointer.record == other.pointer.record
+    }
+}
+
+pub(crate) fn launch_changed() -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticCode::ClaimStale,
+        "requested launch is no longer current",
+    )
+    .with("facet", "claim")
+}
+
+pub(crate) fn binding_changed() -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticCode::ClaimStale,
+        "requested binding is no longer current",
+    )
+    .with("facet", "binding_selection")
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -611,101 +727,48 @@ fn read_pane_facts_once(
         Ok(exited) => exited,
         Err(diagnostic) => return Ok(PaneFacts::scope_unavailable(scope, diagnostic)),
     };
-    let claim = RecordFacet::at(
-        reader,
-        root,
-        "claim",
-        &RecordIdentity::pane(address),
-        "claim",
-    );
-    if claim.record.is_none() {
-        return Ok(PaneFacts::unavailable(
-            scope,
-            ScopeRelation::Unavailable,
-            if claim.diagnostics.is_empty() {
-                vec![
-                    Diagnostic::new(DiagnosticCode::IdentityUnpublished, "claim is absent")
-                        .with("facet", "claim"),
-                ]
-            } else {
-                claim.diagnostics.clone()
-            },
-            claim.failure_code(),
-        ));
-    }
-    if claim.record.as_ref().and_then(|r| r["launch_id"].as_str()) != Some(&scope.launch_id) {
-        return Ok(PaneFacts::unavailable(
-            scope,
-            ScopeRelation::LaunchChanged,
-            vec![
-                Diagnostic::new(
-                    DiagnosticCode::ClaimStale,
-                    "requested launch is no longer current",
-                )
-                .with("facet", "claim"),
-            ],
-            None,
-        ));
-    }
-    let pointer = RecordFacet::at(
-        reader,
-        root,
-        "current_binding",
-        &RecordIdentity::launch(address, &scope.launch_id),
-        "binding_selection",
-    );
-    if pointer.failed() {
-        return Ok(PaneFacts::unavailable(
-            scope,
-            ScopeRelation::Unavailable,
-            pointer.diagnostics.clone(),
-            pointer.failure_code(),
-        ));
-    }
-    let selected = pointer
-        .record
-        .as_ref()
-        .and_then(|r| r["binding_id"].as_str());
-    if scope
-        .binding_id
-        .as_deref()
-        .is_some_and(|expected| Some(expected) != selected)
-    {
+    let selection = match ScopeSelection::read(reader, root, scope) {
+        Ok(selection) => selection,
+        Err(error) => {
+            let (relation, diagnostics, failed) = match error {
+                ScopeSelectionError::Read(read) => {
+                    let code = read.failure_code();
+                    (ScopeRelation::Unavailable, read.diagnostics, code)
+                }
+                ScopeSelectionError::NoClaim => (
+                    ScopeRelation::Unavailable,
+                    vec![
+                        Diagnostic::new(DiagnosticCode::IdentityUnpublished, "claim is absent")
+                            .with("facet", "claim"),
+                    ],
+                    None,
+                ),
+                ScopeSelectionError::LaunchChanged => {
+                    (ScopeRelation::LaunchChanged, vec![launch_changed()], None)
+                }
+            };
+            return Ok(PaneFacts::unavailable(scope, relation, diagnostics, failed));
+        }
+    };
+    if selection.binding_changed(scope) {
         return Ok(PaneFacts::unavailable(
             scope,
             ScopeRelation::BindingChanged,
-            vec![
-                Diagnostic::new(
-                    DiagnosticCode::ClaimStale,
-                    "requested binding is no longer current",
-                )
-                .with("facet", "binding_selection"),
-            ],
+            vec![binding_changed()],
             None,
         ));
     }
+    let selected = selection.selected();
     let identity = selected
         .map(|id| RecordIdentity::binding(address, &scope.launch_id, id))
         .unwrap_or_else(|| RecordIdentity::launch(address, &scope.launch_id));
     let binding = if selected.is_some() {
-        RecordFacet::at(reader, root, "binding", &identity, "binding")
+        RecordFacet::selected_binding(reader, root, &identity)
     } else {
         RecordFacet::empty(A::Absent)
     };
-    diagnostics.extend(binding.diagnostics.clone());
-    if selected.is_some() && binding.record.is_none() {
-        if !binding.failed() {
-            diagnostics.push(
-                Diagnostic::new(
-                    DiagnosticCode::RecordInvalid,
-                    "selected binding record is absent",
-                )
-                .with("facet", "binding"),
-            );
-        }
-        let failed = binding
-            .failure_code()
-            .unwrap_or(DiagnosticCode::RecordInvalid);
+    if let Some(failed) = binding.failure_code() {
+        diagnostics.extend(binding.diagnostics);
         return Ok(PaneFacts::unavailable(
             scope,
             ScopeRelation::Matched,
@@ -930,20 +993,7 @@ fn read_pane_facts_once(
     let stopped =
         elsewhere != HeldElsewhere::Nowhere && host_proven_gone(root, &identity, inspector);
     let conflicted = elsewhere == HeldElsewhere::Live && !stopped;
-    let after_claim = RecordFacet::at(
-        reader,
-        root,
-        "claim",
-        &RecordIdentity::pane(address),
-        "claim",
-    );
-    let after_pointer = RecordFacet::at(
-        reader,
-        root,
-        "current_binding",
-        &RecordIdentity::launch(address, &scope.launch_id),
-        "binding_selection",
-    );
+    let after = ScopeSelection::reread(reader, root, scope);
     // As at the first check, a server shown to have exited leaves the pane
     // absent. Once the first check has shown that, a later server at the
     // socket can only be a replacement, so there is nothing to recheck.
@@ -964,21 +1014,21 @@ fn read_pane_facts_once(
     };
     let still_competes = competes(ended, kept_history, presence);
     let (conflicted, stopped) = (conflicted && still_competes, stopped && still_competes);
-    if after_claim.failed() || after_pointer.failed() {
+    if after.failed() {
+        let failed = after
+            .claim
+            .failure_code()
+            .or_else(|| after.pointer.failure_code());
+        let mut diagnostics = after.claim.diagnostics;
+        diagnostics.extend(after.pointer.diagnostics);
         return Ok(PaneFacts::unavailable(
             scope,
             ScopeRelation::Unavailable,
-            [
-                after_claim.diagnostics.clone(),
-                after_pointer.diagnostics.clone(),
-            ]
-            .concat(),
-            after_claim
-                .failure_code()
-                .or_else(|| after_pointer.failure_code()),
+            diagnostics,
+            failed,
         ));
     }
-    if claim.record != after_claim.record || pointer.record != after_pointer.record {
+    if !selection.same_records(&after) {
         return Ok(PaneFacts::unavailable(
             scope,
             ScopeRelation::Unavailable,
@@ -1039,6 +1089,16 @@ fn read_pane_facts_once(
     })
 }
 
+pub(crate) fn check_lifecycle_provider(record: &Value, provider: Option<&str>) -> Result<()> {
+    if record["provider"].as_str() == provider {
+        Ok(())
+    } else {
+        Err(AttentionError::invalid_record(
+            "lifecycle provider differs from selected binding",
+        ))
+    }
+}
+
 /// One lifecycle file as read for the selected binding: how available it is,
 /// its snapshot when there is one, and what reading it reported.
 fn lifecycle_source(
@@ -1064,11 +1124,8 @@ fn lifecycle_source(
     let Some(record) = read.record else {
         return Ok((availability, None, diagnostics));
     };
-    if record["provider"].as_str() != provider {
-        diagnostics.push(Diagnostic::new(
-            DiagnosticCode::RecordInvalid,
-            "lifecycle provider differs from selected binding",
-        ));
+    if let Err(error) = check_lifecycle_provider(&record, provider) {
+        diagnostics.push(error.diagnostic);
         return Ok((LifecycleAvailability::Invalid, None, diagnostics));
     }
     let snapshot = serde_json::from_value(record).map_err(AttentionError::record_json)?;
@@ -1344,36 +1401,8 @@ pub fn read_bindings_for_socket_timed(
         pane_ids: pane_ids.cloned(),
         provider: None,
     };
-    // Whether a row's provider session is live at another pane address is a
-    // fact about the row, and the other address may be under any server, as
-    // inspect finds it. Those rivals are looked up by session: what cannot be
-    // read there is not part of this server's answer. A record the walk above
-    // already found is not a rival.
-    let rivals = |sessions: &Sessions| {
-        let mut elsewhere = session_candidates(root, sessions);
-        elsewhere.retain(|path| {
-            RecordIdentity::from_state_path(root, path, "binding").is_ok_and(|identity| {
-                identity.address().is_none_or(|address| {
-                    !filter.admits_path(
-                        &address.realm_id,
-                        &address.incarnation_id,
-                        &address.pane_id,
-                    )
-                })
-            })
-        });
-        elsewhere
-    };
-    let (rows, mut read_diagnostics, spawns) = assemble_bindings(
-        root,
-        files,
-        &filter,
-        Some(&rivals),
-        panes,
-        processes,
-        inspector,
-        true,
-    )?;
+    let (rows, mut read_diagnostics, spawns) =
+        assemble_bindings(root, files, &filter, panes, processes, inspector, true)?;
     diagnostics.append(&mut read_diagnostics);
     let after = selected_socket_identity(socket)?;
     if after.0 != scope.realm_id || after.1 != scope.incarnation_id {
@@ -1652,9 +1681,8 @@ pub fn read_bindings_timed(
     let mut diagnostics = Vec::new();
     collect_binding_files(root, &mut files, &mut diagnostics);
     let walked_every_directory = diagnostics.is_empty();
-    let (rows, mut read_diagnostics, spawns) = assemble_bindings(
-        root, files, filter, None, panes, processes, inspector, false,
-    )?;
+    let (rows, mut read_diagnostics, spawns) =
+        assemble_bindings(root, files, filter, panes, processes, inspector, false)?;
     diagnostics.append(&mut read_diagnostics);
     Ok(RealmBindings {
         rows,
@@ -1693,46 +1721,32 @@ impl BindingFilter {
                 .is_none_or(|panes| panes.contains(pane_id))
     }
 
-    fn admits(&self, binding: &Value) -> bool {
-        let address = binding.get("address");
-        let field = |name: &str| {
-            address
-                .and_then(|value| value.get(name))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-        };
-        self.admits_path(field("realm_id"), field("incarnation_id"), field("pane_id"))
-            && self.provider.as_deref().is_none_or(|provider| {
-                binding.get("provider").and_then(Value::as_str) == Some(provider)
-            })
+    fn admits_provider(&self, binding: &Value) -> bool {
+        self.provider
+            .as_deref()
+            .is_none_or(|provider| binding["provider"].as_str() == Some(provider))
     }
 }
 
 /// Provider sessions, each as (provider, provider session id).
 type Sessions = BTreeSet<(String, String)>;
 
-/// The binding records outside a query's own that may hold these sessions.
-type RivalLookup<'a> = dyn Fn(&Sessions) -> Vec<PathBuf> + 'a;
-
-/// The rows `files` make under `filter`. `rivals`, when given, names the
-/// binding records outside `files` that may share a provider session with an
-/// admitted row; without it `files` already holds every binding.
-#[allow(clippy::too_many_arguments)]
+/// The rows `files` make under `filter`. A socket-scoped query also looks
+/// outside those files for bindings that share an admitted row's session.
 fn assemble_bindings(
     root: &Path,
     mut files: Vec<PathBuf>,
     filter: &BindingFilter,
-    rivals: Option<&RivalLookup<'_>>,
     panes: Option<&dyn PaneLister>,
     processes: Option<&dyn ProcessProbe>,
     inspector: Option<&dyn ProcessInspector>,
-    typed: bool,
+    socket_scoped: bool,
 ) -> Result<(Vec<BindingRow>, Vec<Diagnostic>, SpawnSpend)> {
     let listings = AssemblyListings::new(panes, processes);
     // A read as this answer reports it: named by the file it is about, and
     // in the socket-scoped answer an I/O failure is said to be one.
     let settle = |read: RecordRead, path: &Path| {
-        let read = if typed && let RecordRead::Unavailable(mut error) = read {
+        let read = if socket_scoped && let RecordRead::Unavailable(mut error) = read {
             error.diagnostic.message = "selected state record I/O is unavailable".into();
             Err(error)
         } else {
@@ -1743,6 +1757,9 @@ fn assemble_bindings(
     // The code of a read beside a binding that failed, whose diagnostic
     // goes with the row.
     let failure = |read: &RecordRead, path: &Path, diagnostics: &mut Vec<Diagnostic>| {
+        if read.record().is_some() {
+            return None;
+        }
         settle(read.clone(), path).err().map(|error| {
             let code = error.diagnostic.code;
             diagnostics.push(error.diagnostic);
@@ -1754,66 +1771,88 @@ fn assemble_bindings(
     // Every binding record is read first: its realm and provider decide
     // whether the filter admits it, before any socket is asked.
     let mut read = Vec::new();
+    struct Candidate {
+        path: PathBuf,
+        address: PaneAddress,
+        binding: Value,
+        admitted: bool,
+    }
     let read_all = |files: Vec<PathBuf>,
-                    read: &mut Vec<(PathBuf, Value)>,
-                    diagnostics: &mut Vec<Diagnostic>| {
+                    candidates: &mut Vec<Candidate>,
+                    diagnostics: &mut Vec<Diagnostic>,
+                    rivals: bool| {
         for path in files {
-            let Some(identity) = RecordIdentity::from_state_path(root, &path, "binding").ok()
-            else {
-                let mut item = Diagnostic::new(
-                    DiagnosticCode::RecordInvalid,
-                    "binding path has the wrong shape",
-                );
-                name_path(&mut item, root, &path);
-                diagnostics.push(item);
+            let Ok(identity) = RecordIdentity::from_state_path(root, &path, "binding") else {
+                if !rivals {
+                    let mut item = Diagnostic::new(
+                        DiagnosticCode::RecordInvalid,
+                        "binding path has the wrong shape",
+                    );
+                    name_path(&mut item, root, &path);
+                    diagnostics.push(item);
+                }
                 continue;
             };
-            let ruled_out = identity.address().is_none_or(|address| {
-                !filter.admits_path(&address.realm_id, &address.incarnation_id, &address.pane_id)
-            });
+            let Some(address) = identity.address() else {
+                continue;
+            };
+            let ruled_out =
+                !filter.admits_path(&address.realm_id, &address.incarnation_id, &address.pane_id);
+            if rivals && !ruled_out {
+                continue;
+            }
             match settle(read_record_typed(&path, Some("binding"), &identity), &path) {
-                Ok(Some(binding)) => read.push((path, binding)),
+                // The read checked that the record's address agrees with its path.
+                Ok(Some(binding)) => candidates.push(Candidate {
+                    path,
+                    address: address.clone(),
+                    admitted: !ruled_out && filter.admits_provider(&binding),
+                    binding,
+                }),
                 Ok(None) => {}
-                // A realm or server the filter rules out is not part of the
-                // answer, and neither are its unreadable records.
+                // A realm or server the filter rules out is outside the answer,
+                // including records that could not be read there.
                 Err(_) if ruled_out => {}
                 Err(error) => diagnostics.push(error.diagnostic),
             }
         }
     };
     files.sort();
-    read_all(files, &mut read, &mut diagnostics);
+    read_all(files, &mut read, &mut diagnostics, false);
     // A row outside the filter is still assessed when it shares a provider
-    // session with an admitted row: whether that session is live elsewhere is
-    // a fact about the admitted row. It is dropped from the answer afterwards.
+    // session with an admitted row. Look for those rivals across servers when
+    // the first walk covered only the selected socket or panes.
     let sessions: Sessions = read
         .iter()
-        .filter(|(_, binding)| filter.admits(binding))
-        .map(|(_, binding)| session_key(binding))
+        .filter(|candidate| candidate.admitted)
+        .map(|candidate| session_key(&candidate.binding))
         .collect();
-    if let Some(rivals) = rivals {
-        let known: BTreeSet<PathBuf> = read.iter().map(|(path, _)| path.clone()).collect();
-        let mut elsewhere = rivals(&sessions);
+    if socket_scoped {
+        let mut elsewhere = session_candidates(root, &sessions);
         elsewhere.sort();
         elsewhere.dedup();
-        elsewhere.retain(|path| !known.contains(path));
-        read_all(elsewhere, &mut read, &mut diagnostics);
+        // The first walk provided candidates in path order.
+        elsewhere.retain(|path| {
+            read.binary_search_by(|candidate| candidate.path.cmp(path))
+                .is_err()
+        });
+        read_all(elsewhere, &mut read, &mut diagnostics, true);
     }
-    read.sort_by(|left, right| left.0.cmp(&right.0));
-    let assessed: Vec<(PathBuf, Value, bool)> = read
-        .into_iter()
-        .filter_map(|(path, binding)| {
-            let admitted = filter.admits(&binding);
-            (admitted || sessions.contains(&session_key(&binding)))
-                .then_some((path, binding, admitted))
-        })
-        .collect();
+    read.retain(|candidate| {
+        candidate.admitted || sessions.contains(&session_key(&candidate.binding))
+    });
+    if socket_scoped {
+        read.sort_by(|left, right| left.path.cmp(&right.path));
+    }
     listings.list_together(
         root,
-        assessed
-            .iter()
-            .filter_map(|(_, binding, _)| record_address(binding))
-            .map(|address| (address.realm_id, address.incarnation_id))
+        read.iter()
+            .map(|candidate| {
+                (
+                    candidate.address.realm_id.clone(),
+                    candidate.address.incarnation_id.clone(),
+                )
+            })
             .collect(),
     );
     let mut admitted_rows = Vec::new();
@@ -1821,21 +1860,18 @@ fn assemble_bindings(
     let mut ignored = Vec::new();
     let mut presence_cache: BTreeMap<PaneAddress, (PanePresence, bool)> = BTreeMap::new();
     let mut claim_cache: BTreeMap<PaneAddress, RecordRead> = BTreeMap::new();
-    for (_, binding, admitted) in assessed {
+    for Candidate {
+        address,
+        binding,
+        admitted,
+        ..
+    } in read
+    {
         let diagnostics = if admitted {
             &mut diagnostics
         } else {
             &mut ignored
         };
-        let Some(address_value) = binding.get("address") else {
-            continue;
-        };
-        let address: PaneAddress = serde_json::from_value(address_value.clone()).map_err(|_| {
-            crate::protocol::AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                "binding address is invalid",
-            )
-        })?;
         let Some(launch_id) = string(&binding, "launch_id") else {
             continue;
         };
@@ -1844,12 +1880,20 @@ fn assemble_bindings(
         };
         // Every binding of a pane shares its claim, which is read, and
         // reported, once.
-        let claim_path = RecordIdentity::pane(&address).path(root, "claim")?;
-        let cached = claim_cache.get(&address).cloned();
-        let claim = cached.clone().unwrap_or_else(|| {
-            read_record_typed(&claim_path, Some("claim"), &RecordIdentity::pane(&address))
-        });
-        claim_cache.insert(address.clone(), claim.clone());
+        let claim_identity = RecordIdentity::pane(&address);
+        let claim_path = claim_identity.path(root, "claim")?;
+        let (claim, first_claim) = match claim_cache.entry(address.clone()) {
+            Entry::Vacant(slot) => (
+                slot.insert(read_record_typed(
+                    &claim_path,
+                    Some("claim"),
+                    &claim_identity,
+                ))
+                .clone(),
+                true,
+            ),
+            Entry::Occupied(slot) => (slot.get().clone(), false),
+        };
         let state = BindingState::beside_claim(
             claim,
             &FileRecords,
@@ -1873,7 +1917,7 @@ fn assemble_bindings(
         let claim_failed = failure(
             &state.claim,
             &claim_path,
-            if cached.is_none() {
+            if first_claim {
                 diagnostics
             } else {
                 &mut reported_before
@@ -1886,7 +1930,7 @@ fn assemble_bindings(
         } else {
             let before_presence = diagnostics.len();
             let observed = listings.reader_presence(root, &address, diagnostics);
-            if typed
+            if socket_scoped
                 && observed.0 == PanePresence::Unavailable
                 && diagnostics.len() == before_presence
             {
@@ -2211,8 +2255,7 @@ pub fn read_tab_publications(root: &Path) -> Result<(Vec<TabPublication>, Vec<Di
     // `read_dir` follows a symlink, and sweep deletes by the paths read here,
     // so a linked directory would aim the collection outside the state root.
     if fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "tab publication directory is a symlink",
         ));
     }
@@ -2222,8 +2265,7 @@ pub fn read_tab_publications(root: &Path) -> Result<(Vec<TabPublication>, Vec<Di
             return Ok((windows, diagnostics));
         }
         Err(_) => {
-            return Err(AttentionError::new(
-                DiagnosticCode::ProbeUnavailable,
+            return Err(AttentionError::probe_unavailable(
                 "tab publication directory could not be enumerated",
             ));
         }
@@ -2344,8 +2386,7 @@ fn tab_publication(
     incarnation: Option<&str>,
     limits: &crate::protocol::Limits,
 ) -> Result<TabPublication> {
-    let invalid =
-        || AttentionError::new(DiagnosticCode::RecordInvalid, "tab publication is invalid");
+    let invalid = || AttentionError::invalid_record("tab publication is invalid");
     // Any later schema is refused as one, whatever else it holds.
     let schema = value
         .get("schema")

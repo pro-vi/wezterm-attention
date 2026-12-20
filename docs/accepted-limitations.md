@@ -18,8 +18,6 @@ says why it cannot fail, and the gate fails when one stops firing. Most reasons 
 visible on the line. The ones that name another function rest on a guarantee it
 gives, so a change there turns the `expect` into a panic:
 
-- the consumer timeout in `run_hooks_event`, which `validate_consumers` returns
-  whenever there is a consumer;
 - the parent of a binding path in `sweep`, which `collect_binding_files` lists below
   the state root;
 - the publication ids in `request_evidence`, which exist because snapshots are

@@ -12,12 +12,6 @@ const TWENTY_SECONDS_LATER: &str = "00000000032345678900";
 const THIRTY_ONE_SECONDS_LATER: &str = "00000000043345678900";
 const FORTY_SECONDS_LATER: &str = "00000000052345678900";
 
-fn claimed() -> Setup {
-    let setup = Setup::new();
-    setup.claim();
-    setup
-}
-
 fn mark(
     setup: &Setup,
     state: &str,
@@ -45,7 +39,7 @@ fn activity(setup: &Setup) -> Value {
 
 #[test]
 fn a_thinking_mark_with_a_time_limit_renews_before_it_expires() {
-    let setup = claimed();
+    let setup = Setup::claimed();
     let first = mark(
         &setup,
         "thinking",
@@ -71,7 +65,7 @@ fn a_thinking_mark_with_a_time_limit_renews_before_it_expires() {
 
 #[test]
 fn a_thinking_mark_sent_after_its_time_limit_is_a_new_event() {
-    let setup = claimed();
+    let setup = Setup::claimed();
     let first = mark(
         &setup,
         "thinking",
@@ -96,7 +90,7 @@ fn a_thinking_mark_sent_after_its_time_limit_is_a_new_event() {
 
 #[test]
 fn a_thinking_mark_without_a_time_limit_stays_skipped() {
-    let setup = claimed();
+    let setup = Setup::claimed();
     mark(
         &setup,
         "thinking",
@@ -118,7 +112,7 @@ fn a_thinking_mark_without_a_time_limit_stays_skipped() {
 
 #[test]
 fn a_stop_with_a_time_limit_renews_before_it_expires() {
-    let setup = claimed();
+    let setup = Setup::claimed();
     let first = mark(
         &setup,
         "stop",
@@ -140,7 +134,7 @@ fn a_stop_with_a_time_limit_renews_before_it_expires() {
 
 #[test]
 fn a_stop_sent_after_its_time_limit_is_a_new_event() {
-    let setup = claimed();
+    let setup = Setup::claimed();
     let first = mark(
         &setup,
         "stop",
@@ -161,7 +155,7 @@ fn a_stop_sent_after_its_time_limit_is_a_new_event() {
 
 #[test]
 fn a_renewed_mark_is_still_present_after_the_first_limit() {
-    let mut setup = claimed();
+    let mut setup = Setup::claimed();
     mark(
         &setup,
         "thinking",

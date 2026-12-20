@@ -3,12 +3,13 @@ use std::fs;
 use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wezterm_attention::identity::pane_address;
@@ -19,7 +20,7 @@ use wezterm_attention::lifecycle::{
 use wezterm_attention::observations::LifecycleSnapshot;
 use wezterm_attention::protocol::DiagnosticCode;
 use wezterm_attention::providers::{ProviderAction, ProviderEvent, parse_provider_event};
-use wezterm_attention::query::read_bindings;
+use wezterm_attention::query::{PaneScope, read_bindings};
 use wezterm_attention::records::{atomic_replace, launch_dir, pane_dir, state_root, with_lock};
 use wezterm_attention::turn_follower::FollowRequest;
 use wezterm_attention::wezterm::{
@@ -29,6 +30,12 @@ use wezterm_attention::wezterm::{
 
 #[path = "support/executables.rs"]
 mod executables;
+
+#[path = "support/pty.rs"]
+mod pty;
+
+#[path = "support/snapshot_fixtures.rs"]
+mod snapshot_fixtures;
 
 #[path = "lifecycle_spec/hook_consumer.rs"]
 mod hook_consumer;
@@ -429,6 +436,23 @@ impl Setup {
         }
     }
 
+    fn claimed() -> Self {
+        let setup = Self::new();
+        setup.claim();
+        setup
+    }
+
+    fn started(provider: &str, session: &str) -> Self {
+        let setup = Self::claimed();
+        let (name, patch) = match provider {
+            "pi" => ("session_start", json!({"start_source":"startup"})),
+            "agy" => ("SessionStart", json!({})),
+            _ => ("SessionStart", json!({"source":"startup"})),
+        };
+        setup.apply_hook(provider, name, session, patch, 200);
+        setup
+    }
+
     fn ports(&self) -> RuntimePorts<'_> {
         RuntimePorts {
             clock: &self.clock,
@@ -465,6 +489,7 @@ impl Setup {
         wezterm_attention::claim_launch(&self.env, &self.ports()).expect("claim succeeds");
     }
 
+    #[track_caller]
     fn apply(
         &self,
         event: &ProviderEvent,
@@ -473,14 +498,71 @@ impl Setup {
         apply_provider_event(event, &self.env, observation, &self.ports()).expect("event applies")
     }
 
-    fn binding_dir(&self, provider: &str, session: &str) -> PathBuf {
-        let root = state_root(&self.env).expect("state root");
-        let (address, _) = pane_address(&self.env).expect("address");
-        let launch_id = &self.env["WEZTERM_ATTENTION_LAUNCH_ID"];
-        launch_dir(&root, &address, launch_id)
-            .join("bindings")
-            .join(binding_id(provider, session, launch_id))
+    #[track_caller]
+    fn apply_hook(
+        &self,
+        provider: &str,
+        name: &str,
+        session: &str,
+        patch: Value,
+        observed: u64,
+    ) -> wezterm_attention::lifecycle::LifecycleResult {
+        self.apply(
+            &event(provider, name, session, patch),
+            &format!("{observed:020}"),
+        )
     }
+
+    fn state_root(&self) -> PathBuf {
+        state_root(&self.env).expect("state root")
+    }
+
+    fn launch_id(&self) -> &str {
+        &self.env["WEZTERM_ATTENTION_LAUNCH_ID"]
+    }
+
+    fn scope(&self, binding: Option<String>) -> PaneScope {
+        let (address, _) = pane_address(&self.env).expect("address");
+        PaneScope::new(address, self.launch_id().to_owned(), binding).expect("pane scope")
+    }
+
+    fn binding_scope(&self, provider: &str, session: &str) -> PaneScope {
+        self.scope(Some(binding_id(provider, session, self.launch_id())))
+    }
+
+    fn launch_dir(&self) -> PathBuf {
+        let (address, _) = pane_address(&self.env).expect("address");
+        launch_dir(&self.state_root(), &address, self.launch_id())
+    }
+
+    fn binding_dir(&self, provider: &str, session: &str) -> PathBuf {
+        self.launch_dir()
+            .join("bindings")
+            .join(binding_id(provider, session, self.launch_id()))
+    }
+
+    fn pane_dir(&self) -> PathBuf {
+        let (address, _) = pane_address(&self.env).expect("address");
+        pane_dir(&self.state_root(), &address)
+    }
+
+    fn review_path(&self, owner: &str) -> PathBuf {
+        let key = wezterm_attention::protocol::sha256_hex(owner.as_bytes());
+        self.pane_dir().join("reviews").join(format!("{key}.json"))
+    }
+}
+
+#[track_caller]
+fn read_json_file<T: DeserializeOwned>(path: impl AsRef<Path>) -> T {
+    let path = path.as_ref();
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+}
+
+#[track_caller]
+fn json_record(path: &Path) -> Value {
+    read_json_file(path)
 }
 
 fn rust_command(setup: &Setup) -> Command {
@@ -489,19 +571,84 @@ fn rust_command(setup: &Setup) -> Command {
     command
 }
 
+#[track_caller]
+fn run_with_json(command: &mut Command, value: &Value) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn command with JSON input");
+    child
+        .stdin
+        .take()
+        .expect("command stdin")
+        .write_all(serde_json::to_string(value).expect("input JSON").as_bytes())
+        .expect("write command input");
+    child.wait_with_output().expect("wait for command")
+}
+
+fn wezterm_smoke(wezterm: &Path, result: &Path) -> Command {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut command = Command::new(wezterm);
+    command
+        .env_clear()
+        .env("WEZTERM_ATTENTION_SMOKE_RESULT", result)
+        .env("WEZTERM_ATTENTION_TEST_ROOT", root)
+        .arg("--config-file")
+        .arg(root.join("tests/lua/wezterm_protocol_smoke.lua"))
+        .args(["show-keys", "--lua"]);
+    command
+}
+
+#[track_caller]
+fn check_wezterm_smoke(command: &mut Command, result: &Path) -> String {
+    let output = command.output().expect("run installed WezTerm");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let evidence = fs::read_to_string(result).expect("WezTerm smoke result");
+    assert!(evidence.starts_with("ok -"), "{evidence}");
+    evidence
+}
+
+#[track_caller]
+fn check_lifecycle_smoke(setup: &Setup, result_name: &str, scenario: Option<&str>) {
+    let (address, _) = pane_address(&setup.env).unwrap();
+    let wire = json!({"wire":2,"address":address,"launch_id":setup.launch_id()});
+    let result = setup._scratch.0.join(result_name);
+    let wezterm = executables::resolve("wezterm");
+    let mut command = wezterm_smoke(&wezterm, &result);
+    command
+        .env("PATH", executables::child_path(&[], &[&wezterm]))
+        .env(
+            "WEZTERM_ATTENTION_LIFECYCLE_FIXTURE_DIR",
+            &setup.env["WEZTERM_ATTENTION_DIR"],
+        )
+        .env("WEZTERM_ATTENTION_LIFECYCLE_FIXTURE_WIRE", wire.to_string());
+    if let Some(scenario) = scenario {
+        command.env("WEZTERM_ATTENTION_LIFECYCLE_SCENARIO", scenario);
+    }
+    check_wezterm_smoke(&mut command, &result);
+}
+
+#[track_caller]
+fn bridge_dir(setup: &Setup, name: &str) -> PathBuf {
+    let bridge = setup._scratch.0.join(name);
+    fs::create_dir_all(bridge.join("bin")).unwrap();
+    std::os::unix::fs::symlink(
+        env!("CARGO_BIN_EXE_attention"),
+        bridge.join("bin/attention"),
+    )
+    .unwrap();
+    bridge
+}
+
 #[test]
 fn same_claim_event_reaches_snapshot() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "codex",
-            "SessionStart",
-            "facts",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
+    let setup = Setup::started("codex", "facts");
     let tool = event(
         "codex",
         "PreToolUse",
@@ -510,17 +657,13 @@ fn same_claim_event_reaches_snapshot() {
     );
     setup.apply(&tool, "00000000000000000300");
     let directory = setup.binding_dir("codex", "facts");
-    let before: Value =
-        serde_json::from_slice(&fs::read(directory.join("activity.json")).unwrap()).unwrap();
-    let first: LifecycleSnapshot =
-        serde_json::from_slice(&fs::read(directory.join("lifecycle.json")).unwrap()).unwrap();
+    let before: Value = read_json_file(directory.join("activity.json"));
+    let first: LifecycleSnapshot = read_json_file(directory.join("lifecycle.json"));
     assert_eq!(first.pools.general.observations.len(), 1);
     setup.apply(&tool, "00000000000000000400");
-    let after: Value =
-        serde_json::from_slice(&fs::read(directory.join("activity.json")).unwrap()).unwrap();
+    let after: Value = read_json_file(directory.join("activity.json"));
     assert_eq!(before, after, "facts must not refresh an equal badge");
-    let second: LifecycleSnapshot =
-        serde_json::from_slice(&fs::read(directory.join("lifecycle.json")).unwrap()).unwrap();
+    let second: LifecycleSnapshot = read_json_file(directory.join("lifecycle.json"));
     assert_eq!(
         first, second,
         "native retry retains exact observation identity"
@@ -529,8 +672,7 @@ fn same_claim_event_reaches_snapshot() {
 
 #[test]
 fn lifecycle_manifest_and_typed_union_agree() {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../fixtures/lifecycle/observations.json")).unwrap();
+    let fixture = crate::snapshot_fixtures::all();
     let protocol = wezterm_attention::protocol::manifest().unwrap();
     let mut kinds = BTreeSet::new();
     for case in fixture["raw_cases"].as_array().unwrap() {
@@ -585,13 +727,12 @@ fn lifecycle_manifest_and_typed_union_agree() {
 
 #[test]
 fn observation_pools_preserve_each_other_and_fence_evicted_receipts() {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../fixtures/lifecycle/observations.json")).unwrap();
     let mut snapshot: LifecycleSnapshot =
-        serde_json::from_value(fixture["cases"][14]["value"].clone()).unwrap();
+        serde_json::from_value(crate::snapshot_fixtures::sample("blocking-tool_preflight").clone())
+            .unwrap();
     let request_pool = snapshot.pools.requests.clone();
     let generic: LifecycleSnapshot =
-        serde_json::from_value(fixture["cases"][1]["value"].clone()).unwrap();
+        serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone()).unwrap();
     let template = generic.pools.general.observations[0].clone();
     for index in 0..130 {
         let mut item = template.clone();
@@ -632,25 +773,13 @@ fn malformed_child_identity_never_becomes_lead() {
 
 #[test]
 fn rich_rejection_preserves_legacy_contract() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "codex",
-            "SessionStart",
-            "facts",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    let result = setup.apply(
-        &event(
-            "codex",
-            "PreToolUse",
-            "facts",
-            json!({"tool_name":"shell", "tool_use_id":17}),
-        ),
-        "00000000000000000300",
+    let setup = Setup::started("codex", "facts");
+    let result = setup.apply_hook(
+        "codex",
+        "PreToolUse",
+        "facts",
+        json!({"tool_name":"shell", "tool_use_id":17}),
+        300,
     );
     assert_eq!(result.disposition, "partial");
     assert!(
@@ -669,17 +798,7 @@ fn rich_rejection_preserves_legacy_contract() {
 
 #[test]
 fn tty_presence_is_not_execution_identity() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "codex",
-            "SessionStart",
-            "facts",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
+    let setup = Setup::started("codex", "facts");
     let directory = setup.binding_dir("codex", "facts");
     let result = apply_provider_event(
         &event("codex", "PreToolUse", "facts", json!({"tool_name":"shell"})),
@@ -699,8 +818,7 @@ fn tty_presence_is_not_execution_identity() {
 
 #[test]
 fn real_cli_tool_snapshot_reaches_installed_wezterm() {
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     let started = run_hook(
         &setup,
         &["hooks", "event", "codex", "SessionStart", "--strict"],
@@ -732,30 +850,7 @@ fn real_cli_tool_snapshot_reaches_installed_wezterm() {
         String::from_utf8_lossy(&tool.stderr)
     );
     assert!(tool.stdout.is_empty());
-    let (address, _) = pane_address(&setup.env).unwrap();
-    let wire =
-        json!({"wire":2,"address":address,"launch_id":setup.env["WEZTERM_ATTENTION_LAUNCH_ID"]});
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let result = setup._scratch.0.join("wezterm-result");
-    let wezterm = executables::resolve("wezterm");
-    let output = Command::new(&wezterm)
-        .env_clear()
-        .env("PATH", executables::child_path(&[], &[&wezterm]))
-        .env("WEZTERM_ATTENTION_SMOKE_RESULT", &result)
-        .env("WEZTERM_ATTENTION_TEST_ROOT", &root)
-        .env(
-            "WEZTERM_ATTENTION_LIFECYCLE_FIXTURE_DIR",
-            &setup.env["WEZTERM_ATTENTION_DIR"],
-        )
-        .env("WEZTERM_ATTENTION_LIFECYCLE_FIXTURE_WIRE", wire.to_string())
-        .args(["--config-file"])
-        .arg(root.join("tests/lua/wezterm_protocol_smoke.lua"))
-        .args(["show-keys", "--lua"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let evidence = fs::read_to_string(result).unwrap();
-    assert!(evidence.starts_with("ok -"), "{evidence}");
+    check_lifecycle_smoke(&setup, "wezterm-result", None);
 }
 
 #[test]
@@ -782,10 +877,8 @@ fn lifecycle_raw_read_is_bounded_before_decode() {
 
 #[test]
 fn same_key_order_conflict_and_equal_time_eviction() {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../fixtures/lifecycle/observations.json")).unwrap();
     let mut snapshot: LifecycleSnapshot =
-        serde_json::from_value(fixture["cases"][1]["value"].clone()).unwrap();
+        serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone()).unwrap();
     let mut item = snapshot.pools.general.observations.remove(0);
     item.correlation = Some(wezterm_attention::observations::NativeCorrelation {
         tool_call_id: Some("stable".into()),
@@ -821,25 +914,13 @@ fn same_key_order_conflict_and_equal_time_eviction() {
 
 #[test]
 fn tool_post_failure_and_future_snapshot_preserve_badge_identity() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "claude",
-            "SessionStart",
-            "tool-phases",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    setup.apply(
-        &event(
-            "claude",
-            "PreToolUse",
-            "tool-phases",
-            json!({"tool_name":"Bash","tool_use_id":"tool-1"}),
-        ),
-        "00000000000000000300",
+    let setup = Setup::started("claude", "tool-phases");
+    setup.apply_hook(
+        "claude",
+        "PreToolUse",
+        "tool-phases",
+        json!({"tool_name":"Bash","tool_use_id":"tool-1"}),
+        300,
     );
     let directory = setup.binding_dir("claude", "tool-phases");
     let badge = fs::read(directory.join("activity.json")).unwrap();
@@ -862,16 +943,18 @@ fn tool_post_failure_and_future_snapshot_preserve_badge_identity() {
     future["schema"] = json!(4);
     let future_bytes = serde_json::to_vec(&future).unwrap();
     fs::write(directory.join("lifecycle.json"), &future_bytes).unwrap();
-    let result = setup.apply(
-        &event(
-            "claude",
-            "PreToolUse",
-            "tool-phases",
-            json!({"tool_name":"Read","tool_use_id":"tool-2"}),
-        ),
-        "00000000000000000600",
+    let result = setup.apply_hook(
+        "claude",
+        "PreToolUse",
+        "tool-phases",
+        json!({"tool_name":"Read","tool_use_id":"tool-2"}),
+        600,
     );
     assert_eq!(result.disposition, "partial");
+    assert_eq!(
+        result.diagnostic.unwrap().code,
+        DiagnosticCode::FutureSchema
+    );
     assert_eq!(
         fs::read(directory.join("lifecycle.json")).unwrap(),
         future_bytes
@@ -880,26 +963,40 @@ fn tool_post_failure_and_future_snapshot_preserve_badge_identity() {
 }
 
 #[test]
-fn request_observations_are_passive_and_namespaced() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "claude",
-            "SessionStart",
-            "requests",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
+fn a_stop_cannot_quarantine_an_unreadable_history() {
+    let setup = Setup::started("claude", "read-error");
+    setup.apply_hook("claude", "UserPromptSubmit", "read-error", json!({}), 300);
+    let path = setup
+        .binding_dir("claude", "read-error")
+        .join("lifecycle.json");
+    let original = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("retained"), &original).unwrap();
+    let result = setup.apply_hook(
+        "claude",
+        "Stop",
+        "read-error",
+        json!({"stop_hook_active":false}),
+        400,
     );
-    setup.apply(
-        &event(
-            "claude",
-            "PermissionRequest",
-            "requests",
-            json!({"tool_name":"Bash"}),
-        ),
-        "00000000000000000300",
+    assert_eq!(result.disposition, "partial");
+    assert_eq!(
+        result.diagnostic.unwrap().code,
+        DiagnosticCode::ProbeUnavailable
+    );
+    assert_eq!(fs::read(path.join("retained")).unwrap(), original);
+}
+
+#[test]
+fn request_observations_are_passive_and_namespaced() {
+    let setup = Setup::started("claude", "requests");
+    setup.apply_hook(
+        "claude",
+        "PermissionRequest",
+        "requests",
+        json!({"tool_name":"Bash"}),
+        300,
     );
     let directory = setup.binding_dir("claude", "requests");
     let badge = fs::read(directory.join("activity.json")).unwrap();
@@ -921,22 +1018,9 @@ fn request_observations_are_passive_and_namespaced() {
 
 #[test]
 fn async_post_only_publication_requires_exact_success_receipt() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "codex",
-            "SessionStart",
-            "async",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
+    let setup = Setup::started("codex", "async");
     let patch = json!({"tool_name":"request_user_input_async","tool_use_id":"question-call","turn_id":"turn-a","tool_response":"{\"accepted\":true}"});
-    let result = setup.apply(
-        &event("codex", "PostToolUse", "async", patch.clone()),
-        "00000000000000000300",
-    );
+    let result = setup.apply_hook("codex", "PostToolUse", "async", patch.clone(), 300);
     assert_eq!(result.disposition, "applied");
     let directory = setup.binding_dir("codex", "async");
     assert!(!directory.join("activity.json").exists());
@@ -949,10 +1033,7 @@ fn async_post_only_publication_requires_exact_success_receipt() {
     ] {
         let mut rejected = patch.clone();
         rejected["tool_response"] = receipt;
-        let result = setup.apply(
-            &event("codex", "PostToolUse", "async", rejected),
-            "00000000000000000400",
-        );
+        let result = setup.apply_hook("codex", "PostToolUse", "async", rejected, 400);
         assert_eq!(result.disposition, "partial");
         assert_eq!(fs::read(directory.join("lifecycle.json")).unwrap(), before);
     }
@@ -961,17 +1042,7 @@ fn async_post_only_publication_requires_exact_success_receipt() {
 #[test]
 fn attempt_failure_retry_and_settling_do_not_end_a_binding() {
     for provider in ["claude", "codex", "pi"] {
-        let setup = Setup::new();
-        setup.claim();
-        let (start, start_patch) = if provider == "pi" {
-            ("session_start", json!({"start_source":"startup"}))
-        } else {
-            ("SessionStart", json!({"source":"startup"}))
-        };
-        setup.apply(
-            &event(provider, start, "run", start_patch),
-            "00000000000000000200",
-        );
+        let setup = Setup::started(provider, "run");
         let cases = match provider {
             "claude" => vec![
                 (
@@ -1056,19 +1127,7 @@ fn actual_pi_runner_dispatches_through_the_real_writer() {
     // Pi runs on the terminal the pane's shell claimed from, as Pi started
     // from a claiming shell does: the writer it starts is checked against
     // that terminal in the kernel's process table.
-    let (mut master, mut slave) = (0, 0);
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let (master, slave) = pty::open_pty();
     let mut name = [0_u8; 1024];
     assert_eq!(
         unsafe { libc::ttyname_r(slave, name.as_mut_ptr().cast(), name.len()) },
@@ -1087,13 +1146,7 @@ fn actual_pi_runner_dispatches_through_the_real_writer() {
         tty_name: Some(tty_path),
     }]));
     setup.claim();
-    let bridge_root = setup._scratch.0.join("bridge");
-    fs::create_dir_all(bridge_root.join("bin")).unwrap();
-    std::os::unix::fs::symlink(
-        env!("CARGO_BIN_EXE_attention"),
-        bridge_root.join("bin/attention"),
-    )
-    .unwrap();
+    let bridge_root = bridge_dir(&setup, "bridge");
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let node = executables::resolve("node");
     let mut command = Command::new(&node);
@@ -1162,25 +1215,13 @@ fn actual_pi_runner_dispatches_through_the_real_writer() {
 #[test]
 fn compaction_is_not_agent_completion() {
     for provider in ["claude", "codex"] {
-        let setup = Setup::new();
-        setup.claim();
-        setup.apply(
-            &event(
-                provider,
-                "SessionStart",
-                "compact",
-                json!({"source":"startup"}),
-            ),
-            "00000000000000000200",
-        );
-        setup.apply(
-            &event(
-                provider,
-                "PreToolUse",
-                "compact",
-                json!({"tool_name":"Read", "tool_use_id":"work"}),
-            ),
-            "00000000000000000300",
+        let setup = Setup::started(provider, "compact");
+        setup.apply_hook(
+            provider,
+            "PreToolUse",
+            "compact",
+            json!({"tool_name":"Read", "tool_use_id":"work"}),
+            300,
         );
         let directory = setup.binding_dir(provider, "compact");
         let badge = fs::read(directory.join("activity.json")).unwrap();
@@ -1199,28 +1240,24 @@ fn compaction_is_not_agent_completion() {
             assert!(!directory.join("children.json").exists());
         }
         let before = fs::read(directory.join("lifecycle.json")).unwrap();
-        setup.apply(
-            &event(
-                provider,
-                "SessionStart",
-                "compact",
-                json!({"source":"compact"}),
-            ),
-            "00000000000000000600",
+        setup.apply_hook(
+            provider,
+            "SessionStart",
+            "compact",
+            json!({"source":"compact"}),
+            600,
         );
         assert_eq!(
             fs::read(directory.join("lifecycle.json")).unwrap(),
             before,
             "compact metadata does not rebind evidence"
         );
-        let bad = setup.apply(
-            &event(
-                provider,
-                "PreCompact",
-                "compact",
-                json!({"trigger":"overflow"}),
-            ),
-            "00000000000000000700",
+        let bad = setup.apply_hook(
+            provider,
+            "PreCompact",
+            "compact",
+            json!({"trigger":"overflow"}),
+            700,
         );
         assert_eq!(bad.disposition, "partial");
         assert_eq!(fs::read(directory.join("lifecycle.json")).unwrap(), before);
@@ -1236,11 +1273,10 @@ fn byte_pressure_is_pool_local_with_maximal_valid_metadata() {
     use wezterm_attention::observations::{
         Actor, NativeCorrelation, ObservationBody, ResultSurface, ToolClass,
     };
-    let cases: Value =
-        serde_json::from_str(include_str!("../fixtures/lifecycle/observations.json")).unwrap();
     for requests in [false, true] {
         let mut snapshot: LifecycleSnapshot =
-            serde_json::from_value(cases["cases"][1]["value"].clone()).unwrap();
+            serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone())
+                .unwrap();
         snapshot.provider = wezterm_attention::protocol::Provider::Claude;
         let mut item = snapshot.pools.general.observations[0].clone();
         item.source_version = Some("v".repeat(256));
@@ -1301,66 +1337,60 @@ fn byte_pressure_is_pool_local_with_maximal_valid_metadata() {
     }
 }
 
-#[test]
-fn native_codex_async_tool_hooks_reach_the_snapshot() {
-    // This drives a real Codex checkout, which is an external source tree rather
-    // than something the repository can provide. It used to fall back to one
-    // developer's clone path, so it passed there and failed everywhere else.
-    // Absent the variable it now says what it needs and stops, rather than
-    // failing the gate on a machine that simply has no Codex source.
-    // An empty value is absent. `env::var` returns Ok("") for it while the gate's
-    // own `-n` test calls it unset, so without this the gate announces SKIPPED
-    // and then fails here.
-    let Some(codex_source) = std::env::var("ATTENTION_CODEX_SOURCE")
+fn codex_source(test: &str) -> Option<String> {
+    // An empty value is absent, matching the full gate's environment check.
+    let source = std::env::var("ATTENTION_CODEX_SOURCE")
         .ok()
-        .filter(|value| !value.is_empty())
-    else {
-        eprintln!(
-            "SKIPPED native_codex_async_tool_hooks_reach_the_snapshot: set ATTENTION_CODEX_SOURCE to a Codex checkout to run it"
-        );
-        return;
-    };
-    let setup = Setup::new();
-    setup.claim();
-    let bridge = setup._scratch.0.join("native-bridge");
-    fs::create_dir_all(bridge.join("bin")).unwrap();
-    std::os::unix::fs::symlink(
-        env!("CARGO_BIN_EXE_attention"),
-        bridge.join("bin/attention"),
-    )
-    .unwrap();
+        .filter(|value| !value.is_empty());
+    if source.is_none() {
+        eprintln!("SKIPPED {test}: set ATTENTION_CODEX_SOURCE to a Codex checkout to run it");
+    }
+    source
+}
+
+fn codex_probe(setup: &Setup, bridge: &Path, source: &str) -> Command {
     let node = executables::resolve("node");
-    // The probe this runs spawns codex itself, so it has to be reachable on the
-    // PATH handed to the child, not only on the PATH that started cargo.
     let codex = executables::resolve("codex");
-    let output = Command::new(&node)
+    let mut command = Command::new(&node);
+    command
         .env_clear()
         .envs(&setup.env)
         .env("PATH", executables::child_path(&[], &[&node, &codex]))
-        // Hand the probe the executable that was selected here. A PATH cannot
-        // carry two independent selections: either directory on it may contain
-        // both program names, so letting the probe search again can hand it a
-        // different codex than this test chose.
+        // Node and Codex may both exist in either directory on PATH.
         .env("ATTENTION_TEST_CODEX", &codex)
-        .env("WEZTERM_ATTENTION_ROOT", &bridge)
-        .env("ATTENTION_CODEX_SOURCE", codex_source)
+        .env("WEZTERM_ATTENTION_ROOT", bridge)
+        .env("ATTENTION_CODEX_SOURCE", source)
         .arg(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/javascript/lifecycle_contact_probe.mjs"),
-        )
-        .output()
-        .unwrap();
+        );
+    command
+}
+
+#[track_caller]
+fn codex_report(output: &Output) -> Value {
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    serde_json::from_slice(&output.stdout).expect("Codex probe report")
+}
+
+#[test]
+fn native_codex_async_tool_hooks_reach_the_snapshot() {
+    let Some(codex_source) = codex_source("native_codex_async_tool_hooks_reach_the_snapshot")
+    else {
+        return;
+    };
+    let setup = Setup::claimed();
+    let bridge = bridge_dir(&setup, "native-bridge");
+    let output = codex_probe(&setup, &bridge, &codex_source)
+        .output()
+        .unwrap();
+    let report = codex_report(&output);
     let session = report["session_id"].as_str().unwrap();
-    let record: Value = serde_json::from_slice(
-        &fs::read(setup.binding_dir("codex", session).join("lifecycle.json")).unwrap(),
-    )
-    .unwrap();
+    let record: Value = read_json_file(setup.binding_dir("codex", session).join("lifecycle.json"));
     assert!(
         record["pools"]["requests"]["observations"]
             .as_array()
@@ -1368,93 +1398,27 @@ fn native_codex_async_tool_hooks_reach_the_snapshot() {
             .iter()
             .any(|item| item["kind"] == "tool_result" && item["question_mode"] == "nonblocking")
     );
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let result_path = setup._scratch.0.join("native-consumer-smoke");
-    let (address, _) = pane_address(&setup.env).unwrap();
-    let wire =
-        json!({"wire":2,"address":address,"launch_id":setup.env["WEZTERM_ATTENTION_LAUNCH_ID"]});
-    let wezterm = executables::resolve("wezterm");
-    let output = Command::new(&wezterm)
-        .env_clear()
-        .env("PATH", executables::child_path(&[], &[&wezterm]))
-        .env("WEZTERM_ATTENTION_TEST_ROOT", &root)
-        .env("WEZTERM_ATTENTION_SMOKE_RESULT", &result_path)
-        .env(
-            "WEZTERM_ATTENTION_LIFECYCLE_FIXTURE_DIR",
-            &setup.env["WEZTERM_ATTENTION_DIR"],
-        )
-        .env("WEZTERM_ATTENTION_LIFECYCLE_FIXTURE_WIRE", wire.to_string())
-        .env("WEZTERM_ATTENTION_LIFECYCLE_SCENARIO", "publication")
-        .arg("--config-file")
-        .arg(root.join("tests/lua/wezterm_protocol_smoke.lua"))
-        .args(["show-keys", "--lua"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let result = fs::read_to_string(result_path).unwrap();
-    assert!(result.starts_with("ok -"), "{result}");
+    check_lifecycle_smoke(&setup, "native-consumer-smoke", Some("publication"));
 }
 
 #[test]
 #[ignore = "requires test-only xterm/headless; the full gate supplies its module path"]
 fn native_codex_queued_input_is_not_blocked_by_a_pending_question() {
-    // This drives a real Codex checkout, which is an external source tree rather
-    // than something the repository can provide. It used to fall back to one
-    // developer's clone path, so it passed there and failed everywhere else.
-    // Absent the variable it now says what it needs and stops, rather than
-    // failing the gate on a machine that simply has no Codex source.
-    // An empty value is absent. `env::var` returns Ok("") for it while the gate's
-    // own `-n` test calls it unset, so without this the gate announces SKIPPED
-    // and then fails here.
-    let Some(codex_source) = std::env::var("ATTENTION_CODEX_SOURCE")
-        .ok()
-        .filter(|value| !value.is_empty())
+    let Some(codex_source) =
+        codex_source("native_codex_queued_input_is_not_blocked_by_a_pending_question")
     else {
-        eprintln!(
-            "SKIPPED native_codex_queued_input_is_not_blocked_by_a_pending_question: set ATTENTION_CODEX_SOURCE to a Codex checkout to run it"
-        );
         return;
     };
-    let setup = Setup::new();
-    setup.claim();
-    let bridge = setup._scratch.0.join("native-ui-bridge");
-    fs::create_dir_all(bridge.join("bin")).unwrap();
-    std::os::unix::fs::symlink(
-        env!("CARGO_BIN_EXE_attention"),
-        bridge.join("bin/attention"),
-    )
-    .unwrap();
+    let setup = Setup::claimed();
+    let bridge = bridge_dir(&setup, "native-ui-bridge");
     let module = std::env::var("ATTENTION_XTERM_MODULE")
         .expect("set the disposable xterm/headless module path");
-    let node = executables::resolve("node");
-    // The probe this runs spawns codex itself, so it has to be reachable on the
-    // PATH handed to the child, not only on the PATH that started cargo.
-    let codex = executables::resolve("codex");
-    let output = Command::new(&node)
-        .env_clear()
-        .envs(&setup.env)
-        .env("PATH", executables::child_path(&[], &[&node, &codex]))
-        // Hand the probe the executable that was selected here. A PATH cannot
-        // carry two independent selections: either directory on it may contain
-        // both program names, so letting the probe search again can hand it a
-        // different codex than this test chose.
-        .env("ATTENTION_TEST_CODEX", &codex)
-        .env("WEZTERM_ATTENTION_ROOT", &bridge)
+    let output = codex_probe(&setup, &bridge, &codex_source)
         .env("ATTENTION_NATIVE_UI", "1")
-        .env("ATTENTION_CODEX_SOURCE", codex_source)
         .env("ATTENTION_XTERM_MODULE", module)
-        .arg(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/javascript/lifecycle_contact_probe.mjs"),
-        )
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report = codex_report(&output);
     assert_eq!(report["ui_question_and_queue"], true);
     assert_eq!(report["queue_drained"], true);
     assert_eq!(report["exact_prompt_deliveries"], true);
@@ -1466,20 +1430,8 @@ fn every_active_lifecycle_row_reaches_the_production_writer() {
         serde_json::from_str(include_str!("../fixtures/lifecycle/contact-cases.json")).unwrap();
     for row in registry["rows"].as_array().unwrap() {
         for case in row["cases"].as_array().unwrap() {
-            let setup = Setup::new();
-            setup.claim();
             let provider = case["provider"].as_str().unwrap();
-            let (start, patch) = if provider == "pi" {
-                ("session_start", json!({"start_source":"startup"}))
-            } else if provider == "agy" {
-                ("SessionStart", json!({}))
-            } else {
-                ("SessionStart", json!({"source":"startup"}))
-            };
-            setup.apply(
-                &event(provider, start, "coverage", patch),
-                "00000000000000000200",
-            );
+            let setup = Setup::started(provider, "coverage");
             let name = case["event"].as_str().unwrap();
             let mut patch = case["patch"].clone();
             if provider == "agy" {
@@ -1550,9 +1502,7 @@ fn every_active_lifecycle_row_reaches_the_production_writer() {
                 );
             }
             if from_child && name == "PermissionRequest" {
-                let activity: Value =
-                    serde_json::from_slice(&fs::read(directory.join("activity.json")).unwrap())
-                        .unwrap();
+                let activity: Value = read_json_file(directory.join("activity.json"));
                 assert_eq!(
                     activity["type"], "notify",
                     "a child waiting for permission waits for the user"
@@ -1584,20 +1534,13 @@ fn launch_rotation_after_resolution_cannot_add_old_execution_facts() {
             Ok("00000000012345678900".into())
         }
     }
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event("codex", "SessionStart", "old", json!({"source":"startup"})),
-        "00000000000000000200",
-    );
-    setup.apply(
-        &event(
-            "codex",
-            "PreToolUse",
-            "old",
-            json!({"tool_name":"shell","tool_use_id":"first"}),
-        ),
-        "00000000000000000250",
+    let setup = Setup::started("codex", "old");
+    setup.apply_hook(
+        "codex",
+        "PreToolUse",
+        "old",
+        json!({"tool_name":"shell","tool_use_id":"first"}),
+        250,
     );
     let path = setup.binding_dir("codex", "old").join("lifecycle.json");
     let before = fs::read(&path).unwrap();
@@ -1708,25 +1651,24 @@ fn write_agy_child_link(
     child_dir
 }
 
-fn run_hook(setup: &Setup, arguments: &[&str], payload: &Value) -> std::process::Output {
-    let mut child = rust_command(setup)
-        .args(arguments)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn hook");
-    child
-        .stdin
-        .take()
-        .expect("hook stdin")
-        .write_all(
-            serde_json::to_string(payload)
-                .expect("payload JSON")
-                .as_bytes(),
-        )
-        .expect("write hook payload");
-    child.wait_with_output().expect("wait for hook")
+#[track_caller]
+fn run_hook(setup: &Setup, arguments: &[&str], payload: &Value) -> Output {
+    run_with_json(rust_command(setup).args(arguments), payload)
+}
+
+fn event_hook(
+    setup: &Setup,
+    provider: &str,
+    name: &str,
+    flags: &[&str],
+    payload: &Value,
+) -> Output {
+    run_with_json(
+        rust_command(setup)
+            .args(["hooks", "event", provider, name])
+            .args(flags),
+        payload,
+    )
 }
 
 fn payload(provider: &str, event: &str, session: &str, patch: Value) -> Value {
@@ -1774,7 +1716,20 @@ fn load_fixture(name: &str) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/providers")
         .join(format!("{name}.json"));
-    serde_json::from_slice(&fs::read(path).expect("read provider fixture")).expect("fixture JSON")
+    read_json_file(path)
+}
+
+fn provider_fixture_payload(provider: &str, fixture: &Value, case: &Value) -> Value {
+    let mut payload = fixture["base"].clone();
+    match provider {
+        "agy" => payload["hookEventName"] = case["event"].clone(),
+        "pi" => {}
+        _ => payload["hook_event_name"] = case["event"].clone(),
+    }
+    if let (Some(target), Some(patch)) = (payload.as_object_mut(), case["patch"].as_object()) {
+        target.extend(patch.clone());
+    }
+    payload
 }
 
 #[test]
@@ -1784,20 +1739,7 @@ fn provider_fixtures_equal_the_closed_action_vocabulary() {
     for provider in ["claude", "codex", "pi", "agy"] {
         let fixture = load_fixture(provider);
         for case in fixture["cases"].as_array().expect("fixture cases") {
-            let mut payload = fixture["base"].clone();
-            if provider == "agy" {
-                payload["hookEventName"] = case["event"].clone();
-            } else if provider != "pi" {
-                payload["hook_event_name"] = case["event"].clone();
-            }
-            if let (Some(target), Some(patch)) = (
-                payload.as_object_mut(),
-                case.get("patch").and_then(Value::as_object),
-            ) {
-                for (key, value) in patch {
-                    target.insert(key.clone(), value.clone());
-                }
-            }
+            let mut payload = provider_fixture_payload(provider, &fixture, case);
             if provider == "agy"
                 && let Some(parent_id) = case.get("child_of").and_then(Value::as_str)
             {
@@ -1872,21 +1814,10 @@ fn hook_description_is_exhaustive_read_only_and_pins_public_fields() {
                 .iter()
                 .filter(|case| case["event"] == *callback)
             {
-                let mut payload = fixture["base"].clone();
-                if provider == "agy" {
-                    payload["hookEventName"] = json!(callback);
-                } else if provider != "pi" {
-                    payload["hook_event_name"] = json!(callback);
-                }
-                if let Some(patch) = case["patch"].as_object() {
-                    for (k, v) in patch {
-                        payload[k] = v.clone();
-                    }
-                }
                 cases.push(parse_provider_event(
                     provider,
                     callback,
-                    &payload,
+                    &provider_fixture_payload(provider, &fixture, case),
                     &BTreeMap::new(),
                 ));
             }
@@ -2063,8 +1994,7 @@ fn setup_guide_hook_blocks_register_exactly_the_described_rows() {
 
 #[test]
 fn nested_startup_conflicts_and_nested_resume_replaces() {
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     let initial = event(
         "claude",
         "SessionStart",
@@ -2097,7 +2027,7 @@ fn nested_startup_conflicts_and_nested_resume_replaces() {
         setup.apply(&resume, "00000000000000000400").disposition,
         "replaced"
     );
-    let (rows, _) = read_bindings(&state_root(&setup.env).expect("state root")).expect("bindings");
+    let (rows, _) = read_bindings(&setup.state_root()).expect("bindings");
     assert!(
         rows.iter()
             .any(|row| row.provider_session_id == "session-b" && row.current)
@@ -2106,15 +2036,7 @@ fn nested_startup_conflicts_and_nested_resume_replaces() {
 
 #[test]
 fn prompt_return_clears_lead_only_and_newer_hook_reactivates() {
-    let setup = Setup::new();
-    setup.claim();
-    let binding = event(
-        "claude",
-        "SessionStart",
-        "session-a",
-        json!({"source":"startup"}),
-    );
-    setup.apply(&binding, "00000000000000000200");
+    let setup = Setup::started("claude", "session-a");
     let thinking = event(
         "claude",
         "PreToolUse",
@@ -2130,9 +2052,7 @@ fn prompt_return_clears_lead_only_and_newer_hook_reactivates() {
     );
     setup.apply(&child, "00000000000000000350");
     let binding_dir = setup.binding_dir("claude", "session-a");
-    let activity: Value =
-        serde_json::from_slice(&fs::read(binding_dir.join("activity.json")).expect("activity"))
-            .expect("activity JSON");
+    let activity: Value = read_json_file(binding_dir.join("activity.json"));
     assert_eq!(activity["type"], "thinking");
     assert_eq!(
         live_child_ids(&setup, "claude", "session-a"),
@@ -2152,42 +2072,26 @@ fn prompt_return_clears_lead_only_and_newer_hook_reactivates() {
         setup.apply(&thinking, "00000000000000000500").disposition,
         "applied"
     );
-    let activity: Value =
-        serde_json::from_slice(&fs::read(binding_dir.join("activity.json")).expect("activity"))
-            .expect("activity JSON");
+    let activity: Value = read_json_file(binding_dir.join("activity.json"));
     assert!(activity.get("publication_id").is_none());
 }
 
 #[test]
 fn codex_parent_stop_clears_children_with_the_same_observation() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "codex",
-            "SessionStart",
-            "thread-a",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
+    let setup = Setup::started("codex", "thread-a");
+    setup.apply_hook(
+        "codex",
+        "PreToolUse",
+        "thread-a",
+        json!({"tool_name":"shell","agent_id":"child-a","agent_type":"worker"}),
+        300,
     );
-    setup.apply(
-        &event(
-            "codex",
-            "PreToolUse",
-            "thread-a",
-            json!({"tool_name":"shell","agent_id":"child-a","agent_type":"worker"}),
-        ),
-        "00000000000000000300",
-    );
-    setup.apply(
-        &event(
-            "codex",
-            "PreToolUse",
-            "thread-a",
-            json!({"tool_name":"shell","agent_id":"child-b","agent_type":"worker"}),
-        ),
-        "00000000000000000350",
+    setup.apply_hook(
+        "codex",
+        "PreToolUse",
+        "thread-a",
+        json!({"tool_name":"shell","agent_id":"child-b","agent_type":"worker"}),
+        350,
     );
     let stop = event(
         "codex",
@@ -2199,10 +2103,7 @@ fn codex_parent_stop_clears_children_with_the_same_observation() {
         setup.apply(&stop, "00000000000000000400").disposition,
         "applied"
     );
-    let set: Value = serde_json::from_slice(
-        &fs::read(setup.binding_dir("codex", "thread-a").join("children.json")).expect("child set"),
-    )
-    .expect("child set JSON");
+    let set: Value = read_json_file(setup.binding_dir("codex", "thread-a").join("children.json"));
     assert_eq!(
         set["parent_clear"]["observed_mono_ns"],
         "00000000000000000400"
@@ -2216,17 +2117,7 @@ fn codex_parent_stop_clears_children_with_the_same_observation() {
 
 #[test]
 fn duplicate_codex_stop_keeps_a_child_newer_than_the_surviving_activity() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "codex",
-            "SessionStart",
-            "thread-a",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
+    let setup = Setup::started("codex", "thread-a");
     let stop = event(
         "codex",
         "Stop",
@@ -2234,20 +2125,15 @@ fn duplicate_codex_stop_keeps_a_child_newer_than_the_surviving_activity() {
         json!({"stop_hook_active":false}),
     );
     setup.apply(&stop, "00000000000000000300");
-    setup.apply(
-        &event(
-            "codex",
-            "PreToolUse",
-            "thread-a",
-            json!({"tool_name":"shell","agent_id":"child-a","agent_type":"worker"}),
-        ),
-        "00000000000000000400",
+    setup.apply_hook(
+        "codex",
+        "PreToolUse",
+        "thread-a",
+        json!({"tool_name":"shell","agent_id":"child-a","agent_type":"worker"}),
+        400,
     );
     setup.apply(&stop, "00000000000000000500");
-    let set: Value = serde_json::from_slice(
-        &fs::read(setup.binding_dir("codex", "thread-a").join("children.json")).expect("child set"),
-    )
-    .expect("child set JSON");
+    let set: Value = read_json_file(setup.binding_dir("codex", "thread-a").join("children.json"));
     assert_eq!(
         set["parent_clear"]["observed_mono_ns"],
         "00000000000000000300"
@@ -2300,84 +2186,31 @@ fn malformed_agent_type_is_ignored_and_long_paths_use_the_path_limit() {
 
 #[test]
 fn stale_pi_clear_preserves_newer_activity_and_review() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "pi",
-            "session_start",
-            "pi-a",
-            json!({"start_source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
+    let setup = Setup::started("pi", "pi-a");
     let clear = event("pi", "bus", "pi-a", json!({"state":"clear"}));
     setup.apply(&clear, "00000000000000000300");
-    setup.apply(
-        &event("pi", "agent_start", "pi-a", json!({})),
-        "00000000000000000400",
-    );
-    setup.apply(
-        &event("pi", "bus", "pi-a", json!({"state":"review"})),
-        "00000000000000000450",
-    );
+    setup.apply_hook("pi", "agent_start", "pi-a", json!({}), 400);
+    setup.apply_hook("pi", "bus", "pi-a", json!({"state":"review"}), 450);
     let result = setup.apply(&clear, "00000000000000000250");
     assert_eq!(result.disposition, "ignored");
-    let root = state_root(&setup.env).expect("state root");
-    let (address, _) = pane_address(&setup.env).expect("address");
-    let review = pane_dir(&root, &address).join("reviews").join(format!(
-        "{}.json",
-        wezterm_attention::protocol::sha256_hex(b"pi-bus")
-    ));
+    let review = setup.review_path("pi-bus");
     assert!(review.exists());
 }
 
 #[test]
 fn a_settle_covered_by_a_later_clear_is_ignored() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "pi",
-            "session_start",
-            "pi-a",
-            json!({"start_source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    setup.apply(
-        &event("pi", "agent_start", "pi-a", json!({})),
-        "00000000000000000300",
-    );
-    setup.apply(
-        &event("pi", "bus", "pi-a", json!({"state":"clear"})),
-        "00000000000000000500",
-    );
-    let result = setup.apply(
-        &event("pi", "agent_settled", "pi-a", json!({})),
-        "00000000000000000400",
-    );
+    let setup = Setup::started("pi", "pi-a");
+    setup.apply_hook("pi", "agent_start", "pi-a", json!({}), 300);
+    setup.apply_hook("pi", "bus", "pi-a", json!({"state":"clear"}), 500);
+    let result = setup.apply_hook("pi", "agent_settled", "pi-a", json!({}), 400);
     assert_eq!(result.disposition, "ignored");
 }
 
 #[test]
 fn delayed_pi_clear_cannot_remove_a_new_launch_review() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "pi",
-            "session_start",
-            "pi-a",
-            json!({"start_source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    let root = state_root(&setup.env).expect("state root");
-    let (address, _) = pane_address(&setup.env).expect("address");
-    let pane = pane_dir(&root, &address);
-    let launch_id = setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].clone();
-    let launch = launch_dir(&root, &address, &launch_id);
+    let setup = Setup::started("pi", "pi-a");
+    let pane = setup.pane_dir();
+    let launch = setup.launch_dir();
     let old_payload = payload("pi", "bus", "pi-a", json!({"state":"clear"}));
 
     let (child, review_before) = with_lock(&launch.join(".lock"), Duration::from_secs(2), || {
@@ -2411,9 +2244,7 @@ fn delayed_pi_clear_cannot_remove_a_new_launch_review() {
 
         let next_launch = "00000000-0000-4000-8000-000000000499";
         let claim_path = pane.join("claim.json");
-        let mut claim: Value =
-            serde_json::from_slice(&fs::read(&claim_path).expect("read old claim"))
-                .expect("claim JSON");
+        let mut claim: Value = read_json_file(&claim_path);
         claim["launch_id"] = json!(next_launch);
         claim["observed_mono_ns"] = json!("00000000000000000300");
         atomic_replace(&claim_path, &claim).expect("replace claim");
@@ -2465,20 +2296,9 @@ fn delayed_pi_clear_cannot_remove_a_new_launch_review() {
 
 #[test]
 fn future_review_is_never_deleted_or_replaced() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "pi",
-            "session_start",
-            "pi-a",
-            json!({"start_source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    let root = state_root(&setup.env).expect("state root");
+    let setup = Setup::started("pi", "pi-a");
     let (address, _) = pane_address(&setup.env).expect("address");
-    let pane = pane_dir(&root, &address);
+    let pane = pane_dir(&setup.state_root(), &address);
     let owner_key = wezterm_attention::protocol::sha256_hex(b"pi-bus");
     let review_path = pane.join("reviews").join(format!("{owner_key}.json"));
     let future = serde_json::to_vec(&json!({
@@ -2511,21 +2331,8 @@ fn future_review_is_never_deleted_or_replaced() {
 
 #[test]
 fn fresh_manual_activity_is_fenced_by_an_existing_clear() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "pi",
-            "session_start",
-            "pi-a",
-            json!({"start_source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    setup.apply(
-        &event("pi", "bus", "pi-a", json!({"state":"clear"})),
-        "00000000000000000400",
-    );
+    let setup = Setup::started("pi", "pi-a");
+    setup.apply_hook("pi", "bus", "pi-a", json!({"state":"clear"}), 400);
     let result = apply_mark_activity(
         &setup.env,
         "thinking",
@@ -2618,20 +2425,8 @@ fn real_macos_controlling_tty_path_is_rejected_in_a_pty_child() {
 
 #[test]
 fn every_review_writer_obeys_claim_and_owner_locks() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "pi",
-            "session_start",
-            "pi-a",
-            json!({"start_source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    let root = state_root(&setup.env).expect("state root");
-    let (address, _) = pane_address(&setup.env).expect("address");
-    let pane = pane_dir(&root, &address);
+    let setup = Setup::started("pi", "pi-a");
+    let pane = setup.pane_dir();
     let owner_key = wezterm_attention::protocol::sha256_hex(b"pi-bus");
     let owner_lock = pane.join("reviews").join(format!(".{owner_key}.lock"));
     let review = event("pi", "bus", "pi-a", json!({"state":"review"}));
@@ -2654,36 +2449,22 @@ fn every_review_writer_obeys_claim_and_owner_locks() {
 
 #[test]
 fn same_session_resume_reopens_an_older_end() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "claude",
-            "SessionStart",
-            "session-a",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
+    let setup = Setup::started("claude", "session-a");
+    setup.apply_hook(
+        "claude",
+        "SessionEnd",
+        "session-a",
+        json!({"reason":"other"}),
+        300,
     );
-    setup.apply(
-        &event(
-            "claude",
-            "SessionEnd",
-            "session-a",
-            json!({"reason":"other"}),
-        ),
-        "00000000000000000300",
+    setup.apply_hook(
+        "claude",
+        "SessionStart",
+        "session-a",
+        json!({"source":"resume"}),
+        400,
     );
-    setup.apply(
-        &event(
-            "claude",
-            "SessionStart",
-            "session-a",
-            json!({"source":"resume"}),
-        ),
-        "00000000000000000400",
-    );
-    let (rows, _) = read_bindings(&state_root(&setup.env).expect("state root")).expect("bindings");
+    let (rows, _) = read_bindings(&setup.state_root()).expect("bindings");
     assert_eq!(rows[0].binding_phase, "active");
     let second_end = event(
         "claude",
@@ -2695,7 +2476,7 @@ fn same_session_resume_reopens_an_older_end() {
         setup.apply(&second_end, "00000000000000000500").disposition,
         "applied"
     );
-    let (rows, _) = read_bindings(&state_root(&setup.env).expect("state root")).expect("bindings");
+    let (rows, _) = read_bindings(&setup.state_root()).expect("bindings");
     assert_eq!(rows[0].binding_phase, "ended");
 }
 
@@ -2729,28 +2510,13 @@ fn non_start_without_a_claim_is_stale_for_every_provider() {
 
 #[test]
 fn pi_review_and_clear_share_the_current_binding_without_ending_it() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "pi",
-            "session_start",
-            "pi-a",
-            json!({"start_source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
+    let setup = Setup::started("pi", "pi-a");
     let review = event("pi", "bus", "pi-a", json!({"state":"review"}));
     assert_eq!(
         setup.apply(&review, "00000000000000000300").disposition,
         "applied"
     );
-    let root = state_root(&setup.env).expect("state root");
-    let (address, _) = pane_address(&setup.env).expect("address");
-    let review_path = pane_dir(&root, &address).join("reviews").join(format!(
-        "{}.json",
-        wezterm_attention::protocol::sha256_hex(b"pi-bus")
-    ));
+    let review_path = setup.review_path("pi-bus");
     assert!(review_path.exists());
     let clear = event("pi", "bus", "pi-a", json!({"state":"clear"}));
     assert_eq!(
@@ -2765,44 +2531,25 @@ fn pi_review_and_clear_share_the_current_binding_without_ending_it() {
 
 #[test]
 fn manual_mark_targets_the_launch_and_a_duplicate_renews_its_time_limit() {
-    let setup = Setup::new();
-    setup.claim();
-    let first = apply_mark_activity(
-        &setup.env,
-        "notify",
-        "manual",
-        Some(7),
-        Some("ready"),
-        Some(60_000),
-        "00000000000000000200",
-        "00000000012345678900",
-    )
-    .expect("manual mark");
+    let setup = Setup::claimed();
+    let notify = |observed| {
+        apply_mark_activity(
+            &setup.env,
+            "notify",
+            "manual",
+            Some(7),
+            Some("ready"),
+            Some(60_000),
+            observed,
+            "00000000012345678900",
+        )
+    };
+    let first = notify("00000000000000000200").expect("manual mark");
     assert_eq!(first.disposition, "applied");
-    let unchanged = apply_mark_activity(
-        &setup.env,
-        "notify",
-        "manual",
-        Some(7),
-        Some("ready"),
-        Some(60_000),
-        "00000000000000000250",
-        "00000000012345678900",
-    )
-    .expect("unchanged duplicate manual mark");
+    let unchanged = notify("00000000000000000250").expect("unchanged duplicate manual mark");
     assert_eq!(unchanged.disposition, "renewed");
     assert_eq!(unchanged.event_id, first.event_id);
-    let duplicate = apply_mark_activity(
-        &setup.env,
-        "notify",
-        "manual",
-        Some(7),
-        Some("ready"),
-        Some(60_000),
-        "00000000000000000300",
-        "00000000012345678900",
-    )
-    .expect("duplicate manual mark");
+    let duplicate = notify("00000000000000000300").expect("duplicate manual mark");
     assert_eq!(duplicate.disposition, "renewed");
     assert_eq!(
         apply_mark_activity(
@@ -2826,12 +2573,7 @@ fn manual_mark_targets_the_launch_and_a_duplicate_renews_its_time_limit() {
             .disposition,
         "applied"
     );
-    let root = state_root(&setup.env).expect("state root");
-    let (address, _) = pane_address(&setup.env).expect("address");
-    let review = pane_dir(&root, &address).join("reviews").join(format!(
-        "{}.json",
-        wezterm_attention::protocol::sha256_hex(b"manual")
-    ));
+    let review = setup.review_path("manual");
     assert!(review.exists());
     apply_mark_clear(&setup.env, "manual", "00000000000000000500").expect("clear review");
     assert!(!review.exists());
@@ -2839,8 +2581,7 @@ fn manual_mark_targets_the_launch_and_a_duplicate_renews_its_time_limit() {
 
 #[test]
 fn a_mark_past_the_frame_or_ttl_limit_is_refused_and_one_at_the_limit_applies() {
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     let limits = &wezterm_attention::protocol::manifest()
         .expect("manifest")
         .limits;
@@ -2871,19 +2612,17 @@ fn a_mark_past_the_frame_or_ttl_limit_is_refused_and_one_at_the_limit_applies() 
     );
 }
 
+#[track_caller]
+fn write_foreign_pointer(setup: &Setup) {
+    let pointer = setup.launch_dir().join("current-binding.json");
+    let mut foreign: Value = read_json_file(&pointer);
+    foreign["address"]["pane_id"] = json!("99");
+    atomic_replace(&pointer, &foreign).expect("write foreign pointer");
+}
+
 #[test]
 fn hooks_event_debug_uses_stderr_and_lifecycle_errors_are_non_strict() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "claude",
-            "SessionStart",
-            "session-a",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
+    let setup = Setup::started("claude", "session-a");
     let payload = payload(
         "claude",
         "PreToolUse",
@@ -2900,16 +2639,7 @@ fn hooks_event_debug_uses_stderr_and_lifecycle_errors_are_non_strict() {
     let envelope: Value = serde_json::from_slice(&debug.stderr).expect("debug envelope on stderr");
     assert_eq!(envelope["status"], "ok");
 
-    let pointer = setup
-        .binding_dir("claude", "session-a")
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("launch path")
-        .join("current-binding.json");
-    let mut foreign: Value =
-        serde_json::from_slice(&fs::read(&pointer).expect("pointer")).expect("pointer JSON");
-    foreign["address"]["pane_id"] = json!("99");
-    atomic_replace(&pointer, &foreign).expect("write foreign pointer");
+    write_foreign_pointer(&setup);
     let non_strict = run_hook(
         &setup,
         &["hooks", "event", "claude", "PreToolUse"],
@@ -2930,8 +2660,7 @@ fn hooks_event_debug_uses_stderr_and_lifecycle_errors_are_non_strict() {
 /// admits no scope; its undelivered consumer still fails `--strict`.
 #[test]
 fn a_repeated_end_with_an_undelivered_consumer_still_fails_strict() {
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     for (name, session, patch, observation) in [
         (
             "SessionStart",
@@ -2985,8 +2714,7 @@ fn a_repeated_end_with_an_undelivered_consumer_still_fails_strict() {
 
 #[test]
 fn a_known_event_skipped_on_purpose_passes_strict_and_says_why_only_under_debug() {
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     for (provider, name, patch, reason) in [
         (
             "claude",
@@ -3088,17 +2816,7 @@ fn a_known_event_skipped_on_purpose_passes_strict_and_says_why_only_under_debug(
 
 #[test]
 fn hook_observation_is_captured_before_waiting_for_stdin() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "claude",
-            "SessionStart",
-            "session-a",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
+    let setup = Setup::started("claude", "session-a");
     let payload = payload(
         "claude",
         "PreToolUse",
@@ -3133,15 +2851,11 @@ fn hook_observation_is_captured_before_waiting_for_stdin() {
         .expect("deliver hook payload");
     let output = child.wait_with_output().expect("wait for hook");
     assert!(output.status.success());
-    let activity: Value = serde_json::from_slice(
-        &fs::read(
-            setup
-                .binding_dir("claude", "session-a")
-                .join("activity.json"),
-        )
-        .expect("activity"),
-    )
-    .expect("activity JSON");
+    let activity: Value = read_json_file(
+        setup
+            .binding_dir("claude", "session-a")
+            .join("activity.json"),
+    );
     let observed = activity["observed_mono_ns"]
         .as_str()
         .expect("observation")
@@ -3153,41 +2867,9 @@ fn hook_observation_is_captured_before_waiting_for_stdin() {
 
 #[test]
 fn prompt_return_failure_does_not_block_tty_publication() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "claude",
-            "SessionStart",
-            "session-a",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    let pointer = setup
-        .binding_dir("claude", "session-a")
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("launch path")
-        .join("current-binding.json");
-    let mut foreign: Value =
-        serde_json::from_slice(&fs::read(&pointer).expect("pointer")).expect("pointer JSON");
-    foreign["address"]["pane_id"] = json!("99");
-    atomic_replace(&pointer, &foreign).expect("write foreign pointer");
-    let mut master = 0;
-    let mut slave = 0;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let setup = Setup::started("claude", "session-a");
+    write_foreign_pointer(&setup);
+    let (master, slave) = pty::open_pty();
     let stdin = unsafe { fs::File::from_raw_fd(libc::dup(slave)) };
     let output = rust_command(&setup)
         .args(["hooks", "publish", "--json"])
@@ -3238,52 +2920,41 @@ fn bindings_rejects_invalid_realm_and_provider_filters() {
     }
 }
 
-#[test]
-fn stop_after_an_acknowledged_stop_publishes_a_fresh_event_id() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "claude",
-            "SessionStart",
-            "relight",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
-    );
-    let first = setup.apply(
-        &event("claude", "Stop", "relight", json!({})),
-        "00000000000000000300",
-    );
-    assert_eq!(first.disposition, "applied");
-    let acknowledged = first
-        .event_id
-        .clone()
-        .expect("first stop publishes an event id");
-    let binding_dir = setup.binding_dir("claude", "relight");
-    let activity: Value = serde_json::from_slice(
-        &fs::read(binding_dir.join("activity.json")).expect("read activity"),
-    )
-    .expect("activity JSON");
-    // The plugin acknowledges a focused pane by naming the publication it showed;
-    // it never writes activity-clear.json.
+// The plugin acknowledges a focused pane by naming the publication it showed.
+#[track_caller]
+fn acknowledge(directory: &Path, activity_event_id: &str, event_id: &str) {
+    let activity: Value = read_json_file(directory.join("activity.json"));
     atomic_replace(
-        &binding_dir.join("ack.json"),
+        &directory.join("ack.json"),
         &json!({
             "kind": "acknowledgement",
             "schema": activity["schema"],
             "address": activity["address"],
             "launch_id": activity["launch_id"],
             "target": activity["target"],
-            "activity_event_id": acknowledged,
-            "event_id": "00000000-0000-4000-8000-000000000501",
+            "activity_event_id": activity_event_id,
+            "event_id": event_id,
         }),
     )
     .expect("write acknowledgement");
-    let second = setup.apply(
-        &event("claude", "Stop", "relight", json!({})),
-        "00000000000000000400",
+}
+
+#[test]
+fn stop_after_an_acknowledged_stop_publishes_a_fresh_event_id() {
+    let setup = Setup::started("claude", "relight");
+    let first = setup.apply_hook("claude", "Stop", "relight", json!({}), 300);
+    assert_eq!(first.disposition, "applied");
+    let acknowledged = first
+        .event_id
+        .clone()
+        .expect("first stop publishes an event id");
+    let binding_dir = setup.binding_dir("claude", "relight");
+    acknowledge(
+        &binding_dir,
+        &acknowledged,
+        "00000000-0000-4000-8000-000000000501",
     );
+    let second = setup.apply_hook("claude", "Stop", "relight", json!({}), 400);
     assert_eq!(second.disposition, "applied");
     assert_ne!(second.event_id.as_deref(), Some(acknowledged.as_str()));
     assert!(!binding_dir.join("activity-clear.json").exists());
@@ -3291,51 +2962,29 @@ fn stop_after_an_acknowledged_stop_publishes_a_fresh_event_id() {
 
 #[test]
 fn manual_mark_after_an_acknowledged_mark_publishes_a_fresh_event_id() {
-    let setup = Setup::new();
-    setup.claim();
-    let first = apply_mark_activity(
-        &setup.env,
-        "notify",
-        "manual",
-        None,
-        None,
-        None,
-        "00000000000000000200",
-        "00000000012345678900",
-    )
-    .expect("manual mark");
+    let setup = Setup::claimed();
+    let mark = |observed| {
+        apply_mark_activity(
+            &setup.env,
+            "notify",
+            "manual",
+            None,
+            None,
+            None,
+            observed,
+            "00000000012345678900",
+        )
+    };
+    let first = mark("00000000000000000200").expect("manual mark");
     assert_eq!(first.disposition, "applied");
     let acknowledged = first.event_id.clone().expect("mark publishes an event id");
-    let root = state_root(&setup.env).expect("state root");
-    let (address, _) = pane_address(&setup.env).expect("address");
-    let launch = launch_dir(&root, &address, &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"]);
-    let activity: Value =
-        serde_json::from_slice(&fs::read(launch.join("activity.json")).expect("read activity"))
-            .expect("activity JSON");
-    atomic_replace(
-        &launch.join("ack.json"),
-        &json!({
-            "kind": "acknowledgement",
-            "schema": activity["schema"],
-            "address": activity["address"],
-            "launch_id": activity["launch_id"],
-            "target": activity["target"],
-            "activity_event_id": acknowledged,
-            "event_id": "00000000-0000-4000-8000-000000000502",
-        }),
-    )
-    .expect("write acknowledgement");
-    let second = apply_mark_activity(
-        &setup.env,
-        "notify",
-        "manual",
-        None,
-        None,
-        None,
-        "00000000000000000300",
-        "00000000012345678900",
-    )
-    .expect("repeat manual mark");
+    let launch = setup.launch_dir();
+    acknowledge(
+        &launch,
+        &acknowledged,
+        "00000000-0000-4000-8000-000000000502",
+    );
+    let second = mark("00000000000000000300").expect("repeat manual mark");
     assert_eq!(second.disposition, "applied");
     assert_ne!(second.event_id.as_deref(), Some(acknowledged.as_str()));
 }
@@ -3344,40 +2993,23 @@ fn manual_mark_after_an_acknowledged_mark_publishes_a_fresh_event_id() {
 // The recorded prompt still fences an older Stop that commits afterwards.
 #[test]
 fn a_recorded_prompt_fences_stop_even_when_activity_is_deduplicated() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "claude",
-            "SessionStart",
-            "fence",
-            json!({"source":"startup"}),
-        ),
-        "00000000000000000200",
+    let setup = Setup::started("claude", "fence");
+    setup.apply_hook(
+        "claude",
+        "PreToolUse",
+        "fence",
+        json!({"tool_name":"Bash"}),
+        300,
     );
-    setup.apply(
-        &event("claude", "PreToolUse", "fence", json!({"tool_name":"Bash"})),
-        "00000000000000000300",
-    );
-    let repeat = setup.apply(
-        &event("claude", "UserPromptSubmit", "fence", json!({})),
-        "00000000000000000500",
-    );
+    let repeat = setup.apply_hook("claude", "UserPromptSubmit", "fence", json!({}), 500);
     assert_eq!(repeat.disposition, "skipped");
     let binding_dir = setup.binding_dir("claude", "fence");
-    let fenced: Value =
-        serde_json::from_slice(&fs::read(binding_dir.join("activity.json")).expect("activity"))
-            .expect("activity JSON");
+    let fenced: Value = read_json_file(binding_dir.join("activity.json"));
     assert_eq!(fenced["observed_mono_ns"], json!("00000000000000000300"));
     // The lifecycle event supplies the newer order without refreshing the badge.
-    let stale = setup.apply(
-        &event("claude", "Stop", "fence", json!({})),
-        "00000000000000000400",
-    );
+    let stale = setup.apply_hook("claude", "Stop", "fence", json!({}), 400);
     assert_eq!(stale.disposition, "ignored");
-    let final_activity: Value =
-        serde_json::from_slice(&fs::read(binding_dir.join("activity.json")).expect("activity"))
-            .expect("activity JSON");
+    let final_activity: Value = read_json_file(binding_dir.join("activity.json"));
     assert_eq!(final_activity["type"], "thinking");
     assert_eq!(final_activity, fenced);
 }

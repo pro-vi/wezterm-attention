@@ -4,7 +4,6 @@
 //! socket.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use std::time::Instant;
 
 /// Claims pane 42 on a second socket and binds `session` there.
@@ -39,19 +38,15 @@ pub(super) fn bind_on_another_socket(
 /// A fake `wezterm` that notes which socket it was asked about, waits, and
 /// lists pane 42.
 fn logging_wezterm(setup: &Setup, delay: &str) -> (PathBuf, PathBuf) {
-    let directory = setup._scratch.0.join("logging-bin");
-    fs::create_dir_all(&directory).expect("bin directory");
     let log = setup._scratch.0.join("asked.log");
-    let executable = directory.join("wezterm");
-    fs::write(
-        &executable,
-        format!(
-            "#!/bin/sh\n[ -z \"${{ATTENTION_TEST_PRIME:-}}\" ] || exit 0\nprintf '%s\\n' \"$WEZTERM_UNIX_SOCKET\" >> '{}'\nsleep {delay}\nprintf '%s\\n' '[{{\"pane_id\":\"42\"}}]'\n",
+    let directory = setup.fake_wezterm(
+        "logging-bin",
+        &format!(
+            "[ -z \"${{ATTENTION_TEST_PRIME:-}}\" ] || exit 0\nprintf '%s\\n' \"$WEZTERM_UNIX_SOCKET\" >> '{}'\nsleep {delay}\nprintf '%s\\n' '[{{\"pane_id\":\"42\"}}]'",
             log.display()
         ),
-    )
-    .expect("fake wezterm");
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
+    let executable = directory.join("wezterm");
     // A process another test thread forks while the script was open for
     // writing holds that handle until it execs, and until then the kernel
     // refuses to run the script ("text file busy"). Run it once, retrying,
@@ -71,9 +66,8 @@ fn logging_wezterm(setup: &Setup, delay: &str) -> (PathBuf, PathBuf) {
 }
 
 fn run_bindings(setup: &Setup, path: &Path, args: &[&str]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
-        .env_clear()
-        .envs(&setup.env)
+    let output = setup
+        .command()
         .env("PATH", path)
         .arg("bindings")
         .args(args)
@@ -84,10 +78,9 @@ fn run_bindings(setup: &Setup, path: &Path, args: &[&str]) -> Value {
 
 #[test]
 fn a_realm_filter_never_asks_another_realms_socket() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let (_second, second_socket) = bind_on_another_socket(&setup, "second.sock", "session-b");
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let (bin, log) = logging_wezterm(&setup, "0");
     let response = run_bindings(
         &setup,
@@ -111,8 +104,7 @@ fn a_realm_filter_never_asks_another_realms_socket() {
 
 #[test]
 fn slow_sockets_are_asked_together() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let (_second, _) = bind_on_another_socket(&setup, "second.sock", "session-b");
     let (bin, log) = logging_wezterm(&setup, "2");
     let started = Instant::now();
@@ -132,10 +124,9 @@ fn slow_sockets_are_asked_together() {
 /// the rows it returns, and a conflict is a fact about those rows.
 #[test]
 fn a_realm_filter_still_reports_a_conflict_with_another_realm() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let (_second, _) = bind_on_another_socket(&setup, "second.sock", "session-a");
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let (bin, _) = logging_wezterm(&setup, "0");
     let response = run_bindings(
         &setup,

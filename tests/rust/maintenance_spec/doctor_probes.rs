@@ -43,11 +43,8 @@ impl ProcessProbe for CountingListing {
 /// Copies pane 42's claim to other pane ids, as other claimed panes.
 fn claim_more_panes(setup: &Setup, panes: &[&str]) {
     let root = setup.root();
-    let (address, _) = pane_address(&setup.env).expect("address");
-    let claim: Value = serde_json::from_slice(
-        &fs::read(pane_dir(&root, &address).join("claim.json")).expect("claim"),
-    )
-    .expect("claim JSON");
+    let address = setup.address();
+    let claim = read_json(&pane_dir(&root, &address).join("claim.json"));
     for pane in panes {
         let mut other = address.clone();
         other.pane_id = (*pane).to_owned();
@@ -62,19 +59,15 @@ fn claim_more_panes(setup: &Setup, panes: &[&str]) {
 /// would make doctor take seconds on a machine with a few hundred claims.
 #[test]
 fn doctor_takes_one_process_listing_however_many_claims() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     claim_more_panes(&setup, &["43", "44", "45"]);
     setup.panes.set(Vec::new());
     let probe = CountingListing::new();
-    wezterm_attention::maintenance::doctor_with_environment(
-        &setup.root(),
+    setup.doctor_with(
         &setup.env,
-        Some(&setup.panes),
-        Some(&probe),
+        &probe,
         &wezterm_attention::wezterm::SystemProcessInspector,
-    )
-    .expect("doctor");
+    );
     assert_eq!(probe.single_looks.load(Ordering::SeqCst), 0);
     assert_eq!(probe.listings.load(Ordering::SeqCst), 1);
 }
@@ -95,14 +88,11 @@ fn probe_status(result: &Value, name: &str) -> Value {
 #[test]
 fn doctor_on_an_empty_setup_says_what_it_could_not_observe() {
     let setup = Setup::new();
-    let (result, diagnostics) = wezterm_attention::maintenance::doctor_with_environment(
-        &setup.root(),
+    let (result, diagnostics) = setup.doctor_with(
         &BTreeMap::new(),
-        Some(&setup.panes),
-        Some(&setup.processes),
+        &setup.processes,
         &wezterm_attention::wezterm::SystemProcessInspector,
-    )
-    .expect("doctor");
+    );
     for name in [
         "permissions",
         "state_files",
@@ -171,14 +161,7 @@ impl ProcessInspector for SelfClaimPlatform {
 fn doctor_in_a_pane_nothing_has_published_reports_it_where_no_agent_can_claim() {
     let setup = Setup::new();
     let doctor = |env: &BTreeMap<String, String>, supported: bool| {
-        wezterm_attention::maintenance::doctor_with_environment(
-            &setup.root(),
-            env,
-            Some(&setup.panes),
-            Some(&setup.processes),
-            &SelfClaimPlatform(supported),
-        )
-        .expect("doctor")
+        setup.doctor_with(env, &setup.processes, &SelfClaimPlatform(supported))
     };
     let mut switched_off = setup.env.clone();
     switched_off.insert(
@@ -209,12 +192,7 @@ fn doctor_in_a_pane_nothing_has_published_reports_it_where_no_agent_can_claim() 
         "unobserved",
         "{result}"
     );
-    assert!(
-        !diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::IdentityUnpublished),
-        "{diagnostics:?}"
-    );
+    assert_no_diagnostic(&diagnostics, DiagnosticCode::IdentityUnpublished);
 
     setup.claim_and_bind();
     for (env, supported) in [
@@ -272,14 +250,11 @@ fn doctor_names_a_codex_shared_server_whose_hooks_call_attention() {
         )
     };
     let doctor = |listing: String| {
-        wezterm_attention::maintenance::doctor_with_environment(
-            &setup.root(),
+        setup.doctor_with(
             &setup.env,
-            Some(&setup.panes),
-            Some(&ListedProcesses(listing)),
+            &ListedProcesses(listing),
             &wezterm_attention::wezterm::SystemProcessInspector,
         )
-        .expect("doctor")
     };
 
     let (result, diagnostics) = doctor(format!("{}\n{}", server(&calling), server(&other)));
@@ -301,12 +276,7 @@ fn doctor_names_a_codex_shared_server_whose_hooks_call_attention() {
     );
     let (result, diagnostics) = doctor(format!("{}\n{desktop}", server(&other)));
     assert_eq!(probe_status(&result, "codex_server"), "healthy", "{result}");
-    assert!(
-        !diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::SessionDetached),
-        "{diagnostics:?}"
-    );
+    assert_no_diagnostic(&diagnostics, DiagnosticCode::SessionDetached);
 
     let (result, _) = doctor(desktop);
     assert_eq!(
@@ -328,30 +298,19 @@ fn doctor_reports_a_codex_server_it_cannot_rule_out() {
         "codex app-server --listen unix:// --managed-daemon CODEX_HOME={}",
         unreadable.display()
     );
-    let (result, diagnostics) = wezterm_attention::maintenance::doctor_with_environment(
-        &setup.root(),
+    let (result, diagnostics) = setup.doctor_with(
         &setup.env,
-        Some(&setup.panes),
-        Some(&ListedProcesses(listing)),
+        &ListedProcesses(listing),
         &wezterm_attention::wezterm::SystemProcessInspector,
-    )
-    .expect("doctor");
-    assert_eq!(probe_status(&result, "codex_server"), "finding", "{result}");
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::SessionDetached),
-        "{diagnostics:?}"
     );
+    assert_eq!(probe_status(&result, "codex_server"), "finding", "{result}");
+    assert_diagnostic(&diagnostics, DiagnosticCode::SessionDetached);
 
-    let (result, _) = wezterm_attention::maintenance::doctor_with_environment(
-        &setup.root(),
+    let (result, _) = setup.doctor_with(
         &setup.env,
-        Some(&setup.panes),
-        Some(&FailedListing),
+        &FailedListing,
         &wezterm_attention::wezterm::SystemProcessInspector,
-    )
-    .expect("doctor");
+    );
     assert_eq!(
         probe_status(&result, "codex_server"),
         "unavailable",
@@ -440,17 +399,13 @@ impl ProcessInspector for OneHost {
 /// Records `pid` as the host of `provider`'s binding of `session`, as a prompt
 /// hook that proved it would.
 fn record_host(setup: &Setup, provider: &str, session: &str, pid: i32) {
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     let launch = &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
-    let binding = binding_id(provider, session, launch);
     atomic_replace(
-        &launch_dir(&setup.root(), &address, launch)
-            .join("bindings")
-            .join(&binding)
-            .join("host.json"),
+        &setup.binding_dir_for(provider, session).join("host.json"),
         &json!({
             "kind":"host","schema":3,"address":address,"launch_id":launch,
-            "binding_id":binding,
+            "binding_id":binding_id(provider, session, launch),
             "owner_pid":pid.to_string(),"owner_started_sec":"1700000000",
             "owner_started_usec":HOST_STARTED_USEC.to_string(),
             "owner_boot_session_id":BOOT,"tty_path":"/dev/ttys888",
@@ -466,8 +421,7 @@ fn status_file(name: &str) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/claude_status")
         .join(format!("{name}.json"));
-    let mut file: Value =
-        serde_json::from_slice(&fs::read(path).expect("fixture")).expect("fixture JSON");
+    let mut file = read_json(&path);
     file["sessionId"] = json!("session-a");
     file["pid"] = json!(HOST_PID);
     file
@@ -488,19 +442,15 @@ fn write_status(directory: &Path, file: &Value) {
 /// file it does not understand.
 #[test]
 fn doctor_reports_whether_running_claude_sessions_status_files_are_understood() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let doctor = |running: bool| {
-        wezterm_attention::maintenance::doctor_with_environment(
-            &setup.root(),
+        setup.doctor_with(
             &setup.env,
-            Some(&setup.panes),
-            Some(&setup.processes),
+            &setup.processes,
             &OneHost {
                 facts: running.then(host_facts),
             },
         )
-        .expect("doctor")
     };
     let mismatches = |diagnostics: &[wezterm_attention::protocol::Diagnostic]| {
         diagnostics
@@ -605,7 +555,7 @@ fn doctor_reports_whether_running_claude_sessions_status_files_are_understood() 
 #[test]
 fn doctor_reads_a_claude_session_s_file_in_its_configuration_directory() {
     let setup = Setup::new();
-    wezterm_attention::claim_launch(&setup.env, &setup.ports()).expect("claim");
+    setup.claim();
     let config = setup._scratch.0.join("claude-config");
     let event = parse_provider_event(
         "claude",
@@ -617,16 +567,13 @@ fn doctor_reads_a_claude_session_s_file_in_its_configuration_directory() {
     apply_provider_event(&event, &setup.env, "00000000000000000200", &setup.ports()).expect("bind");
     record_host(&setup, "claude", "session-a", HOST_PID);
     write_status(&config, &status_file("idle"));
-    let (result, _) = wezterm_attention::maintenance::doctor_with_environment(
-        &setup.root(),
+    let (result, _) = setup.doctor_with(
         &setup.env,
-        Some(&setup.panes),
-        Some(&setup.processes),
+        &setup.processes,
         &OneHost {
             facts: Some(host_facts()),
         },
-    )
-    .expect("doctor");
+    );
     assert_eq!(
         probe_status(&result, "claude_status"),
         "healthy",
@@ -641,22 +588,18 @@ fn doctor_reads_a_claude_session_s_file_in_its_configuration_directory() {
 /// reach Attention there, and only a binding in that pane binds it.
 #[test]
 fn doctor_names_a_running_claude_session_in_a_pane_with_no_current_binding() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let claude = setup._scratch.0.join(".claude");
     let settings = claude.join("settings.json");
     let calling = r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"WEZTERM_ATTENTION_HOST_PID=$PPID exec attention hooks event claude SessionStart"}]}]}}"#;
     fs::create_dir_all(&claude).expect("configuration directory");
     fs::write(&settings, calling).expect("settings");
     let doctor = |facts: ProcessFacts| {
-        let (result, diagnostics) = wezterm_attention::maintenance::doctor_with_environment(
-            &setup.root(),
+        let (result, diagnostics) = setup.doctor_with(
             &setup.env,
-            Some(&setup.panes),
-            Some(&setup.processes),
+            &setup.processes,
             &OneHost { facts: Some(facts) },
-        )
-        .expect("doctor");
+        );
         let refused: Vec<_> = diagnostics
             .into_iter()
             .filter(|d| d.code == DiagnosticCode::ClaimStale)
@@ -684,14 +627,8 @@ fn doctor_names_a_running_claude_session_in_a_pane_with_no_current_binding() {
     assert!(refused.is_empty(), "{refused:?}");
     // Resumed in another pane, whose start was refused.
     setup.panes.set(vec![
-        PaneRow {
-            pane_id: "42".to_owned(),
-            tty_name: Some("/dev/ttys888".to_owned()),
-        },
-        PaneRow {
-            pane_id: "43".to_owned(),
-            tty_name: Some("/dev/ttys889".to_owned()),
-        },
+        pane_row("42", "/dev/ttys888"),
+        pane_row("43", "/dev/ttys889"),
     ]);
     let (status, result, refused) = doctor(ProcessFacts {
         terminal: ControllingTerminal::Device(OTHER_PANE_DEVICE),
@@ -823,7 +760,7 @@ impl Drop for Holder {
 fn doctor_reports_a_codex_session_writing_a_rollout_replaced_at_its_path() {
     use std::io::BufRead;
     let setup = Setup::new();
-    wezterm_attention::claim_launch(&setup.env, &setup.ports()).expect("claim");
+    setup.claim();
     let session = "019a2b3c-4d5e-7f60-8a1b-2c3d4e5f6a7b";
     // Under /tmp, which the kernel names by its target, /private/tmp.
     let rollout = setup
@@ -858,18 +795,15 @@ fn doctor_reports_a_codex_session_writing_a_rollout_replaced_at_its_path() {
     let holder = Holder(child);
     let pid = i32::try_from(holder.0.id()).expect("pid");
     let doctor = |running: bool, files_of: Option<i32>| {
-        wezterm_attention::maintenance::doctor_with_environment(
-            &setup.root(),
+        setup.doctor_with(
             &setup.env,
-            Some(&setup.panes),
-            Some(&setup.processes),
+            &setup.processes,
             &CodexHost {
                 pid,
                 running,
                 files_of,
             },
         )
-        .expect("doctor")
     };
     let replaced = |diagnostics: &[wezterm_attention::protocol::Diagnostic]| {
         diagnostics
@@ -929,7 +863,7 @@ fn doctor_reports_a_codex_session_writing_a_rollout_replaced_at_its_path() {
         found[0].context.get("provider_session_id"),
         Some(&json!(session))
     );
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     assert_eq!(
         found[0].context.get("pane_id"),
         Some(&json!(address.pane_id))

@@ -133,6 +133,39 @@ EOF
   fi
 done
 
+# Sourcing Attention at a running prompt twice must still register each
+# bash-preexec callback once. The launch id expires at the next prompt.
+rc "source '$bash_preexec'" "$user_preexec"
+session WEZTERM_PANE=7 <<EOF
+source '$integration'
+source '$integration'
+claude
+show-launch
+exit 0
+EOF
+if [ "$session_status" -eq 0 ] && has "^claude-ran launch=$launch$" && has '^user-preexec=claude$' \
+  && has '^child-launch=none$' && [ "$(calls_matching '^hooks publish')" -eq 4 ] \
+  && [ "$(calls_matching '^hooks claim|$')" -eq 1 ] && [ "$(calls_matching "^hooks publish --quiet|$launch$")" -eq 1 ]; then
+  pass "sourcing twice after bash-preexec claims once and publishes once per prompt"
+else
+  fail "repeated installation after bash-preexec (status $session_status)"
+fi
+
+# The prompt can lose the dispatcher while the launch id is still set.
+rc "source '$bash_preexec'" "$user_preexec"
+session WEZTERM_PANE=7 <<EOF
+source '$integration'
+claude ; unset PROMPT_COMMAND; PROMPT_COMMAND='history -a'; source '$bash_preexec'; source '$integration'
+show-launch
+exit 0
+EOF
+if [ "$session_status" -eq 0 ] && has "^claude-ran launch=$launch$" && has '^child-launch=none$' \
+  && [ "$(calls_matching "^hooks publish --quiet|$launch$")" -eq 1 ]; then
+  pass "replacing the prompt during a claimed command still publishes and clears its launch"
+else
+  fail "lost prompt publication after reloading bash-preexec (status $session_status)"
+fi
+
 rc "PROMPT_COMMAND='printf \"theme-status=%s last=%s\\n\" \"\$?\" \"\$_\"'" "source '$integration'"
 session WEZTERM_PANE=7 <<'EOF'
 echo hello world

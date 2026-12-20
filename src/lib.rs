@@ -28,6 +28,10 @@
     )
 )]
 
+#[cfg(test)]
+#[path = "../tests/rust/support/snapshot_fixtures.rs"]
+mod snapshot_fixtures;
+
 pub mod agy_status;
 pub mod check_file;
 pub mod children;
@@ -36,6 +40,7 @@ pub mod codex_rollout;
 pub mod consumer;
 pub mod hold_check;
 pub mod hook_content;
+mod hook_process;
 pub mod host;
 pub mod identity;
 mod launch;

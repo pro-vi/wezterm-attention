@@ -1,6 +1,8 @@
-use super::child_presence::{SESSION, bound, child, lead, live, moved_aside};
+use super::child_presence::{
+    SESSION, apply_child, apply_claude_child, bound, facts, lead, live, mono, moved_aside,
+};
 use super::*;
-use wezterm_attention::observations::{LifecycleObservation, LifecycleView};
+use wezterm_attention::observations::{LifecycleAvailability, LifecycleObservation, LifecycleView};
 use wezterm_attention::protocol::Disposition;
 
 fn lead_path(setup: &Setup, provider: &str) -> PathBuf {
@@ -13,12 +15,28 @@ fn children_path(setup: &Setup, provider: &str) -> PathBuf {
         .join("children-lifecycle.json")
 }
 
-fn read_json(path: &std::path::Path) -> Value {
-    serde_json::from_slice(&fs::read(path).expect("snapshot")).expect("snapshot JSON")
+fn general_observations(snapshot: &Value) -> &[Value] {
+    snapshot["pools"]["general"]["observations"]
+        .as_array()
+        .expect("general pool")
 }
 
-fn mono(value: u64) -> String {
-    format!("{value:020}")
+#[track_caller]
+fn assert_quarantined(path: &std::path::Path, bytes: &[u8]) {
+    let aside = moved_aside(path);
+    assert_eq!(aside.len(), 1);
+    assert_eq!(fs::read(&aside[0]).expect("moved aside"), bytes);
+}
+
+#[track_caller]
+fn available_lifecycle(setup: &Setup, provider: &str) -> LifecycleView {
+    let lifecycle = facts(setup, provider).lifecycle;
+    assert_eq!(
+        lifecycle.availability,
+        LifecycleAvailability::Available,
+        "{provider}"
+    );
+    lifecycle
 }
 
 #[test]
@@ -28,20 +46,15 @@ fn a_leads_observation_goes_to_lifecycle_json_and_a_childs_to_its_own_file() {
         setup.apply(&lead(provider, "PreToolUse"), &mono(300));
         let lead_bytes = fs::read(lead_path(&setup, provider)).expect("lead snapshot");
         assert!(!children_path(&setup, provider).exists(), "{provider}");
-        setup.apply(
-            &child(provider, "PreToolUse", "child-a", Some("Explore")),
-            &mono(400),
-        );
+        apply_child(&setup, provider, "PreToolUse", "child-a", "Explore", 400);
         assert_eq!(
             fs::read(lead_path(&setup, provider)).expect("lead snapshot"),
             lead_bytes,
             "{provider}: a child's observation changed the lead's snapshot"
         );
-        let children = read_json(&children_path(&setup, provider));
+        let children = json_record(&children_path(&setup, provider));
         assert_eq!(children["kind"], "child_lifecycle_snapshot");
-        let observations = children["pools"]["general"]["observations"]
-            .as_array()
-            .expect("general pool");
+        let observations = general_observations(&children);
         assert_eq!(observations.len(), 1, "{provider}");
         assert_eq!(observations[0]["actor"]["agent_id"], "child-a");
     }
@@ -56,13 +69,10 @@ fn more_child_observations_than_a_pool_holds_leave_the_leads_newest_in_place() {
     assert_eq!(finished.disposition, Disposition::Applied);
     for index in 0..200 {
         for (offset, name) in [(0, "PreToolUse"), (1, "PostToolUse")] {
-            setup.apply(
-                &child("claude", name, "child-a", Some("Explore")),
-                &mono(1_000 + 2 * index + offset),
-            );
+            apply_claude_child(&setup, name, "child-a", 1_000 + 2 * index + offset);
         }
     }
-    let lead = read_json(&lead_path(&setup, "claude"));
+    let lead = json_record(&lead_path(&setup, "claude"));
     let general = &lead["pools"]["general"];
     assert!(
         general.get("retention_floor_mono_ns").is_none(),
@@ -78,7 +88,7 @@ fn more_child_observations_than_a_pool_holds_leave_the_leads_newest_in_place() {
             ),
         "{general}"
     );
-    let children = read_json(&children_path(&setup, "claude"));
+    let children = json_record(&children_path(&setup, "claude"));
     assert_eq!(
         children["pools"]["general"]["observations"]
             .as_array()
@@ -95,7 +105,7 @@ fn more_child_observations_than_a_pool_holds_leave_the_leads_newest_in_place() {
 fn older_lifecycle_json(setup: &Setup) -> PathBuf {
     setup.apply(&lead("claude", "PreToolUse"), &mono(300));
     let path = lead_path(setup, "claude");
-    let mut snapshot = read_json(&path);
+    let mut snapshot = json_record(&path);
     let mut member = snapshot["pools"]["general"]["observations"][0].clone();
     member["observation_id"] = json!(Uuid::new_v4().to_string());
     member["observed_mono_ns"] = json!(mono(350));
@@ -120,10 +130,7 @@ fn a_childs_observation_leaves_an_older_lifecycle_json_as_it_is() {
     let setup = bound("claude");
     let path = older_lifecycle_json(&setup);
     let before = fs::read(&path).expect("older lifecycle.json");
-    setup.apply(
-        &child("claude", "PreToolUse", "child-a", Some("Explore")),
-        &mono(400),
-    );
+    apply_claude_child(&setup, "PreToolUse", "child-a", 400);
     assert_eq!(fs::read(&path).expect("lifecycle.json"), before);
     assert!(children_path(&setup, "claude").exists());
 }
@@ -135,15 +142,8 @@ fn a_childs_observation_leaves_an_older_lifecycle_json_as_it_is() {
 fn inspect_reads_an_older_lifecycle_json_without_the_childs_observation_it_holds() {
     let setup = bound("claude");
     older_lifecycle_json(&setup);
-    setup.apply(
-        &child("claude", "PreToolUse", "child-a", Some("Explore")),
-        &mono(400),
-    );
-    let lifecycle = super::child_presence::facts(&setup, "claude").lifecycle;
-    assert_eq!(
-        lifecycle.availability,
-        wezterm_attention::observations::LifecycleAvailability::Available
-    );
+    apply_claude_child(&setup, "PreToolUse", "child-a", 400);
+    let lifecycle = available_lifecycle(&setup, "claude");
     assert!(
         lifecycle.diagnostics.is_empty(),
         "{:?}",
@@ -167,10 +167,7 @@ fn inspect_reads_an_older_lifecycle_json_without_the_childs_observation_it_holds
 #[test]
 fn a_corrupt_childrens_file_is_started_again_and_leaves_the_leads_alone() {
     let setup = bound("claude");
-    setup.apply(
-        &child("claude", "PreToolUse", "child-a", Some("Explore")),
-        &mono(300),
-    );
+    apply_claude_child(&setup, "PreToolUse", "child-a", 300);
     let children = children_path(&setup, "claude");
     fs::write(&children, b"{not json").expect("corrupt the children's file");
     let led = setup.apply(&lead("claude", "PreToolUse"), &mono(400));
@@ -182,10 +179,7 @@ fn a_corrupt_childrens_file_is_started_again_and_leaves_the_leads_alone() {
     );
     assert_eq!(fs::read(&children).expect("children's file"), b"{not json");
     let lead_bytes = fs::read(lead_path(&setup, "claude")).expect("lead snapshot");
-    let restarted = setup.apply(
-        &child("claude", "PreToolUse", "child-b", Some("Explore")),
-        &mono(500),
-    );
+    let restarted = apply_claude_child(&setup, "PreToolUse", "child-b", 500);
     assert_eq!(restarted.disposition, Disposition::Applied);
     let diagnostic = restarted.diagnostic.expect("a diagnostic");
     assert_eq!(
@@ -195,13 +189,9 @@ fn a_corrupt_childrens_file_is_started_again_and_leaves_the_leads_alone() {
             "an invalid child lifecycle snapshot was moved aside and started again"
         )
     );
-    let aside = moved_aside(&children);
-    assert_eq!(aside.len(), 1);
-    assert_eq!(fs::read(&aside[0]).expect("moved aside"), b"{not json");
-    let snapshot = read_json(&children);
-    let observations = snapshot["pools"]["general"]["observations"]
-        .as_array()
-        .expect("general pool");
+    assert_quarantined(&children, b"{not json");
+    let snapshot = json_record(&children);
+    let observations = general_observations(&snapshot);
     assert_eq!(observations.len(), 1);
     assert_eq!(observations[0]["actor"]["agent_id"], "child-b");
     assert_eq!(
@@ -217,10 +207,7 @@ fn a_corrupt_childrens_file_is_started_again_and_leaves_the_leads_alone() {
 #[test]
 fn the_childrens_file_is_read_under_the_lifecycle_bound() {
     let setup = bound("claude");
-    setup.apply(
-        &child("claude", "PreToolUse", "child-a", Some("Explore")),
-        &mono(300),
-    );
+    apply_claude_child(&setup, "PreToolUse", "child-a", 300);
     let path = children_path(&setup, "claude");
     let limits = &wezterm_attention::protocol::manifest().unwrap().limits;
     assert!(limits.lifecycle_max_json_bytes < limits.max_json_bytes);
@@ -229,18 +216,11 @@ fn the_childrens_file_is_read_under_the_lifecycle_bound() {
     fs::write(&path, &padded).expect("pad the children's file");
     // Read as a valid file, it would have kept its observation and gained
     // the new one; read as too large, it is invalid and started again.
-    let restarted = setup.apply(
-        &child("claude", "PreToolUse", "child-a", Some("Explore")),
-        &mono(400),
-    );
+    let restarted = apply_claude_child(&setup, "PreToolUse", "child-a", 400);
     assert_eq!(restarted.disposition, Disposition::Applied);
-    let aside = moved_aside(&path);
-    assert_eq!(aside.len(), 1);
-    assert_eq!(fs::read(&aside[0]).expect("moved aside"), padded);
-    let snapshot = read_json(&path);
-    let observations = snapshot["pools"]["general"]["observations"]
-        .as_array()
-        .expect("general pool");
+    assert_quarantined(&path, &padded);
+    let snapshot = json_record(&path);
+    let observations = general_observations(&snapshot);
     assert_eq!(observations.len(), 1);
     assert_eq!(observations[0]["observed_mono_ns"], mono(400));
 }
@@ -284,9 +264,7 @@ fn snapshot_of(
     general_floor: Option<u64>,
     requests_floor: Option<u64>,
 ) -> LifecycleSnapshot {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../../fixtures/lifecycle/observations.json")).unwrap();
-    let mut value = fixture["cases"][1]["value"].clone();
+    let mut value = crate::snapshot_fixtures::sample("tool_preflight").clone();
     value["kind"] = json!(kind);
     value["pools"]["general"] = json!({"observations":[]});
     value["pools"]["requests"] = json!({"observations":[]});
@@ -328,6 +306,9 @@ pub(super) fn two_file_cases() -> Vec<(
     Option<LifecycleSnapshot>,
 )> {
     let lead = || tool_call(1, 50, None, "m");
+    let child = || tool_call(3, 200, Some("child-a"), "k");
+    let children_with_request_floor =
+        || snapshot_of("child_lifecycle_snapshot", vec![child()], None, Some(9));
     let mut differing = tool_call(5, 100, Some("child-a"), "j");
     differing["source_version"] = json!("another");
     vec![
@@ -353,20 +334,12 @@ pub(super) fn two_file_cases() -> Vec<(
                 ],
                 None,
             )),
-            Some(children_snapshot(vec![
-                differing,
-                tool_call(3, 200, Some("child-a"), "k"),
-            ])),
+            Some(children_snapshot(vec![differing, child()])),
         ),
         (
             "only the children's file",
             None,
-            Some(children_snapshot(vec![tool_call(
-                3,
-                200,
-                Some("child-a"),
-                "k",
-            )])),
+            Some(children_snapshot(vec![child()])),
         ),
         (
             "request floors in both files",
@@ -376,22 +349,12 @@ pub(super) fn two_file_cases() -> Vec<(
                 None,
                 Some(5),
             )),
-            Some(snapshot_of(
-                "child_lifecycle_snapshot",
-                vec![tool_call(3, 200, Some("child-a"), "k")],
-                None,
-                Some(9),
-            )),
+            Some(children_with_request_floor()),
         ),
         (
             "a request floor in the children's file only",
             Some(lead_snapshot(vec![lead()], None)),
-            Some(snapshot_of(
-                "child_lifecycle_snapshot",
-                vec![tool_call(3, 200, Some("child-a"), "k")],
-                None,
-                Some(9),
-            )),
+            Some(children_with_request_floor()),
         ),
     ]
 }
@@ -517,30 +480,17 @@ fn each_files_floor_is_named_for_its_file() {
 // stray one changes nothing, as in the plugin.
 #[test]
 fn inspect_reads_no_childrens_file_for_a_provider_without_sub_agents() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event(
-            "pi",
-            "session_start",
-            SESSION,
-            json!({"start_source":"startup"}),
-        ),
-        &mono(200),
-    );
+    let setup = bound("pi");
     let children = children_path(&setup, "pi");
     fs::create_dir_all(children.parent().unwrap()).unwrap();
     fs::write(&children, b"{not json").unwrap();
-    let lifecycle = super::child_presence::facts(&setup, "pi").lifecycle;
+    let lifecycle = facts(&setup, "pi").lifecycle;
     assert!(
         lifecycle.diagnostics.is_empty(),
         "{:?}",
         lifecycle.diagnostics
     );
-    assert_ne!(
-        lifecycle.availability,
-        wezterm_attention::observations::LifecycleAvailability::Invalid
-    );
+    assert_ne!(lifecycle.availability, LifecycleAvailability::Invalid);
 }
 
 // What `attention inspect` shows once a child has recorded more than its
@@ -550,16 +500,9 @@ fn inspect_keeps_the_leads_newest_past_more_child_observations_than_a_pool_holds
     let setup = bound("claude");
     setup.apply(&lead("claude", "Stop"), &mono(300));
     for index in 0..100 {
-        setup.apply(
-            &child("claude", "PreToolUse", "child-a", Some("Explore")),
-            &mono(1_000 + index),
-        );
+        apply_claude_child(&setup, "PreToolUse", "child-a", 1_000 + index);
     }
-    let lifecycle = super::child_presence::facts(&setup, "claude").lifecycle;
-    assert_eq!(
-        lifecycle.availability,
-        wezterm_attention::observations::LifecycleAvailability::Available
-    );
+    let lifecycle = available_lifecycle(&setup, "claude");
     assert!(
         lifecycle
             .observations
@@ -584,16 +527,9 @@ fn inspect_keeps_the_leads_newest_past_more_child_observations_than_a_pool_holds
 #[test]
 fn inspect_shows_a_binding_whose_only_lifecycle_evidence_is_its_childrens() {
     let setup = bound("claude");
-    setup.apply(
-        &child("claude", "PreToolUse", "child-a", Some("Explore")),
-        &mono(300),
-    );
+    apply_claude_child(&setup, "PreToolUse", "child-a", 300);
     let _ = fs::remove_file(lead_path(&setup, "claude"));
-    let lifecycle = super::child_presence::facts(&setup, "claude").lifecycle;
-    assert_eq!(
-        lifecycle.availability,
-        wezterm_attention::observations::LifecycleAvailability::Available
-    );
+    let lifecycle = available_lifecycle(&setup, "claude");
     assert_eq!(lifecycle.observations.len(), 1);
     assert_eq!(lifecycle.observations[0].pool, "child_general");
 }
@@ -601,17 +537,10 @@ fn inspect_shows_a_binding_whose_only_lifecycle_evidence_is_its_childrens() {
 #[test]
 fn inspect_shows_the_leads_evidence_past_a_corrupt_childrens_file_and_says_so() {
     let setup = bound("claude");
-    setup.apply(
-        &child("claude", "PreToolUse", "child-a", Some("Explore")),
-        &mono(300),
-    );
+    apply_claude_child(&setup, "PreToolUse", "child-a", 300);
     fs::write(children_path(&setup, "claude"), b"{not json").unwrap();
     setup.apply(&lead("claude", "PreToolUse"), &mono(400));
-    let lifecycle = super::child_presence::facts(&setup, "claude").lifecycle;
-    assert_eq!(
-        lifecycle.availability,
-        wezterm_attention::observations::LifecycleAvailability::Available
-    );
+    let lifecycle = available_lifecycle(&setup, "claude");
     assert_eq!(lifecycle.observations.len(), 1);
     assert_eq!(lifecycle.observations[0].pool, "general");
     assert_eq!(
@@ -627,15 +556,9 @@ fn inspect_shows_the_leads_evidence_past_a_corrupt_childrens_file_and_says_so() 
 fn inspect_shows_no_childrens_evidence_while_the_leads_file_is_corrupt() {
     let setup = bound("claude");
     setup.apply(&lead("claude", "PreToolUse"), &mono(300));
-    setup.apply(
-        &child("claude", "PreToolUse", "child-a", Some("Explore")),
-        &mono(400),
-    );
+    apply_claude_child(&setup, "PreToolUse", "child-a", 400);
     fs::write(lead_path(&setup, "claude"), b"{not json").unwrap();
-    let lifecycle = super::child_presence::facts(&setup, "claude").lifecycle;
-    assert_eq!(
-        lifecycle.availability,
-        wezterm_attention::observations::LifecycleAvailability::Invalid
-    );
+    let lifecycle = facts(&setup, "claude").lifecycle;
+    assert_eq!(lifecycle.availability, LifecycleAvailability::Invalid);
     assert!(lifecycle.observations.is_empty());
 }

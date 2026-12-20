@@ -124,6 +124,18 @@ impl AttentionError {
         }
     }
 
+    pub(crate) fn invalid_record(message: impl Into<String>) -> Self {
+        Self::new(DiagnosticCode::RecordInvalid, message)
+    }
+
+    pub(crate) fn state_permissions(message: impl Into<String>) -> Self {
+        Self::new(DiagnosticCode::StatePermissions, message)
+    }
+
+    pub(crate) fn probe_unavailable(message: impl Into<String>) -> Self {
+        Self::new(DiagnosticCode::ProbeUnavailable, message)
+    }
+
     pub fn usage(message: impl Into<String>) -> Self {
         let mut error = Self::new(DiagnosticCode::BadUsage, message);
         error.exit_code = 2;
@@ -131,10 +143,7 @@ impl AttentionError {
     }
 
     pub fn record_json(error: serde_json::Error) -> Self {
-        Self::new(
-            DiagnosticCode::RecordInvalid,
-            format!("JSON is invalid: {error}"),
-        )
+        Self::invalid_record(format!("JSON is invalid: {error}"))
     }
 }
 
@@ -1054,10 +1063,9 @@ pub fn validate_record(value: &Value, expected_kind: Option<&str>) -> Result<()>
         )),
         // A valid record of another kind than the caller asked for is invalid
         // to that caller.
-        Verdict::Valid | Verdict::RecordInvalid => Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            "state record is invalid",
-        )),
+        Verdict::Valid | Verdict::RecordInvalid => {
+            Err(AttentionError::invalid_record("state record is invalid"))
+        }
     }
 }
 

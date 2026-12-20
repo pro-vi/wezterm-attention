@@ -26,7 +26,7 @@ use crate::codex_rollout::{Refusal, Rollout, TASK_COMPLETE, TurnSignal};
 use crate::identity::PaneAddress;
 use crate::launch::{ClaimOwner, OwnerState, owner_state};
 use crate::lifecycle::{AgyUserWait, LifecycleResult, binding_id};
-use crate::protocol::{AttentionError, DiagnosticCode, Disposition, Provider, Result};
+use crate::protocol::{AttentionError, Disposition, Provider, Result};
 use crate::providers::{ProviderEvent, safe_text};
 use crate::query::PaneScope;
 use crate::records::{open_state_lock, state_root, turn_follower_lock};
@@ -167,10 +167,7 @@ impl FollowerLock {
             .and_then(|()| self.0.seek(SeekFrom::Start(0)))
             .and_then(|_| self.0.write_all(key.as_bytes()))
             .map_err(|_| {
-                AttentionError::new(
-                    DiagnosticCode::StatePermissions,
-                    "the turn follower's lock could not be written",
-                )
+                AttentionError::state_permissions("the turn follower's lock could not be written")
             })
     }
 }
@@ -212,8 +209,7 @@ pub fn take_turn(path: &Path, key: &str, wait: Duration) -> Result<TakenTurn> {
                 thread::sleep(Duration::from_millis(100));
             }
             Err(std::fs::TryLockError::Error(_)) => {
-                return Err(AttentionError::new(
-                    DiagnosticCode::ProbeUnavailable,
+                return Err(AttentionError::probe_unavailable(
                     "the turn follower's lock is unavailable",
                 ));
             }

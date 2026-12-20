@@ -6,10 +6,6 @@
 use super::lock_scope::LockCheckingPanes;
 use super::*;
 
-pub(super) fn setup_pane_dir(setup: &Setup) -> PathBuf {
-    pane_dir(&setup.root(), &pane_address(&setup.env).expect("address").0)
-}
-
 pub(super) fn actions<'a>(details: &'a [Value], kind: &str) -> Vec<&'a Value> {
     details
         .iter()
@@ -29,8 +25,7 @@ pub(super) fn end_reason(binding_dir: &Path) -> Option<Value> {
 /// binding ends.
 #[test]
 fn a_binding_on_a_vanished_socket_ends_after_two_observations() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let binding_dir = setup.binding_dir();
     fs::remove_file(&setup.env["WEZTERM_UNIX_SOCKET"]).expect("remove socket");
     setup.processes.set(Presence::Absent);
@@ -58,9 +53,8 @@ fn a_binding_on_a_vanished_socket_ends_after_two_observations() {
 /// is nothing to decide about the binding.
 #[test]
 fn a_process_still_on_a_vanished_socket_is_not_absence() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    let pane = setup_pane_dir(&setup);
+    let setup = Setup::bound();
+    let pane = setup.pane_dir();
     fs::remove_file(&setup.env["WEZTERM_UNIX_SOCKET"]).expect("remove socket");
     setup.processes.set(Presence::Present);
     let (result, _) = setup.run_sweep(true);
@@ -76,10 +70,9 @@ fn a_process_still_on_a_vanished_socket_is_not_absence() {
 /// answer.
 #[test]
 fn a_vanished_socket_without_a_process_answer_never_ends_a_binding() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let binding_dir = setup.binding_dir();
-    let pane = setup_pane_dir(&setup);
+    let pane = setup.pane_dir();
     fs::remove_file(&setup.env["WEZTERM_UNIX_SOCKET"]).expect("remove socket");
     setup.processes.set(Presence::Unavailable);
     let probes: [Option<&dyn ProcessProbe>; 2] = [Some(&setup.processes), None];
@@ -87,26 +80,10 @@ fn a_vanished_socket_without_a_process_answer_never_ends_a_binding() {
         setup
             .clock
             .set_monotonic(1_000 + step as u64 * ABSENCE_INTERVAL_NS as u64);
-        let (result, diagnostics) = sweep(
-            &setup.root(),
-            None,
-            true,
-            &setup.clock,
-            &setup.panes,
-            processes,
-        )
-        .expect("sweep");
+        let (result, diagnostics) = setup.sweep_with(true, &setup.panes, processes);
         assert!(actions(&result.details, "absence").is_empty());
-        assert!(
-            !diagnostics
-                .iter()
-                .any(|d| d.code == DiagnosticCode::ProbeUnavailable)
-        );
-        assert!(
-            diagnostics
-                .iter()
-                .any(|d| d.code == DiagnosticCode::SocketGone)
-        );
+        assert_no_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
+        assert_diagnostic(&diagnostics, DiagnosticCode::SocketGone);
     }
     assert_eq!(end_reason(&binding_dir), None);
     assert!(!pane.join("absence-probe.json").exists());
@@ -116,10 +93,9 @@ fn a_vanished_socket_without_a_process_answer_never_ends_a_binding() {
 /// with the socket gone and no process answer keep every record.
 #[test]
 fn a_vanished_socket_without_a_process_answer_keeps_an_old_panes_tree() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    end_long_ago(&setup);
-    let pane = setup_pane_dir(&setup);
+    let setup = Setup::bound();
+    setup.end_long_ago();
+    let pane = setup.pane_dir();
     fs::remove_file(&setup.env["WEZTERM_UNIX_SOCKET"]).expect("remove socket");
     setup.processes.set(Presence::Unavailable);
     let probes: [Option<&dyn ProcessProbe>; 2] = [Some(&setup.processes), None];
@@ -129,15 +105,7 @@ fn a_vanished_socket_without_a_process_answer_keeps_an_old_panes_tree() {
             setup
                 .clock
                 .set_monotonic(1_000 + step as u64 * ABSENCE_INTERVAL_NS as u64);
-            let (result, _) = sweep(
-                &setup.root(),
-                None,
-                true,
-                &setup.clock,
-                &setup.panes,
-                processes,
-            )
-            .expect("sweep");
+            let (result, _) = setup.sweep_with(true, &setup.panes, processes);
             assert!(actions(&result.details, "pane_retention").is_empty());
         }
         assert!(pane.join("claim.json").exists(), "the pane tree is kept");
@@ -149,24 +117,13 @@ fn a_vanished_socket_without_a_process_answer_keeps_an_old_panes_tree() {
 /// diagnostic says the server's socket is gone; no probe failed to answer.
 #[test]
 fn readers_report_a_vanished_socket_as_unavailable_and_change_nothing() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     fs::remove_file(&setup.env["WEZTERM_UNIX_SOCKET"]).expect("remove socket");
     let before = tree_bytes(&setup.root());
-    let (rows, diagnostics) =
-        read_bindings_with_ports(&setup.root(), Some(&setup.panes), Some(&setup.processes))
-            .expect("bindings");
+    let (rows, diagnostics) = setup.read_bindings();
     assert_eq!(rows[0].pane_presence, PanePresence::Unavailable);
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::SocketGone)
-    );
-    assert!(
-        !diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::ProbeUnavailable)
-    );
+    assert_diagnostic(&diagnostics, DiagnosticCode::SocketGone);
+    assert_no_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
     setup.doctor();
     setup.run_sweep(false);
     assert_eq!(tree_bytes(&setup.root()), before);
@@ -188,41 +145,20 @@ pub(super) fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     result
 }
 
-/// Ends the fixture's binding at unix time 1 and moves the wall clock past
-/// the retention age.
-pub(super) fn end_long_ago(setup: &Setup) {
-    setup.clock.set_unix(1);
-    setup.provider_event(
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        "00000000000000000300",
-    );
-    setup.clock.set_unix(RETENTION_AGE_NS as u64 + 2);
-}
-
 fn sweep_with(setup: &Setup, panes: &dyn PaneLister, apply: bool) -> Vec<Value> {
-    sweep(
-        &setup.root(),
-        None,
-        apply,
-        &setup.clock,
-        panes,
-        Some(&setup.processes),
-    )
-    .expect("sweep")
-    .0
-    .details
+    setup
+        .sweep_with(apply, panes, Some(&setup.processes))
+        .0
+        .details
 }
 
 #[test]
 fn a_closed_panes_tree_is_removed_only_by_apply_after_two_observations() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    end_long_ago(&setup);
+    let setup = Setup::bound();
+    setup.end_long_ago();
     setup.processes.set(Presence::Absent);
     let panes = LockCheckingPanes::for_setup(&setup);
-    let pane = setup_pane_dir(&setup);
+    let pane = setup.pane_dir();
 
     let preview = sweep_with(&setup, &panes, false);
     assert_eq!(
@@ -265,24 +201,15 @@ fn a_closed_panes_tree_is_removed_only_by_apply_after_two_observations() {
 /// look for each decision.
 #[test]
 fn a_preview_lists_each_socket_and_the_processes_once() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    end_long_ago(&setup);
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let setup = Setup::bound();
+    setup.end_long_ago();
+    let address = setup.address();
     let marker = format!("v2:{}:{}:42", address.realm_id, address.incarnation_id);
     write_tab_order(&setup.root(), 7, &[&marker]);
     let count = |apply: bool| {
         let panes = LockCheckingPanes::for_setup(&setup);
         let processes = super::doctor_probes::CountingListing::new();
-        let (result, _) = sweep(
-            &setup.root(),
-            None,
-            apply,
-            &setup.clock,
-            &panes,
-            Some(&processes),
-        )
-        .expect("sweep");
+        let (result, _) = setup.sweep_with(apply, &panes, Some(&processes));
         assert_eq!(
             actions(&result.details, "pane_retention"),
             [&json!("first_absence")]
@@ -299,9 +226,8 @@ fn a_preview_lists_each_socket_and_the_processes_once() {
 
 #[test]
 fn a_present_pane_is_never_pruned_however_old_its_binding() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    end_long_ago(&setup);
+    let setup = Setup::bound();
+    setup.end_long_ago();
     for step in 0..3 {
         setup
             .clock
@@ -312,23 +238,15 @@ fn a_present_pane_is_never_pruned_however_old_its_binding() {
             [&json!("present")]
         );
     }
-    assert!(setup_pane_dir(&setup).join("claim.json").exists());
+    assert!(setup.pane_dir().join("claim.json").exists());
 }
 
 #[test]
 fn a_binding_ended_recently_keeps_its_pane() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    setup.clock.set_unix(1);
-    setup.provider_event(
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        "00000000000000000300",
-    );
+    let setup = Setup::bound();
+    setup.end_session_a(1);
     setup.clock.set_unix(RETENTION_AGE_NS as u64 - 1);
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    setup.pane_is_absent();
     for step in 0..2 {
         setup
             .clock
@@ -336,7 +254,7 @@ fn a_binding_ended_recently_keeps_its_pane() {
         let (result, _) = setup.run_sweep(true);
         assert!(actions(&result.details, "pane_retention").is_empty());
     }
-    assert!(setup_pane_dir(&setup).join("claim.json").exists());
+    assert!(setup.pane_dir().join("claim.json").exists());
 }
 
 /// An absence probe written before the binding ended belongs to the binding's
@@ -344,19 +262,17 @@ fn a_binding_ended_recently_keeps_its_pane() {
 /// clearing it. Removing the pane takes two sightings after the end.
 #[test]
 fn a_probe_from_before_the_end_does_not_count_toward_removal() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let setup = Setup::bound();
+    let address = setup.address();
     atomic_replace(
-        &setup_pane_dir(&setup).join("absence-probe.json"),
+        &setup.pane_dir().join("absence-probe.json"),
         &json!({"kind":"absence_probe","schema":3,"address":address,
             "operation_id":"00000000-0000-4000-8000-000000000910",
             "observed_mono_ns":"00000000000000000250"}),
     )
     .expect("old probe");
-    end_long_ago(&setup);
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    setup.end_long_ago();
+    setup.pane_is_absent();
     setup
         .clock
         .set_monotonic(1_000 + ABSENCE_INTERVAL_NS as u64);
@@ -365,18 +281,16 @@ fn a_probe_from_before_the_end_does_not_count_toward_removal() {
         actions(&result.details, "pane_retention"),
         [&json!("first_absence")]
     );
-    assert!(setup_pane_dir(&setup).exists());
+    assert!(setup.pane_dir().exists());
 }
 
 /// A file sweep does not recognise stays, and so does the tree around it.
 #[test]
 fn an_unknown_file_keeps_the_pane_tree() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    end_long_ago(&setup);
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
-    let unknown = setup_pane_dir(&setup).join("notes.txt");
+    let setup = Setup::bound();
+    setup.end_long_ago();
+    setup.pane_is_absent();
+    let unknown = setup.pane_dir().join("notes.txt");
     fs::write(&unknown, "keep me").expect("unknown file");
     setup.clock.set_monotonic(1_000);
     setup.run_sweep(true);
@@ -385,13 +299,8 @@ fn an_unknown_file_keeps_the_pane_tree() {
         .set_monotonic(1_000 + ABSENCE_INTERVAL_NS as u64);
     let (result, diagnostics) = setup.run_sweep(true);
     assert!(unknown.exists());
-    assert!(setup_pane_dir(&setup).join("claim.json").exists());
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::RecordInvalid),
-        "{diagnostics:?}"
-    );
+    assert!(setup.pane_dir().join("claim.json").exists());
+    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
     assert!(!actions(&result.details, "pane_retention").contains(&&json!("prune")));
 }
 
@@ -401,12 +310,10 @@ fn an_unknown_file_keeps_the_pane_tree() {
 /// pane's tree.
 #[test]
 fn a_review_left_mid_clear_does_not_keep_the_pane_tree() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    end_long_ago(&setup);
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
-    let reviews = setup_pane_dir(&setup).join("reviews");
+    let setup = Setup::bound();
+    setup.end_long_ago();
+    setup.pane_is_absent();
+    let reviews = setup.pane_dir().join("reviews");
     fs::create_dir_all(&reviews).expect("reviews");
     fs::write(
         reviews.join(format!("{}.json.table0x600003a0c0c0.clear", "a".repeat(64))),
@@ -424,7 +331,7 @@ fn a_review_left_mid_clear_does_not_keep_the_pane_tree() {
         [&json!("prune")],
         "{diagnostics:?}"
     );
-    assert!(!setup_pane_dir(&setup).exists());
+    assert!(!setup.pane_dir().exists());
 }
 
 /// The monotonic clock restarts at boot. A probe taken before a restart reads
@@ -432,10 +339,9 @@ fn a_review_left_mid_clear_does_not_keep_the_pane_tree() {
 /// again rather than waiting for the new clock to pass the old one.
 #[test]
 fn a_probe_from_before_a_restart_starts_the_count_again() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    let pane = setup_pane_dir(&setup);
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let setup = Setup::bound();
+    let pane = setup.pane_dir();
+    let address = setup.address();
     atomic_replace(
         &pane.join("absence-probe.json"),
         &json!({"kind":"absence_probe","schema":3,"address":address,
@@ -443,17 +349,14 @@ fn a_probe_from_before_a_restart_starts_the_count_again() {
             "observed_mono_ns":"00000009000000000000"}),
     )
     .expect("probe from before a restart");
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    setup.pane_is_absent();
     setup.clock.set_monotonic(5_000);
     let (result, _) = setup.run_sweep(true);
     assert_eq!(
         actions(&result.details, "absence"),
         [&json!("first_absence")]
     );
-    let probe: Value =
-        serde_json::from_slice(&fs::read(pane.join("absence-probe.json")).expect("probe"))
-            .expect("probe JSON");
+    let probe = read_json(&pane.join("absence-probe.json"));
     assert_eq!(probe["observed_mono_ns"], "00000000000000005000");
     assert_eq!(probe["operation_id"], json!(result.operation_id));
 }
@@ -463,11 +366,9 @@ fn a_probe_from_before_a_restart_starts_the_count_again() {
 /// the second finishes the work.
 #[test]
 fn each_apply_uses_a_fresh_operation_id() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let binding_dir = setup.binding_dir();
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    setup.pane_is_absent();
     setup.clock.set_monotonic(1_000);
     let (first, _) = setup.run_sweep(true);
     setup
@@ -515,34 +416,6 @@ impl Drop for Carrier {
     }
 }
 
-/// Two applies a minute apart that ask the machine's own process listing.
-fn real_sweeps(
-    setup: &Setup,
-) -> (
-    Vec<Vec<Value>>,
-    Vec<wezterm_attention::protocol::Diagnostic>,
-) {
-    let mut runs = Vec::new();
-    let mut diagnostics = Vec::new();
-    for step in 0..2 {
-        setup
-            .clock
-            .set_monotonic(1_000 + step as u64 * ABSENCE_INTERVAL_NS as u64);
-        let (result, found) = sweep(
-            &setup.root(),
-            None,
-            true,
-            &setup.clock,
-            &setup.panes,
-            Some(&wezterm_attention::wezterm::SystemProcessProbe),
-        )
-        .expect("sweep");
-        runs.push(result.details);
-        diagnostics.extend(found);
-    }
-    (runs, diagnostics)
-}
-
 /// macOS hides the environment of its own system binaries from every reader,
 /// so a pane where only a system program runs carries nothing the process
 /// listing can see. With the pane's socket gone, not seeing it is not seeing
@@ -551,10 +424,9 @@ fn real_sweeps(
 /// did not answer.
 #[test]
 fn a_pane_whose_process_hides_its_environment_is_not_absent_when_its_socket_vanishes() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let binding_dir = setup.binding_dir();
-    let pane = setup_pane_dir(&setup);
+    let pane = setup.pane_dir();
     let socket = fs::canonicalize(&setup.env["WEZTERM_UNIX_SOCKET"]).expect("socket path");
     let _shell = Carrier::spawn(
         Path::new("/bin/sleep"),
@@ -568,24 +440,17 @@ fn a_pane_whose_process_hides_its_environment_is_not_absent_when_its_socket_vani
         ],
     );
     fs::remove_file(&socket).expect("remove socket");
-    let (runs, diagnostics) = real_sweeps(&setup);
+    let (runs, diagnostics) = setup.two_applies(
+        &setup.panes,
+        &wezterm_attention::wezterm::SystemProcessProbe,
+    );
     for details in &runs {
         assert!(actions(details, "absence").is_empty(), "{diagnostics:?}");
     }
     assert_eq!(end_reason(&binding_dir), None);
     assert!(!pane.join("absence-probe.json").exists());
-    assert!(
-        !diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::ProbeUnavailable),
-        "{diagnostics:?}"
-    );
-    assert!(
-        diagnostics
-            .iter()
-            .any(|d| d.code == DiagnosticCode::SocketGone),
-        "{diagnostics:?}"
-    );
+    assert_no_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
+    assert_diagnostic(&diagnostics, DiagnosticCode::SocketGone);
 }
 
 /// The realm record keeps the socket path resolved, and a process keeps it as
@@ -593,8 +458,7 @@ fn a_pane_whose_process_hides_its_environment_is_not_absent_when_its_socket_vani
 /// directory. The spelling does not decide whether the process is the pane's.
 #[test]
 fn a_process_naming_the_socket_through_a_symlinked_directory_keeps_its_pane() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let binding_dir = setup.binding_dir();
     let socket = PathBuf::from(&setup.env["WEZTERM_UNIX_SOCKET"]);
     let linked = setup._scratch.0.join("linked");
@@ -617,7 +481,10 @@ fn a_process_naming_the_socket_through_a_symlinked_directory_keeps_its_pane() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     fs::remove_file(&socket).expect("remove socket");
-    let (runs, diagnostics) = real_sweeps(&setup);
+    let (runs, diagnostics) = setup.two_applies(
+        &setup.panes,
+        &wezterm_attention::wezterm::SystemProcessProbe,
+    );
     for details in &runs {
         assert!(actions(details, "absence").is_empty(), "{diagnostics:?}");
     }
@@ -630,26 +497,19 @@ fn a_process_naming_the_socket_through_a_symlinked_directory_keeps_its_pane() {
 /// with the gone socket among their findings.
 #[test]
 fn a_gone_socket_leaves_doctor_and_sweep_complete() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let setup = Setup::bound();
+    let address = setup.address();
     let marker = format!("v2:{}:{}:42", address.realm_id, address.incarnation_id);
     write_tab_order(&setup.root(), 5, &[&marker]);
     fs::remove_file(&setup.env["WEZTERM_UNIX_SOCKET"]).expect("remove socket");
-    let outside_a_pane: BTreeMap<_, _> = setup
-        .env
-        .iter()
-        .filter(|(name, _)| matches!(name.as_str(), "HOME" | "WEZTERM_ATTENTION_DIR"))
-        .collect();
     let path = super::unreadable_state::fake_wezterm_path(&setup, "[]");
     for arguments in [
         &["doctor", "--json"][..],
         &["sweep", "--json"],
         &["sweep", "--apply", "--json"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_attention"))
-            .env_clear()
-            .envs(outside_a_pane.clone())
+        let output = setup
+            .command_outside_pane()
             .env("PATH", &path)
             .args(arguments)
             .output()
@@ -684,19 +544,17 @@ fn a_gone_socket_leaves_doctor_and_sweep_complete() {
 /// That lock is the writer's own, and does not keep an old pane's tree.
 #[test]
 fn a_pane_where_reviews_were_marked_and_cleared_is_removed_once_old() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     wezterm_attention::lifecycle::apply_mark_review(&setup.env, "build").expect("mark review");
     wezterm_attention::lifecycle::apply_mark_clear(&setup.env, "build", "00000000000000000250")
         .expect("mark clear");
-    let lock = setup_pane_dir(&setup).join("reviews").join(format!(
+    let lock = setup.pane_dir().join("reviews").join(format!(
         ".{}.lock",
         wezterm_attention::protocol::sha256_hex(b"build")
     ));
     assert!(lock.exists(), "the review lock stays behind");
-    end_long_ago(&setup);
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    setup.end_long_ago();
+    setup.pane_is_absent();
     setup.clock.set_monotonic(1_000);
     setup.run_sweep(true);
     setup
@@ -708,18 +566,17 @@ fn a_pane_where_reviews_were_marked_and_cleared_is_removed_once_old() {
         [&json!("prune")],
         "{diagnostics:?}"
     );
-    assert!(!setup_pane_dir(&setup).exists());
+    assert!(!setup.pane_dir().exists());
 }
 
 /// The user's mute is a record sweep recognises: a mute still standing goes
 /// with the old pane it silences.
 #[test]
 fn a_pane_still_muted_is_removed_once_old() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    let pane = setup_pane_dir(&setup);
+    let setup = Setup::bound();
+    let pane = setup.pane_dir();
     let claim: Value = serde_json::from_slice(&fs::read(pane.join("claim.json")).unwrap()).unwrap();
-    let address = pane_address(&setup.env).expect("address").0;
+    let address = setup.address();
     wezterm_attention::lifecycle::set_user_mute(
         &setup.root(),
         &address,
@@ -727,9 +584,8 @@ fn a_pane_still_muted_is_removed_once_old() {
     )
     .expect("mute");
     assert!(pane.join("mute.json").exists(), "the mute stands");
-    end_long_ago(&setup);
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    setup.end_long_ago();
+    setup.pane_is_absent();
     setup.clock.set_monotonic(1_000);
     setup.run_sweep(true);
     setup
@@ -749,17 +605,15 @@ fn a_pane_still_muted_is_removed_once_old() {
 /// than keeping its tree.
 #[test]
 fn a_pane_still_flagged_for_review_is_removed_once_old() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     wezterm_attention::lifecycle::apply_mark_review(&setup.env, "build").expect("mark review");
-    let review = setup_pane_dir(&setup).join("reviews").join(format!(
+    let review = setup.pane_dir().join("reviews").join(format!(
         "{}.json",
         wezterm_attention::protocol::sha256_hex(b"build")
     ));
     assert!(review.exists(), "the review stands");
-    end_long_ago(&setup);
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    setup.end_long_ago();
+    setup.pane_is_absent();
     setup.clock.set_monotonic(1_000);
     setup.run_sweep(true);
     setup
@@ -771,7 +625,7 @@ fn a_pane_still_flagged_for_review_is_removed_once_old() {
         [&json!("prune")],
         "{diagnostics:?}"
     );
-    assert!(!setup_pane_dir(&setup).exists());
+    assert!(!setup.pane_dir().exists());
 }
 
 /// Only the name the review writer uses is its lock. A lock-like file of any
@@ -786,12 +640,10 @@ fn a_lock_like_file_the_review_writer_does_not_leave_keeps_the_pane_tree() {
         format!(".{key}.lock"),
         format!("reviews/nested/.{key}.lock"),
     ] {
-        let setup = Setup::new();
-        setup.claim_and_bind();
-        end_long_ago(&setup);
-        setup.panes.set(Vec::new());
-        setup.processes.set(Presence::Absent);
-        let planted = setup_pane_dir(&setup).join(&relative);
+        let setup = Setup::bound();
+        setup.end_long_ago();
+        setup.pane_is_absent();
+        let planted = setup.pane_dir().join(&relative);
         fs::create_dir_all(planted.parent().expect("parent")).expect("create parent");
         fs::write(&planted, "").expect("plant lock-like file");
         setup.clock.set_monotonic(1_000);
@@ -814,17 +666,15 @@ fn a_lock_like_file_the_review_writer_does_not_leave_keeps_the_pane_tree() {
 #[test]
 fn a_binding_s_turn_follower_lock_does_not_keep_an_old_pane_and_its_name_elsewhere_does() {
     for (planted_in_binding, prunes) in [(true, true), (false, false)] {
-        let setup = Setup::new();
-        setup.claim_and_bind();
+        let setup = Setup::bound();
         let lock = if planted_in_binding {
             setup.binding_dir().join(".follower.lock")
         } else {
-            setup_pane_dir(&setup).join(".follower.lock")
+            setup.pane_dir().join(".follower.lock")
         };
         fs::write(&lock, "turn-1").expect("plant the follower lock");
-        end_long_ago(&setup);
-        setup.panes.set(Vec::new());
-        setup.processes.set(Presence::Absent);
+        setup.end_long_ago();
+        setup.pane_is_absent();
         setup.clock.set_monotonic(1_000);
         setup.run_sweep(true);
         setup
@@ -836,6 +686,6 @@ fn a_binding_s_turn_follower_lock_does_not_keep_an_old_pane_and_its_name_elsewhe
             prunes,
             "in the binding directory: {planted_in_binding}; {diagnostics:?}"
         );
-        assert_eq!(setup_pane_dir(&setup).exists(), !prunes);
+        assert_eq!(setup.pane_dir().exists(), !prunes);
     }
 }

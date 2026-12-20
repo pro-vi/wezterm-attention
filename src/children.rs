@@ -206,16 +206,14 @@ impl ChildPresenceSet {
             ids.into_iter().all(|id| seen.insert(id))
         }
         if !unique(self.live.iter().map(|child| child.agent_id.as_str())) {
-            return Err(AttentionError::new(
-                DiagnosticCode::RecordInvalid,
+            return Err(AttentionError::invalid_record(
                 "a child appears twice in the live set",
             ));
         }
         if let Some(clear) = &self.parent_clear
             && !unique(clear.removed.iter().map(String::as_str))
         {
-            return Err(AttentionError::new(
-                DiagnosticCode::RecordInvalid,
+            return Err(AttentionError::invalid_record(
                 "a child appears twice among those a parent stop removed",
             ));
         }

@@ -2,7 +2,7 @@
 //! carries a larger stamp than anything written after it. An end that sweep
 //! writes for such a binding after the reboot still ends it, for every reader.
 
-use super::pane_retention::{actions, setup_pane_dir};
+use super::pane_retention::actions;
 use super::*;
 
 /// Uptime when the binding was recorded, before the reboot.
@@ -13,15 +13,14 @@ const AFTER_REBOOT: u64 = 5_000;
 /// Binds pane 42 before the reboot, then lets two sweeps after it end the
 /// binding. Returns the end record sweep wrote.
 fn end_after_a_reboot(setup: &Setup) -> Value {
-    wezterm_attention::claim_launch(&setup.env, &setup.ports()).expect("claim");
+    setup.claim();
     setup.provider_event(
         "SessionStart",
         "session-a",
         json!({"source":"startup"}),
         BEFORE_REBOOT,
     );
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    setup.pane_is_absent();
     setup.clock.set_monotonic(AFTER_REBOOT);
     let (first, _) = setup.run_sweep(true);
     assert_eq!(
@@ -36,24 +35,11 @@ fn end_after_a_reboot(setup: &Setup) -> Value {
     read_json(&setup.binding_dir().join("end.json"))
 }
 
-fn read_json(path: &Path) -> Value {
-    serde_json::from_slice(&fs::read(path).expect("read record")).expect("record JSON")
-}
-
 fn inspect(setup: &Setup, env: &BTreeMap<String, String>) -> wezterm_attention::query::PaneFacts {
-    let root = setup.root();
     let (address, _) = pane_address(env).expect("address");
     let launch_id = env["WEZTERM_ATTENTION_LAUNCH_ID"].clone();
     let scope = PaneScope::new(address, launch_id, None).expect("inspect scope");
-    read_pane_facts_with_ports(
-        &root,
-        &scope,
-        &FileRecords,
-        &setup.clock,
-        Some(&setup.panes),
-        Some(&setup.processes),
-    )
-    .expect("inspect")
+    setup.inspect(&scope)
 }
 
 #[test]
@@ -75,9 +61,7 @@ fn an_end_written_after_a_reboot_ends_the_binding_for_sweep_bindings_and_inspect
         "an ended binding's end is not written again"
     );
 
-    let (rows, _) =
-        read_bindings_with_ports(&setup.root(), Some(&setup.panes), Some(&setup.processes))
-            .expect("bindings");
+    let (rows, _) = setup.read_bindings();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].binding_phase, "ended");
 
@@ -98,7 +82,7 @@ fn an_end_written_after_a_reboot_ends_the_binding_for_sweep_bindings_and_inspect
 fn a_pane_ended_after_a_reboot_is_retained_by_the_usual_rule() {
     let setup = Setup::new();
     end_after_a_reboot(&setup);
-    let pane = setup_pane_dir(&setup);
+    let pane = setup.pane_dir();
     setup
         .clock
         .set_unix(RETENTION_AGE_NS as u64 + 1_000_000_001);
@@ -152,28 +136,16 @@ fn a_binding_ended_after_a_reboot_is_no_rival_for_its_session() {
     apply_provider_event(&event, &resumed, "00000000000000009000", &setup.ports())
         .expect("bind pane 99");
 
-    let (rows, diagnostics) =
-        read_bindings_with_ports(&setup.root(), Some(&setup.panes), Some(&setup.processes))
-            .expect("bindings");
+    let (rows, diagnostics) = setup.read_bindings();
     assert_eq!(rows.len(), 2);
     assert!(
         rows.iter()
             .all(|row| row.binding_health == BindingHealth::Valid),
         "{rows:?}"
     );
-    assert!(
-        !diagnostics
-            .iter()
-            .any(|item| item.code == DiagnosticCode::BindingConflict)
-    );
+    assert_no_diagnostic(&diagnostics, DiagnosticCode::BindingConflict);
 
-    let (_, socket_rows, _) = wezterm_attention::query::read_bindings_for_socket_with_ports(
-        &setup.root(),
-        &setup.env["WEZTERM_UNIX_SOCKET"],
-        Some(&setup.panes),
-        Some(&setup.processes),
-    )
-    .expect("bindings --socket");
+    let (_, socket_rows, _) = setup.read_socket_bindings();
     assert!(
         socket_rows
             .iter()

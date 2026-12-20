@@ -4,19 +4,21 @@
 //! that hook's turn through the lead turns after it, and records each end on a
 //! model error.
 
-use super::self_claim::{apply_as, install, records, start};
-use super::turn_follower::{follow_every, follow_through, last_request, recorded};
+use super::self_claim::{apply_as, records};
+use super::turn_follower::{
+    FOLLOW_CLOCK, POLL, apply_hook, apply_named, end_binding, expected_request, follow_every,
+    follow_through, follower_lock, hold_follower_lock, last_request, observations_of_kind,
+    recorded, replace_launch, reuse_host_pid, start_session,
+};
 use super::*;
 use std::sync::atomic::Ordering;
 use wezterm_attention::codex_rollout::{Refusal, Rollout, TurnSignal};
-use wezterm_attention::turn_follower::{
-    CodexTurn, FollowRequest, Followed, FollowedTurn, TakenTurn, take_turn,
-};
+use wezterm_attention::lifecycle::LifecycleResult;
+use wezterm_attention::turn_follower::{CodexTurn, FollowRequest, Followed, FollowedTurn};
 
 const SESSION: &str = "s";
 const TURN: &str = "turn-1";
 const NEXT_TURN: &str = "turn-2";
-const POLL: Duration = Duration::from_millis(10);
 const MESSAGE: &str = "Selected model is at capacity. Please try a different model.";
 
 fn rollout_path(setup: &Setup) -> PathBuf {
@@ -63,6 +65,10 @@ fn failed(turn: &str, info: Value) -> String {
     failed_in(turn, turn, info)
 }
 
+fn overloaded(turn: &str) -> String {
+    failed(turn, json!("server_overloaded"))
+}
+
 /// `turn`'s end on an error, in the chain of turns `root` began.
 fn failed_in(turn: &str, root: &str, info: Value) -> String {
     line(
@@ -101,44 +107,30 @@ fn append(path: &std::path::Path, lines: &[String]) {
     }
 }
 
-fn prompt(
-    setup: &Setup,
-    turn: &str,
-    observation: &str,
-) -> wezterm_attention::lifecycle::LifecycleResult {
+fn prompt(setup: &Setup, turn: &str, observation: &str) -> LifecycleResult {
     let rollout = rollout_path(setup);
     if !rollout.exists() {
         append(&rollout, &[header(SESSION)]);
     }
     append(&rollout, &[started(turn)]);
+    submit_prompt(setup, turn, "go", observation)
+}
+
+fn prompt_fields(setup: &Setup, turn: &str, text: &str) -> Value {
+    json!({"prompt":text,"turn_id":turn,"transcript_path":rollout_path(setup)})
+}
+
+fn submit_prompt(setup: &Setup, turn: &str, text: &str, observation: &str) -> LifecycleResult {
     hook(
         setup,
         "UserPromptSubmit",
-        json!({"prompt":"go","turn_id":turn,"transcript_path":rollout}),
+        prompt_fields(setup, turn, text),
         observation,
     )
 }
 
-/// Apply Codex's hook `name` from its agent, observed at `observation`. A
-/// hook that repeats the standing badge, as a prompt after a prompt does, is
-/// skipped.
-fn hook(
-    setup: &Setup,
-    name: &str,
-    payload: Value,
-    observation: &str,
-) -> wezterm_attention::lifecycle::LifecycleResult {
-    let result = apply_as(
-        setup,
-        &setup.naming(AGENT_PID),
-        &event("codex", name, SESSION, payload),
-        observation,
-    );
-    assert!(
-        ["applied", "skipped"].contains(&result.disposition.as_str()),
-        "{name}: {result:?}"
-    );
-    result
+fn hook(setup: &Setup, name: &str, payload: Value, observation: &str) -> LifecycleResult {
+    apply_hook(setup, "codex", SESSION, name, payload, observation)
 }
 
 /// `TURN`'s `Stop` hook, observed at `observation`.
@@ -164,27 +156,20 @@ fn codex_turn(request: &mut FollowRequest) -> &mut CodexTurn {
 /// A pane its shell claimed, where Codex session "s" started from a hook that
 /// names its agent.
 fn session_started(setup: &Setup) {
-    setup.claim();
-    let result = apply_as(
-        setup,
-        &setup.naming(AGENT_PID),
-        &start("codex", SESSION),
-        "00000000000000000200",
-    );
+    let result = start_session(setup, "codex", SESSION);
     assert_eq!(result.disposition, "applied", "{result:?}");
 }
 
 /// [`session_started`], then a prompt for `TURN` admitted from a hook that
 /// names its agent, and the follower request that prompt made. The clock then
 /// reads later than every hook.
-fn prompted(setup: &mut Setup) -> FollowRequest {
-    session_started(setup);
-    prompt(setup, TURN, "00000000000000000300");
-    setup.clock = FixedClock {
-        monotonic: "00000000000000000900",
-        unix: "00000000099999999900",
-    };
-    last_request(setup)
+fn prompted() -> (Setup, FollowRequest) {
+    let mut setup = Setup::new();
+    session_started(&setup);
+    prompt(&setup, TURN, "00000000000000000300");
+    setup.clock = FOLLOW_CLOCK;
+    let request = last_request(&setup);
+    (setup, request)
 }
 
 /// [`follow_every`] at `POLL`.
@@ -192,20 +177,8 @@ fn follow(setup: &Setup, request: &FollowRequest) -> Followed {
     follow_every(setup, request, POLL)
 }
 
-/// The attempt outcomes the lifecycle file in `binding` holds; none when
-/// there is no file yet.
 fn attempt_outcomes_in(binding: &std::path::Path) -> Vec<Value> {
-    let Ok(bytes) = fs::read(binding.join("lifecycle.json")) else {
-        return Vec::new();
-    };
-    let snapshot: Value = serde_json::from_slice(&bytes).expect("lifecycle JSON");
-    snapshot["pools"]["general"]["observations"]
-        .as_array()
-        .expect("observations")
-        .iter()
-        .filter(|item| item["kind"] == "attempt_outcome")
-        .cloned()
-        .collect()
+    observations_of_kind(binding, "attempt_outcome")
 }
 
 fn activity_in(binding: &std::path::Path) -> Value {
@@ -217,33 +190,31 @@ fn attempt_outcomes(setup: &Setup) -> Vec<Value> {
     attempt_outcomes_in(&setup.binding_dir("codex", SESSION))
 }
 
+#[track_caller]
+fn only_attempt_outcome(setup: &Setup) -> Value {
+    let outcomes = attempt_outcomes(setup);
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    outcomes.into_iter().next().expect("one attempt outcome")
+}
+
 fn activity(setup: &Setup) -> Value {
     activity_in(&setup.binding_dir("codex", SESSION))
 }
 
-fn follower_lock(setup: &Setup) -> PathBuf {
-    let launch = &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
-    wezterm_attention::records::turn_follower_lock(
-        &state_root(&setup.env).expect("state root"),
-        &pane_address(&setup.env).expect("address").0,
-        launch,
-        &binding_id("codex", SESSION, launch),
-    )
+fn codex_follower_lock(setup: &Setup) -> PathBuf {
+    follower_lock(setup, "codex", SESSION)
 }
 
 #[test]
 fn errored_task_complete_records_codex_attempt_outcome_turn_end() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     append(
         &rollout_path(&setup),
-        &[filler(), failed(TURN, json!("server_overloaded")), filler()],
+        &[filler(), overloaded(TURN), filler()],
     );
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
 
-    let outcomes = attempt_outcomes(&setup);
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    let end = &outcomes[0];
+    let end = only_attempt_outcome(&setup);
     assert_eq!(end["source_event"], "task_complete");
     assert!(end.get("source_version").is_none(), "{end}");
     assert_eq!(end["outcome"], "failed");
@@ -265,12 +236,8 @@ fn errored_task_complete_records_codex_attempt_outcome_turn_end() {
 
 #[test]
 fn the_end_keeps_its_turn_s_order_when_a_later_record_holds_the_slot() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    let (setup, request) = prompted();
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     // A child's permission prompt, after the turn's last lead record.
     hook(
         &setup,
@@ -291,19 +258,10 @@ fn the_end_keeps_its_turn_s_order_when_a_later_record_holds_the_slot() {
 
 #[test]
 fn the_end_follows_a_prompt_typed_while_the_turn_ran() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     // A second prompt of the same turn, kept only as the latest prompt.
-    hook(
-        &setup,
-        "UserPromptSubmit",
-        json!({"prompt":"also","turn_id":TURN,"transcript_path":rollout_path(&setup)}),
-        "00000000000000000600",
-    );
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    submit_prompt(&setup, TURN, "also", "00000000000000000600");
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
     assert_eq!(
         attempt_outcomes(&setup)[0]["observed_mono_ns"],
@@ -314,14 +272,10 @@ fn the_end_follows_a_prompt_typed_while_the_turn_ran() {
 
 #[test]
 fn the_notify_takes_the_slot_after_a_later_clear() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     wezterm_attention::lifecycle::apply_mark_clear(&setup.env, "codex", "00000000000000000700")
         .expect("clear");
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
     let activity = activity(&setup);
     assert_eq!(activity["type"], "notify");
@@ -330,12 +284,8 @@ fn the_notify_takes_the_slot_after_a_later_clear() {
 
 #[test]
 fn error_message_text_never_persisted() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    let (setup, request) = prompted();
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
     for (path, text) in records(&setup) {
         assert!(
@@ -359,8 +309,7 @@ fn the_error_code_is_codex_s_name_when_it_is_a_safe_label() {
         (json!({"a":1,"b":2}), None),
         (json!(7), None),
     ] {
-        let mut setup = Setup::new();
-        let request = prompted(&mut setup);
+        let (setup, request) = prompted();
         append(&rollout_path(&setup), &[failed(TURN, info.clone())]);
         assert_eq!(recorded(&follow(&setup, &request)), "applied", "{info}");
         let end = &attempt_outcomes(&setup)[0];
@@ -402,12 +351,11 @@ fn an_end_without_an_error_records_nothing_and_the_follower_goes_on() {
             child,
         ),
     ] {
-        let mut setup = Setup::new();
-        let request = prompted(&mut setup);
+        let (setup, request) = prompted();
         // As of Codex 0.163.0 a turn that continues a goal runs no prompt hook,
         // and one that fails before its first tool call runs none at all, so
         // the binding records nothing of the next turn.
-        lines.push(failed(NEXT_TURN, json!("server_overloaded")));
+        lines.push(overloaded(NEXT_TURN));
         append(&rollout_path(&setup), &lines);
         assert_eq!(recorded(&follow(&setup, &request)), "applied", "{name}");
         let ends = attempt_outcomes(&setup);
@@ -423,7 +371,7 @@ fn an_end_without_an_error_records_nothing_and_the_follower_goes_on() {
         assert_eq!(activity["type"], "notify", "{name}");
         assert_eq!(activity["label"], "server_overloaded", "{name}");
         assert_eq!(
-            fs::read_to_string(follower_lock(&setup)).unwrap(),
+            fs::read_to_string(codex_follower_lock(&setup)).unwrap(),
             NEXT_TURN,
             "{name}"
         );
@@ -432,31 +380,24 @@ fn an_end_without_an_error_records_nothing_and_the_follower_goes_on() {
 
 #[test]
 fn a_carried_turn_s_failure_after_a_later_turn_s_prompt_is_superseded() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     append(
         &rollout_path(&setup),
-        &[
-            finished(TURN),
-            started(NEXT_TURN),
-            failed(NEXT_TURN, json!("server_overloaded")),
-        ],
+        &[finished(TURN), started(NEXT_TURN), overloaded(NEXT_TURN)],
     );
     // The prompt of the turn after it reached the writer before the follower
     // read that end.
     prompt(&setup, "turn-3", "00000000000000000400");
     assert_eq!(recorded(&follow(&setup, &request)), "ignored");
-    let ends = attempt_outcomes(&setup);
-    assert_eq!(ends.len(), 1, "{ends:?}");
-    assert_eq!(ends[0]["correlation"]["turn_id"], NEXT_TURN);
-    assert_eq!(ends[0]["turn_end"]["status"], "superseded");
+    let end = only_attempt_outcome(&setup);
+    assert_eq!(end["correlation"]["turn_id"], NEXT_TURN);
+    assert_eq!(end["turn_end"]["status"], "superseded");
     assert_eq!(activity(&setup)["type"], "thinking");
 }
 
 #[test]
 fn a_goal_turn_after_a_stop_and_a_turn_without_hooks_is_recorded() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     stop(&setup, "00000000000000000500");
     // Two goal turns follow; neither runs a hook, and the second fails.
     append(
@@ -466,22 +407,20 @@ fn a_goal_turn_after_a_stop_and_a_turn_without_hooks_is_recorded() {
             started(NEXT_TURN),
             finished(NEXT_TURN),
             started("turn-3"),
-            failed("turn-3", json!("server_overloaded")),
+            overloaded("turn-3"),
         ],
     );
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
-    let ends = attempt_outcomes(&setup);
-    assert_eq!(ends.len(), 1, "{ends:?}");
-    assert_eq!(ends[0]["correlation"]["turn_id"], "turn-3");
-    assert_eq!(ends[0]["turn_end"]["status"], "recorded");
-    assert_eq!(ends[0]["observed_mono_ns"], "00000000000000000501");
+    let end = only_attempt_outcome(&setup);
+    assert_eq!(end["correlation"]["turn_id"], "turn-3");
+    assert_eq!(end["turn_end"]["status"], "recorded");
+    assert_eq!(end["observed_mono_ns"], "00000000000000000501");
     assert_eq!(activity(&setup)["type"], "notify");
 }
 
 #[test]
 fn the_turns_of_a_goal_the_model_created_are_followed() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     // As of Codex 0.163.0 a goal the model creates with its `create_goal` tool
     // starts each goal turn after the one before it ended, naming that turn as
     // its parent and the creating turn's root as its root.
@@ -496,17 +435,15 @@ fn the_turns_of_a_goal_the_model_created_are_followed() {
         ],
     );
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
-    let ends = attempt_outcomes(&setup);
-    assert_eq!(ends.len(), 1, "{ends:?}");
-    assert_eq!(ends[0]["correlation"]["turn_id"], "turn-3");
-    assert_eq!(ends[0]["turn_end"]["status"], "recorded");
+    let end = only_attempt_outcome(&setup);
+    assert_eq!(end["correlation"]["turn_id"], "turn-3");
+    assert_eq!(end["turn_end"]["status"], "recorded");
     assert_eq!(activity(&setup)["type"], "notify");
 }
 
 #[test]
 fn a_turn_started_inside_the_followed_one_leaves_it_followed() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     // As of Codex 0.163.0 `/review` writes its child session's turn start
     // into the lead's rollout while the lead's turn runs, naming that turn as
     // its parent.
@@ -514,27 +451,28 @@ fn a_turn_started_inside_the_followed_one_leaves_it_followed() {
         &rollout_path(&setup),
         &[
             started_by("child-turn", "user", Some(TURN), TURN),
-            failed(TURN, json!("server_overloaded")),
+            overloaded(TURN),
         ],
     );
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
-    let ends = attempt_outcomes(&setup);
-    assert_eq!(ends.len(), 1, "{ends:?}");
-    assert_eq!(ends[0]["correlation"]["turn_id"], TURN);
-    assert_eq!(fs::read_to_string(follower_lock(&setup)).unwrap(), TURN);
+    let end = only_attempt_outcome(&setup);
+    assert_eq!(end["correlation"]["turn_id"], TURN);
+    assert_eq!(
+        fs::read_to_string(codex_follower_lock(&setup)).unwrap(),
+        TURN
+    );
 }
 
 #[test]
 fn a_follower_goes_on_after_it_records_a_failure() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     // As of Codex 0.163.0 a turn's error, other than a usage limit, blocks its
     // goal, and `/goal resume` runs no hook: the goal turn it starts can fail
     // before its first tool call, so the binding records nothing of it.
     append(
         &rollout_path(&setup),
         &[
-            failed(TURN, json!("server_overloaded")),
+            overloaded(TURN),
             started_by(NEXT_TURN, "goal", None, NEXT_TURN),
             failed(NEXT_TURN, json!("other")),
         ],
@@ -556,26 +494,19 @@ fn a_follower_goes_on_after_it_records_a_failure() {
     assert_eq!(activity["type"], "notify");
     assert_eq!(activity["label"], "other");
     assert_eq!(
-        fs::read_to_string(follower_lock(&setup)).unwrap(),
+        fs::read_to_string(codex_follower_lock(&setup)).unwrap(),
         NEXT_TURN
     );
 }
 
 #[test]
 fn a_prompt_starts_a_follower_while_a_leaving_one_holds_the_lock() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     // The turn's follower holds the lock, as one that Attention 1.10.0 started
     // does until it reads its turn's end. Codex has ended the turn on an error
     // and sent the next queued prompt.
-    let TakenTurn::Taken(held) = take_turn(&follower_lock(&setup), TURN, POLL).expect("lock")
-    else {
-        panic!("the lock is free");
-    };
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    let held = hold_follower_lock(&codex_follower_lock(&setup), TURN);
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     prompt(&setup, NEXT_TURN, "00000000000000000400");
     let mut next = last_request(&setup);
     assert_eq!(codex_turn(&mut next).turn_id, NEXT_TURN);
@@ -583,10 +514,7 @@ fn a_prompt_starts_a_follower_while_a_leaving_one_holds_the_lock() {
     // turn's start; the next turn's follower then takes the lock.
     drop(held);
     assert_eq!(recorded(&follow(&setup, &request)), "ignored");
-    append(
-        &rollout_path(&setup),
-        &[failed(NEXT_TURN, json!("server_overloaded"))],
-    );
+    append(&rollout_path(&setup), &[overloaded(NEXT_TURN)]);
     assert_eq!(recorded(&follow(&setup, &next)), "applied");
     assert_eq!(activity(&setup)["type"], "notify");
 }
@@ -609,12 +537,11 @@ fn a_tool_hook_starts_the_follower_of_a_turn_that_ran_no_prompt_hook() {
     let mut request = last_request(&setup);
     assert_eq!(codex_turn(&mut request).turn_id, TURN);
     assert_eq!(activity(&setup)["type"], "thinking");
-    append(&rollout, &[failed(TURN, json!("server_overloaded"))]);
+    append(&rollout, &[overloaded(TURN)]);
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
-    let ends = attempt_outcomes(&setup);
-    assert_eq!(ends.len(), 1, "{ends:?}");
-    assert_eq!(ends[0]["error_code"], "server_overloaded");
-    assert_eq!(ends[0]["turn_end"]["status"], "recorded");
+    let end = only_attempt_outcome(&setup);
+    assert_eq!(end["error_code"], "server_overloaded");
+    assert_eq!(end["turn_end"]["status"], "recorded");
     let activity = activity(&setup);
     assert_eq!(activity["type"], "notify");
     assert_eq!(activity["label"], "server_overloaded");
@@ -622,8 +549,7 @@ fn a_tool_hook_starts_the_follower_of_a_turn_that_ran_no_prompt_hook() {
 
 #[test]
 fn a_hook_starts_no_follower_while_one_holds_the_lock_nor_for_a_child() {
-    let mut setup = Setup::new();
-    prompted(&mut setup);
+    let (setup, _request) = prompted();
     let rollout = rollout_path(&setup);
     let started = || setup.followers.started.lock().unwrap().len();
     let tool = |call: &str, observation: &str| {
@@ -635,10 +561,7 @@ fn a_hook_starts_no_follower_while_one_holds_the_lock_nor_for_a_child() {
             observation,
         );
     };
-    let TakenTurn::Taken(held) = take_turn(&follower_lock(&setup), TURN, POLL).expect("lock")
-    else {
-        panic!("the lock is free");
-    };
+    let held = hold_follower_lock(&codex_follower_lock(&setup), TURN);
     tool("call-1", "00000000000000000400");
     assert_eq!(started(), 1);
     drop(held);
@@ -656,13 +579,9 @@ fn a_hook_starts_no_follower_while_one_holds_the_lock_nor_for_a_child() {
 
 #[test]
 fn stale_task_complete_never_overwrites_newer_turn() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     // The next turn's prompt reached the writer before the follower did.
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     prompt(&setup, NEXT_TURN, "00000000000000000400");
     assert_eq!(recorded(&follow(&setup, &request)), "ignored");
     let end = &attempt_outcomes(&setup)[0];
@@ -677,12 +596,8 @@ fn stale_task_complete_never_overwrites_newer_turn() {
 
 #[test]
 fn an_end_orders_before_a_prompt_that_began_after_it() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    let (setup, request) = prompted();
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
     // The next prompt's hook took its stamp after Codex ended the turn and
     // before the follower read the end, and reaches the writer after it.
@@ -694,12 +609,8 @@ fn an_end_orders_before_a_prompt_that_began_after_it() {
 
 #[test]
 fn a_prompt_whose_thinking_loses_the_slot_is_still_followed() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    let (setup, request) = prompted();
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     // A child's permission prompt stands in the slot when the follower
     // writes, so the turn's notify is stamped after it.
     hook(
@@ -713,21 +624,20 @@ fn a_prompt_whose_thinking_loses_the_slot_is_still_followed() {
     // after it: its thinking loses the slot, and its turn is still followed.
     let rollout = rollout_path(&setup);
     append(&rollout, &[started(NEXT_TURN)]);
-    let result = apply_as(
+    let result = apply_named(
         &setup,
-        &setup.naming(AGENT_PID),
         &event(
             "codex",
             "UserPromptSubmit",
             SESSION,
-            json!({"prompt":"go","turn_id":NEXT_TURN,"transcript_path":rollout}),
+            prompt_fields(&setup, NEXT_TURN, "go"),
         ),
         "00000000000000000850",
     );
     assert_eq!(result.disposition, "ignored", "{result:?}");
     let mut next = last_request(&setup);
     assert_eq!(codex_turn(&mut next).turn_id, NEXT_TURN);
-    append(&rollout, &[failed(NEXT_TURN, json!("server_overloaded"))]);
+    append(&rollout, &[overloaded(NEXT_TURN)]);
     // The same notify already stands, so writing it again is skipped.
     assert_eq!(recorded(&follow(&setup, &next)), "skipped");
     let ends = attempt_outcomes(&setup);
@@ -741,20 +651,13 @@ fn a_prompt_whose_thinking_loses_the_slot_is_still_followed() {
 
 #[test]
 fn a_turn_failing_after_a_superseded_failure_is_recorded() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    let (setup, request) = prompted();
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     prompt(&setup, NEXT_TURN, "00000000000000000400");
     assert_eq!(recorded(&follow(&setup, &request)), "ignored");
     let mut next = last_request(&setup);
     assert_eq!(codex_turn(&mut next).turn_id, NEXT_TURN);
-    append(
-        &rollout_path(&setup),
-        &[failed(NEXT_TURN, json!("server_overloaded"))],
-    );
+    append(&rollout_path(&setup), &[overloaded(NEXT_TURN)]);
     assert_eq!(recorded(&follow(&setup, &next)), "applied");
     let ends = attempt_outcomes(&setup);
     let end = ends
@@ -769,12 +672,8 @@ fn a_turn_failing_after_a_superseded_failure_is_recorded() {
 
 #[test]
 fn replayed_task_complete_is_idempotent_by_turn_id() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    let (mut setup, request) = prompted();
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
     let before = records(&setup);
     setup.clock = FixedClock {
@@ -787,14 +686,10 @@ fn replayed_task_complete_is_idempotent_by_turn_id() {
 
 #[test]
 fn a_turn_its_own_hook_ended_is_not_recorded_again() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     stop(&setup, "00000000000000000500");
     let before = records(&setup);
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     assert_eq!(recorded(&follow(&setup, &request)), "skipped");
     assert!(records(&setup) == before);
     assert!(attempt_outcomes(&setup).is_empty());
@@ -802,34 +697,23 @@ fn a_turn_its_own_hook_ended_is_not_recorded_again() {
 
 #[test]
 fn a_prompt_typed_into_a_turn_after_its_stop_lets_its_failure_be_recorded() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     stop(&setup, "00000000000000000500");
     // The Stop blocked and Codex went on with the turn. A prompt typed into
     // it carries the turn's id as of Codex 0.162.0, so only the prompt record
     // keeps it.
-    hook(
-        &setup,
-        "UserPromptSubmit",
-        json!({"prompt":"and this","turn_id":TURN,"transcript_path":rollout_path(&setup)}),
-        "00000000000000000600",
-    );
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    submit_prompt(&setup, TURN, "and this", "00000000000000000600");
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
-    let ends = attempt_outcomes(&setup);
-    assert_eq!(ends.len(), 1, "{ends:?}");
-    assert_eq!(ends[0]["turn_end"]["status"], "recorded");
-    assert_eq!(ends[0]["observed_mono_ns"], "00000000000000000601");
+    let end = only_attempt_outcome(&setup);
+    assert_eq!(end["turn_end"]["status"], "recorded");
+    assert_eq!(end["observed_mono_ns"], "00000000000000000601");
     assert_eq!(activity(&setup)["type"], "notify");
 }
 
 #[test]
 fn a_later_turn_s_prompt_after_a_stop_does_not_reopen_the_turn() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     stop(&setup, "00000000000000000500");
     // As of Codex 0.163.0 a post-turn compaction that hits the usage limit
     // ends the turn on an error after a Stop that did not block.
@@ -839,12 +723,7 @@ fn a_later_turn_s_prompt_after_a_stop_does_not_reopen_the_turn() {
     );
     prompt(&setup, NEXT_TURN, "00000000000000000600");
     // A second prompt of the next turn is kept only as the latest prompt.
-    hook(
-        &setup,
-        "UserPromptSubmit",
-        json!({"prompt":"and this","turn_id":NEXT_TURN,"transcript_path":rollout_path(&setup)}),
-        "00000000000000000700",
-    );
+    submit_prompt(&setup, NEXT_TURN, "and this", "00000000000000000700");
     let before = records(&setup);
     assert_eq!(recorded(&follow(&setup, &request)), "skipped");
     assert!(records(&setup) == before);
@@ -853,8 +732,7 @@ fn a_later_turn_s_prompt_after_a_stop_does_not_reopen_the_turn() {
 
 #[test]
 fn a_turn_that_went_on_after_its_stop_and_failed_is_recorded() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     // As of Codex 0.162.0 a Stop hook that blocks makes Codex continue the
     // same turn.
     stop(&setup, "00000000000000000500");
@@ -864,90 +742,61 @@ fn a_turn_that_went_on_after_its_stop_and_failed_is_recorded() {
         json!({"tool_name":"shell","tool_use_id":"call-1","turn_id":TURN}),
         "00000000000000000600",
     );
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     assert_eq!(recorded(&follow(&setup, &request)), "applied");
-    let ends = attempt_outcomes(&setup);
-    assert_eq!(ends.len(), 1, "{ends:?}");
-    assert_eq!(ends[0]["turn_end"]["status"], "recorded");
-    assert_eq!(ends[0]["observed_mono_ns"], "00000000000000000601");
+    let end = only_attempt_outcome(&setup);
+    assert_eq!(end["turn_end"]["status"], "recorded");
+    assert_eq!(end["observed_mono_ns"], "00000000000000000601");
     assert_eq!(activity(&setup)["type"], "notify");
 }
 
 #[test]
 fn the_follower_writes_nothing_once_its_host_or_binding_is_gone() {
-    type Arrange = Box<dyn Fn(&Setup)>;
+    type Arrange = fn(&Setup);
     type Expect = fn(&Followed) -> bool;
     let host_gone: Expect = |followed| matches!(followed, Followed::HostGone);
     let binding_changed: Expect = |followed| matches!(followed, Followed::BindingChanged);
-    let cases: Vec<(&str, Arrange, Expect)> = vec![
+    let cases: [(&str, Arrange, Expect); 6] = [
         (
             "the host has exited",
-            Box::new(|setup| setup.processes.set(AGENT_PID, ProcessRead::Gone)),
+            |setup| setup.processes.set(AGENT_PID, ProcessRead::Gone),
             host_gone,
         ),
         (
             "the host cannot be read",
-            Box::new(|setup| setup.processes.set(AGENT_PID, ProcessRead::Unknown)),
+            |setup| setup.processes.set(AGENT_PID, ProcessRead::Unknown),
             host_gone,
         ),
         (
             "another process holds the host's pid",
-            Box::new(|setup| {
-                setup
-                    .processes
-                    .change(AGENT_PID, |agent| agent.start.microseconds += 1)
-            }),
+            reuse_host_pid,
             host_gone,
         ),
         (
             "the binding ended",
-            Box::new(|setup| {
-                let end = event("codex", "SessionEnd", SESSION, json!({"reason":"other"}));
-                apply_as(
-                    setup,
-                    &setup.naming(AGENT_PID),
-                    &end,
-                    "00000000000000000500",
-                );
-            }),
+            |setup| end_binding(setup, "codex", SESSION),
             binding_changed,
         ),
         (
             "another session took the binding over",
-            Box::new(|setup| {
+            |setup| {
                 let resumed = event("codex", "SessionStart", "other", json!({"source":"resume"}));
-                let result = apply_as(
-                    setup,
-                    &setup.naming(AGENT_PID),
-                    &resumed,
-                    "00000000000000000500",
-                );
+                let result = apply_named(setup, &resumed, "00000000000000000500");
                 assert_eq!(result.disposition, "replaced", "{result:?}");
-            }),
+            },
             binding_changed,
         ),
         (
             "the pane was claimed for another launch",
-            Box::new(|setup| {
-                let mut claim = super::self_claim::stored_claim(setup).expect("claim");
-                claim["launch_id"] = json!("00000000-0000-4000-8000-000000000999");
-                install(setup, &claim);
-            }),
+            replace_launch,
             binding_changed,
         ),
     ];
     for (name, arrange, expected) in cases {
-        let mut setup = Setup::new();
-        let request = prompted(&mut setup);
+        let (setup, request) = prompted();
         arrange(&setup);
         let before = records(&setup);
-        append(
-            &rollout_path(&setup),
-            &[failed(TURN, json!("server_overloaded"))],
-        );
+        append(&rollout_path(&setup), &[overloaded(TURN)]);
         let followed = follow(&setup, &request);
         assert!(expected(&followed), "{name}: {followed:?}");
         assert!(records(&setup) == before, "{name}");
@@ -956,12 +805,9 @@ fn the_follower_writes_nothing_once_its_host_or_binding_is_gone() {
 
 #[test]
 fn one_follower_follows_a_turn_and_the_next_turn_waits_for_it() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
-    let lock = follower_lock(&setup);
-    let TakenTurn::Taken(held) = take_turn(&lock, TURN, POLL).expect("lock") else {
-        panic!("the lock is free");
-    };
+    let (setup, request) = prompted();
+    let lock = codex_follower_lock(&setup);
+    let held = hold_follower_lock(&lock, TURN);
     assert!(matches!(
         follow(&setup, &request),
         Followed::AlreadyFollowed
@@ -992,19 +838,11 @@ fn one_follower_follows_a_turn_and_the_next_turn_waits_for_it() {
 
 #[test]
 fn a_follower_kept_out_by_a_later_turn_s_still_records_its_end() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
-    append(
-        &rollout_path(&setup),
-        &[failed(TURN, json!("server_overloaded"))],
-    );
+    let (setup, request) = prompted();
+    append(&rollout_path(&setup), &[overloaded(TURN)]);
     prompt(&setup, NEXT_TURN, "00000000000000000400");
     // The later turn's follower keeps the lock for all of the wait.
-    let TakenTurn::Taken(_later) =
-        take_turn(&follower_lock(&setup), NEXT_TURN, POLL).expect("lock")
-    else {
-        panic!("the lock is free");
-    };
+    let _later = hold_follower_lock(&codex_follower_lock(&setup), NEXT_TURN);
     assert_eq!(recorded(&follow(&setup, &request)), "ignored");
     let end = &attempt_outcomes(&setup)[0];
     assert_eq!(end["correlation"]["turn_id"], TURN);
@@ -1059,8 +897,7 @@ fn a_rollout_that_is_not_the_session_s_is_refused() {
 
 #[test]
 fn a_follower_handed_another_session_s_rollout_writes_nothing() {
-    let mut setup = Setup::new();
-    let mut request = prompted(&mut setup);
+    let (setup, mut request) = prompted();
     let other = setup._scratch.0.join("rollout-2026-10-12T00-00-09-s.jsonl");
     fs::write(
         &other,
@@ -1118,7 +955,7 @@ fn a_line_is_read_only_once_complete_and_an_overlong_one_is_skipped() {
         "the overlong line is skipped"
     );
 
-    let mut partial = failed(TURN, json!("server_overloaded"));
+    let mut partial = overloaded(TURN);
     partial.pop();
     append(&path, &[partial]);
     assert_eq!(rollout.next_signal(TURN), Ok(None), "no newline yet");
@@ -1153,92 +990,64 @@ fn hook_channel_refuses_task_complete_source_event() {
 
 #[test]
 fn an_admitted_codex_prompt_asks_for_one_follower_of_its_turn() {
-    let mut setup = Setup::new();
-    let request = prompted(&mut setup);
+    let (setup, request) = prompted();
     assert_eq!(setup.followers.started.lock().unwrap().len(), 1);
-    let agent = setup.processes.facts(AGENT_PID);
-    let (address, _) = pane_address(&setup.env).expect("address");
     assert_eq!(
         request,
-        FollowRequest {
-            address,
-            launch_id: setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].clone(),
-            session_id: SESSION.to_owned(),
-            host_pid: AGENT_PID,
-            host_started_sec: agent.start.seconds,
-            host_started_usec: agent.start.microseconds,
-            host_boot_session_id: BOOT_SESSION.to_owned(),
-            turn: FollowedTurn::Codex(CodexTurn {
+        expected_request(
+            &setup,
+            SESSION,
+            FollowedTurn::Codex(CodexTurn {
                 turn_id: TURN.to_owned(),
                 rollout: rollout_path(&setup).display().to_string(),
                 offset: fs::metadata(rollout_path(&setup)).unwrap().len(),
             }),
-        }
+        )
     );
+}
+
+fn codex_prompt(setup: &Setup, patch: Value) -> ProviderEvent {
+    let mut fields = prompt_fields(setup, TURN, "go");
+    for (key, value) in patch.as_object().unwrap() {
+        fields[key] = value.clone();
+    }
+    event("codex", "UserPromptSubmit", SESSION, fields)
 }
 
 #[test]
 fn a_prompt_with_nothing_to_follow_asks_for_no_follower() {
-    type Arrange = Box<dyn Fn(&Setup) -> (BTreeMap<String, String>, ProviderEvent)>;
-    let codex_prompt = |setup: &Setup, patch: Value| {
-        let rollout = rollout_path(setup);
-        append(&rollout, &[header(SESSION)]);
-        let mut fields = json!({"prompt":"go","turn_id":TURN,"transcript_path":rollout});
-        for (key, value) in patch.as_object().unwrap() {
-            fields[key] = value.clone();
-        }
-        event("codex", "UserPromptSubmit", SESSION, fields)
-    };
-    let cases: Vec<(&str, &str, Arrange)> = vec![
-        (
-            "a hook that names no agent",
-            "codex",
-            Box::new(move |setup| (setup.env.clone(), codex_prompt(setup, json!({})))),
-        ),
-        (
-            "a prompt with no turn id",
-            "codex",
-            Box::new(move |setup| {
-                let mut prompt = codex_prompt(setup, json!({}));
-                if let Some(draft) = prompt.observation.as_mut() {
-                    draft.correlation = None;
-                }
-                (setup.naming(AGENT_PID), prompt)
-            }),
-        ),
-        (
-            "a prompt with no transcript",
-            "codex",
-            Box::new(move |setup| {
-                (
-                    setup.naming(AGENT_PID),
-                    codex_prompt(setup, json!({"transcript_path":null})),
-                )
-            }),
-        ),
-        (
-            "a transcript that does not exist",
-            "codex",
-            Box::new(move |setup| {
-                (
-                    setup.naming(AGENT_PID),
-                    codex_prompt(
-                        setup,
-                        json!({"transcript_path":"/nonexistent/rollout-s.jsonl"}),
-                    ),
-                )
-            }),
-        ),
+    type Arrange = fn(&Setup) -> (BTreeMap<String, String>, ProviderEvent);
+    let cases: [(&str, Arrange); 4] = [
+        ("a hook that names no agent", |setup| {
+            (setup.env.clone(), codex_prompt(setup, json!({})))
+        }),
+        ("a prompt with no turn id", |setup| {
+            let mut prompt = codex_prompt(setup, json!({}));
+            if let Some(draft) = prompt.observation.as_mut() {
+                draft.correlation = None;
+            }
+            (setup.naming(AGENT_PID), prompt)
+        }),
+        ("a prompt with no transcript", |setup| {
+            (
+                setup.naming(AGENT_PID),
+                codex_prompt(setup, json!({"transcript_path":null})),
+            )
+        }),
+        ("a transcript that does not exist", |setup| {
+            (
+                setup.naming(AGENT_PID),
+                codex_prompt(
+                    setup,
+                    json!({"transcript_path":"/nonexistent/rollout-s.jsonl"}),
+                ),
+            )
+        }),
     ];
-    for (name, provider, arrange) in cases {
+    for (name, arrange) in cases {
         let setup = Setup::new();
-        setup.claim();
-        apply_as(
-            &setup,
-            &setup.naming(AGENT_PID),
-            &start(provider, SESSION),
-            "00000000000000000200",
-        );
+        start_session(&setup, "codex", SESSION);
+        append(&rollout_path(&setup), &[header(SESSION)]);
         let (env, prompt) = arrange(&setup);
         let result = apply_as(&setup, &env, &prompt, "00000000000000000300");
         assert_eq!(result.disposition, "applied", "{name}: {result:?}");
@@ -1249,13 +1058,7 @@ fn a_prompt_with_nothing_to_follow_asks_for_no_follower() {
 #[test]
 fn a_follower_that_cannot_start_leaves_the_prompt_recorded() {
     let setup = Setup::new();
-    setup.claim();
-    apply_as(
-        &setup,
-        &setup.naming(AGENT_PID),
-        &start("codex", SESSION),
-        "00000000000000000200",
-    );
+    start_session(&setup, "codex", SESSION);
     setup.followers.refuses.store(true, Ordering::SeqCst);
     let result = prompt(&setup, TURN, "00000000000000000300");
     assert_eq!(result.disposition, "applied", "{result:?}");
@@ -1273,6 +1076,7 @@ fn a_follower_that_cannot_start_leaves_the_prompt_recorded() {
 #[cfg(target_os = "macos")]
 mod real_follower {
     use super::super::host_facet::real_processes::{Pane, followers, wait_for};
+    use super::super::turn_follower::real::{binding_in, start_follower};
     use super::*;
 
     #[test]
@@ -1294,49 +1098,9 @@ mod real_follower {
         .unwrap();
         // The prompt hook's output goes through a pipe, as Codex reads it: the
         // agent goes on only once every writer of that pipe has closed it.
-        fs::write(
-            directory.join("agent.sh"),
-            concat!(
-                "sh -c 'WEZTERM_ATTENTION_HOST_PID=$PPID exec \"$ATTENTION\" ",
-                "hooks event codex SessionStart --strict --debug' ",
-                "< \"$OUT/payload.json\" > \"$OUT/start.out\" 2> \"$OUT/start.err\"\n",
-                "echo $? > \"$OUT/start.status\"\n",
-                "sh -c 'WEZTERM_ATTENTION_HOST_PID=$PPID exec \"$ATTENTION\" ",
-                "hooks event codex UserPromptSubmit --strict --debug' ",
-                "< \"$OUT/prompt.json\" 2>&1 | cat > \"$OUT/prompt.out\"\n",
-                "echo $$ > \"$OUT/agent.tmp\" && mv \"$OUT/agent.tmp\" \"$OUT/agent.pid\"\n",
-                "sleep 60\n",
-            ),
-        )
-        .unwrap();
-        pane.start_shell("sh \"$OUT/agent.sh\"", None);
-        pane.agent();
-
-        // The hook has returned and closed its output; its follower runs on,
-        // leading a process group of its own.
-        let running = followers(&directory);
-        assert_eq!(
-            running.len(),
-            1,
-            "{running:?}; prompt hook: {}",
-            fs::read_to_string(directory.join("prompt.out")).unwrap_or_default()
-        );
-        let (pid, group) = running[0];
-        assert_eq!(pid, group, "the follower leads its own process group");
-
-        append(
-            &rollout,
-            &[filler(), failed(TURN, json!("server_overloaded"))],
-        );
-        let claim = pane.claim();
-        let launch = claim["launch_id"].as_str().unwrap().to_owned();
-        let env: BTreeMap<String, String> = pane.env().into_iter().collect();
-        let binding = wezterm_attention::records::binding_dir(
-            &state_root(&env).unwrap(),
-            &pane_address(&env).unwrap().0,
-            &launch,
-            &binding_id("codex", "real", &launch),
-        );
+        start_follower(&mut pane, "codex", "payload.json", "prompt.json", "");
+        append(&rollout, &[filler(), overloaded(TURN)]);
+        let binding = binding_in(&pane, "codex");
         wait_for("the follower to record the errored end", || {
             !attempt_outcomes_in(&binding).is_empty()
         });

@@ -161,9 +161,7 @@ fn edit(root: &Path, change: impl FnOnce(&mut Vec<Entry>) -> Result<bool>) -> Re
     with_lock(&root.join(LOCK_NAME), LOCK_TIMEOUT, || {
         // `read_entries` follows a link; a rename over it would replace the link.
         if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-            return Err(AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                "checks.json is a link, which this command does not replace; edit the file it names",
+            return Err(AttentionError::invalid_record("checks.json is a link, which this command does not replace; edit the file it names",
             ));
         }
         let mut entries = read_entries(&path)
@@ -188,34 +186,23 @@ fn edit(root: &Path, change: impl FnOnce(&mut Vec<Entry>) -> Result<bool>) -> Re
 }
 
 fn registered_otherwise(found: &Entry) -> AttentionError {
-    AttentionError::new(
-        DiagnosticCode::RecordInvalid,
-        format!(
-            "checks.json registers a different {} check named {} for {} {}, which this command does not replace or remove: {}",
-            match found.kind {
-                Purpose::Hold => "hold",
-                Purpose::Quiet => "quiet",
-            },
-            found.name,
-            found.provider,
-            found.event,
-            found.flag_value()
-        ),
-    )
+    AttentionError::invalid_record(format!(
+        "checks.json registers a different {} check named {} for {} {}, which this command does not replace or remove: {}",
+        match found.kind {
+            Purpose::Hold => "hold",
+            Purpose::Quiet => "quiet",
+        },
+        found.name,
+        found.provider,
+        found.event,
+        found.flag_value()
+    ))
 }
 
 fn read_entries(path: &Path) -> Result<Option<Vec<Entry>>> {
-    let unreadable = || {
-        AttentionError::new(
-            DiagnosticCode::StatePermissions,
-            "checks.json could not be read",
-        )
-    };
+    let unreadable = || AttentionError::state_permissions("checks.json could not be read");
     let invalid = |error: serde_json::Error| {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            format!("checks.json is invalid: {error}"),
-        )
+        AttentionError::invalid_record(format!("checks.json is invalid: {error}"))
     };
     // A link is followed, so an installer may keep the file elsewhere; the
     // checks below apply to the file it reaches.
@@ -231,25 +218,19 @@ fn read_entries(path: &Path) -> Result<Option<Vec<Entry>>> {
     };
     let metadata = file.metadata().map_err(|_| unreadable())?;
     if !metadata.file_type().is_file() {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "checks.json is not a regular file",
         ));
     }
     // The file names programs that hooks run.
     if metadata.uid() != crate::identity::effective_uid() || metadata.mode() & 0o022 != 0 {
-        return Err(AttentionError::new(
-            DiagnosticCode::StatePermissions,
+        return Err(AttentionError::state_permissions(
             "checks.json must be owned by this user and not writable by group or others",
         ));
     }
     let maximum = manifest()?.limits.max_json_bytes;
-    let too_large = || {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            format!("checks.json is larger than {maximum} bytes"),
-        )
-    };
+    let too_large =
+        || AttentionError::invalid_record(format!("checks.json is larger than {maximum} bytes"));
     // Its size is known before the read, which would otherwise fill a buffer
     // to the limit on every hook call; the read is bounded too, for a file
     // that grows meanwhile.
@@ -272,13 +253,10 @@ fn read_entries(path: &Path) -> Result<Option<Vec<Entry>>> {
     }
     let parsed: CheckFile = serde_json::from_value(value).map_err(invalid)?;
     if parsed.schema != SCHEMA {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            format!(
-                "checks.json has schema {}; this build reads schema {SCHEMA}",
-                parsed.schema
-            ),
-        ));
+        return Err(AttentionError::invalid_record(format!(
+            "checks.json has schema {}; this build reads schema {SCHEMA}",
+            parsed.schema
+        )));
     }
     validate(&parsed.checks)?;
     Ok(Some(parsed.checks))
@@ -292,13 +270,10 @@ fn validate(entries: &[Entry]) -> Result<()> {
         .iter()
         .find(|entry| !hold_check::valid_name(&entry.name))
     {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            format!(
-                "checks.json names a check {:?}; a name is lowercase letters, digits, `_` and `-`, starting with a letter",
-                entry.name
-            ),
-        ));
+        return Err(AttentionError::invalid_record(format!(
+            "checks.json names a check {:?}; a name is lowercase letters, digits, `_` and `-`, starting with a letter",
+            entry.name
+        )));
     }
     let manifest = manifest()?;
     let events: BTreeSet<_> = entries
@@ -312,12 +287,9 @@ fn validate(entries: &[Entry]) -> Result<()> {
             .and_then(|hooks| hooks.get(event))
             .is_some_and(|hook| hook.registration == HookRegistration::Register);
         if !registered {
-            return Err(AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                format!(
-                    "checks.json names {provider} {event}, which is not a hook Attention registers"
-                ),
-            ));
+            return Err(AttentionError::invalid_record(format!(
+                "checks.json names {provider} {event}, which is not a hook Attention registers"
+            )));
         }
         let (holds, quiets) = flag_values(entries, provider, event);
         hold_check::validate_checks(
@@ -325,9 +297,7 @@ fn validate(entries: &[Entry]) -> Result<()> {
             &quiets,
             Duration::from_millis(hold_check::MAX_BUDGET_MS),
         ).map_err(|error| {
-            AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                format!(
+            AttentionError::invalid_record(format!(
                     "checks.json registers checks for {provider} {event} that a hook line could not: {}",
                     error.diagnostic.message
                 ),

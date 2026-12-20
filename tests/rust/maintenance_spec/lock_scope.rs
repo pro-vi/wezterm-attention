@@ -14,7 +14,7 @@ pub(super) struct LockCheckingPanes {
 impl LockCheckingPanes {
     pub(super) fn for_setup(setup: &Setup) -> Self {
         let root = setup.root();
-        let (address, _) = pane_address(&setup.env).expect("address");
+        let address = setup.address();
         let launch = launch_dir(&root, &address, &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"]);
         Self {
             locks: vec![
@@ -43,19 +43,10 @@ impl PaneLister for LockCheckingPanes {
 
 #[test]
 fn sweep_apply_never_lists_panes_while_holding_a_pane_lock() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     setup.processes.set(Presence::Absent);
     let panes = LockCheckingPanes::for_setup(&setup);
-    let (result, _) = sweep(
-        &setup.root(),
-        None,
-        true,
-        &setup.clock,
-        &panes,
-        Some(&setup.processes),
-    )
-    .expect("sweep");
+    let (result, _) = setup.sweep_with(true, &panes, Some(&setup.processes));
     assert!(
         result
             .details

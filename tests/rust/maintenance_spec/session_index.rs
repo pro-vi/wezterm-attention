@@ -3,7 +3,7 @@
 //! The index is derived state: a store written before it existed answers the
 //! same by the walk, and `sweep --apply` completes it.
 
-use super::pane_retention::{actions, end_long_ago, setup_pane_dir};
+use super::pane_retention::actions;
 use super::*;
 use wezterm_attention::query::{
     read_bindings_for_socket_timed, read_bindings_for_socket_with_ports,
@@ -11,7 +11,7 @@ use wezterm_attention::query::{
 use wezterm_attention::records::{session_entry_path, session_index_path};
 
 fn entry_of(setup: &Setup, pane_id: &str, session: &str, launch_id: &str) -> PathBuf {
-    let (mut address, _) = pane_address(&setup.env).expect("address");
+    let mut address = setup.address();
     address.pane_id = pane_id.to_owned();
     session_entry_path(
         &setup.root(),
@@ -31,23 +31,9 @@ fn own_entry(setup: &Setup) -> PathBuf {
 /// Writes a binding the way a writer from before the session index did:
 /// the record alone, with no entry.
 fn write_bare_binding(setup: &Setup, pane_id: &str, launch_id: &str, session: &str) {
-    let (mut address, _) = pane_address(&setup.env).expect("address");
+    let mut address = setup.address();
     address.pane_id = pane_id.to_owned();
-    let binding = binding_id("claude", session, launch_id);
-    atomic_replace(
-        &launch_dir(&setup.root(), &address, launch_id)
-            .join("bindings")
-            .join(&binding)
-            .join("binding.json"),
-        &json!({
-            "kind":"binding","schema":3,"address":address,"launch_id":launch_id,
-            "binding_id":binding,"event_id":Uuid::new_v4().to_string(),
-            "provider":"claude","provider_session_id":session,"start_source":"resume",
-            "observed_mono_ns":"00000000000000000300",
-            "written_at_unix_ns":"00000000001000000000","writer_version":"1.0.0"
-        }),
-    )
-    .expect("write bare binding");
+    write_resumed_binding(&setup.root(), &address, launch_id, session);
 }
 
 /// Every pane the store names is listed, so a rival of session-a is live.
@@ -55,10 +41,7 @@ fn list_panes(setup: &Setup, panes: &[&str]) {
     setup.panes.set(
         panes
             .iter()
-            .map(|pane| PaneRow {
-                pane_id: (*pane).to_owned(),
-                tty_name: Some("/dev/ttys888".to_owned()),
-            })
+            .map(|pane| pane_row(*pane, "/dev/ttys888"))
             .collect(),
     );
 }
@@ -66,29 +49,15 @@ fn list_panes(setup: &Setup, panes: &[&str]) {
 /// The answers the session lookup feeds: every `bindings --socket` row and
 /// diagnostic, and inspect's health for the fixture's own pane.
 fn answers(setup: &Setup) -> (Value, String) {
-    let (_, rows, diagnostics) = read_bindings_for_socket_with_ports(
-        &setup.root(),
-        &setup.env["WEZTERM_UNIX_SOCKET"],
-        Some(&setup.panes),
-        Some(&setup.processes),
-    )
-    .expect("bindings --socket");
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let (_, rows, diagnostics) = setup.read_socket_bindings();
+    let address = setup.address();
     let scope = PaneScope::new(
         address,
         setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].clone(),
         None,
     )
     .expect("scope");
-    let facts = read_pane_facts_with_ports(
-        &setup.root(),
-        &scope,
-        &FileRecords,
-        &setup.clock,
-        Some(&setup.panes),
-        Some(&setup.processes),
-    )
-    .expect("inspect");
+    let facts = setup.inspect(&scope);
     (
         json!({"rows": rows, "diagnostics": diagnostics}),
         serde_json::to_value(facts.binding_health)
@@ -101,12 +70,10 @@ fn answers(setup: &Setup) -> (Value, String) {
 
 #[test]
 fn a_bind_names_its_binding_in_the_index_of_a_store_it_started() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     assert!(session_index_path(&setup.root()).exists());
-    let entry: Value =
-        serde_json::from_slice(&fs::read(own_entry(&setup)).expect("entry")).expect("entry JSON");
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let entry = read_json(&own_entry(&setup));
+    let address = setup.address();
     assert_eq!(entry["kind"], "session_binding");
     assert_eq!(entry["address"], json!(address));
     assert_eq!(entry["launch_id"], setup.env["WEZTERM_ATTENTION_LAUNCH_ID"]);
@@ -117,8 +84,7 @@ fn a_bind_names_its_binding_in_the_index_of_a_store_it_started() {
 /// index. Both answers are the same, a live rival in another pane included.
 #[test]
 fn the_indexed_answer_is_the_walked_answer_on_a_mixed_store() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     fs::remove_file(session_index_path(&setup.root())).expect("unmark the index");
     write_bare_binding(
         &setup,
@@ -200,8 +166,7 @@ fn assert_pane_reads_agree(setup: &Setup, cases: &[(&[&str], &[&str])]) {
 /// Like the whole walk, it does not follow a symlinked pane directory.
 #[test]
 fn a_pane_selected_read_answers_for_its_panes_as_the_whole_read_does() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     fs::remove_file(session_index_path(&setup.root())).expect("unmark the index");
     write_bare_binding(
         &setup,
@@ -216,7 +181,7 @@ fn a_pane_selected_read_answers_for_its_panes_as_the_whole_read_does() {
         "session-b",
     );
     let pane_of = |pane_id: &str, launch_id: &str| {
-        let (mut address, _) = pane_address(&setup.env).expect("address");
+        let mut address = setup.address();
         address.pane_id = pane_id.to_owned();
         launch_dir(&setup.root(), &address, launch_id)
     };
@@ -290,8 +255,7 @@ fn a_server_replaced_during_a_later_panes_look_does_not_answer_for_it() {
             Presence::Present
         }
     }
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     write_bare_binding(
         &setup,
         "99",
@@ -324,8 +288,7 @@ fn a_server_replaced_during_a_later_panes_look_does_not_answer_for_it() {
 /// a binding it does not name is not looked for.
 #[test]
 fn a_complete_index_is_all_the_session_lookup_reads() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     write_bare_binding(
         &setup,
         "99",
@@ -342,8 +305,7 @@ fn a_complete_index_is_all_the_session_lookup_reads() {
 /// readers keep walking.
 #[test]
 fn an_unreadable_binding_leaves_the_index_unmarked() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     fs::remove_file(session_index_path(&setup.root())).expect("unmark the index");
     let binding = setup.binding_dir().join("binding.json");
     fs::write(&binding, b"{").expect("break the binding");
@@ -353,11 +315,9 @@ fn an_unreadable_binding_leaves_the_index_unmarked() {
 
 #[test]
 fn pane_retention_removes_the_entries_of_the_tree_it_removes() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    end_long_ago(&setup);
-    setup.panes.set(Vec::new());
-    setup.processes.set(Presence::Absent);
+    let setup = Setup::bound();
+    setup.end_long_ago();
+    setup.pane_is_absent();
     let entry = own_entry(&setup);
     assert!(entry.exists());
     setup.clock.set_monotonic(1_000);
@@ -371,7 +331,7 @@ fn pane_retention_removes_the_entries_of_the_tree_it_removes() {
         actions(&result.details, "pane_retention"),
         [&json!("prune")]
     );
-    assert!(!setup_pane_dir(&setup).exists());
+    assert!(!setup.pane_dir().exists());
     assert!(!entry.exists());
     // A bind of the same session elsewhere may be creating its entry in
     // this directory right now, so retention leaves the directory in place.
@@ -380,22 +340,10 @@ fn pane_retention_removes_the_entries_of_the_tree_it_removes() {
 
 #[test]
 fn binding_retention_removes_the_entry_of_the_binding_it_removes() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let old_entry = own_entry(&setup);
-    setup.clock.set_unix(1);
-    setup.provider_event(
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        "00000000000000000300",
-    );
-    setup.provider_event(
-        "SessionStart",
-        "session-b",
-        json!({"source":"resume"}),
-        "00000000000000000400",
-    );
+    setup.end_session_a(1);
+    setup.start_session("session-b", "resume", "00000000000000000400");
     let current_entry = entry_of(
         &setup,
         "42",
@@ -413,8 +361,7 @@ fn binding_retention_removes_the_entry_of_the_binding_it_removes() {
 /// marked complete still names every binding the store holds.
 #[test]
 fn a_bind_that_cannot_write_its_entry_leaves_no_binding() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     list_panes(&setup, &["42", "99"]);
     let launch_id = "00000000-0000-4000-8000-000000000702";
     // A directory at the entry's path makes the entry write fail.

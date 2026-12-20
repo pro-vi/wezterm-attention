@@ -5,14 +5,17 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use pty::open_pty;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[path = "support/executables.rs"]
 mod executables;
+#[path = "support/pty.rs"]
+mod pty;
 #[path = "support/trusted_scratch.rs"]
 mod trusted_scratch;
 
@@ -128,13 +131,43 @@ impl Scratch {
         Self(path)
     }
 
-    fn writer(&self, body: &str) -> PathBuf {
+    fn cli(&self, state: &Path) -> Command {
+        let mut command = cli_at(state);
+        command.env("HOME", &self.0);
+        command
+    }
+
+    #[track_caller]
+    fn copy_shim(&self) -> PathBuf {
+        let bin = self.0.join("bin");
+        fs::create_dir_all(&bin).expect("create bin");
+        let shim = bin.join("attention");
+        fs::copy(repo_file("bin/attention"), &shim).expect("copy shim");
+        shim
+    }
+
+    fn write_pane_listing(&self, rows: &[Value]) {
+        trusted_scratch::write_script(
+            &self.0.join("wezterm"),
+            &format!("printf '%s\\n' '{}'", json!(rows)),
+        );
+    }
+
+    fn writer(&self, body: &str) {
         let bin = self.0.join("bin");
         fs::create_dir_all(&bin).expect("create bin");
         let writer = bin.join("attention");
         fs::write(&writer, format!("#!/bin/sh\n{body}")).expect("write fake writer");
         fs::set_permissions(&writer, fs::Permissions::from_mode(0o755)).expect("chmod writer");
-        writer
+    }
+
+    fn selecting_writer(&self, log: &Path, after_print: &str) {
+        self.writer(&format!(
+            "if [ -f '{log}' ]; then selected=00000000-0000-4000-8000-000000000202; else selected=00000000-0000-4000-8000-000000000201; fi\n\
+             printf '%s|%s|%s\\n' \"${{WEZTERM_ATTENTION_LAUNCH_ID:-}}\" \"$selected\" \"$*\" >> '{log}'\n\
+             printf '%s\\n' \"$selected\"\n{after_print}",
+            log = log.display()
+        ));
     }
 }
 
@@ -142,6 +175,40 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn isolated_cli() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_attention"));
+    command.env_clear();
+    command
+}
+
+fn cli_at(state: &Path) -> Command {
+    let mut command = isolated_cli();
+    command.env("WEZTERM_ATTENTION_DIR", state);
+    command
+}
+
+#[track_caller]
+fn run_tabs(state: &Path) -> Output {
+    cli_at(state).arg("tabs").output().expect("run tabs")
+}
+
+fn spawn_with_pipes(command: &mut Command) -> std::io::Result<Child> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+#[track_caller]
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn repo_file(path: &str) -> String {
@@ -180,9 +247,7 @@ fn tab_source_matches_socket_identity_without_reading_or_writing_state() {
     let (realm, incarnation, metadata) =
         wezterm_attention::identity::socket_identity(socket.to_str().unwrap()).unwrap();
     let run = |socket: &Path| {
-        Command::new(env!("CARGO_BIN_EXE_attention"))
-            .env_clear()
-            .env("WEZTERM_ATTENTION_DIR", &state)
+        cli_at(&state)
             .args(["tab-source", "--socket", socket.to_str().unwrap()])
             .output()
             .unwrap()
@@ -221,12 +286,7 @@ fn tab_source_matches_socket_identity_without_reading_or_writing_state() {
 fn zsh_explicit_claim_uses_selected_ids_and_clears_inherited_id_on_failure() {
     let scratch = Scratch::new();
     let log = scratch.0.join("calls");
-    scratch.writer(&format!(
-        "if [ -f '{log}' ]; then selected=00000000-0000-4000-8000-000000000202; else selected=00000000-0000-4000-8000-000000000201; fi\n\
-         printf '%s|%s|%s\\n' \"${{WEZTERM_ATTENTION_LAUNCH_ID:-}}\" \"$selected\" \"$*\" >> '{log}'\n\
-         printf '%s\\n' \"$selected\"\n",
-        log = log.display()
-    ));
+    scratch.selecting_writer(&log, "");
     let script = format!(
         "export WEZTERM_ATTENTION_ROOT='{}'; source '{}'; wezterm_attention_claim; first=$WEZTERM_ATTENTION_LAUNCH_ID; wezterm_attention_claim; printf '%s|%s\\n' \"$first\" \"$WEZTERM_ATTENTION_LAUNCH_ID\"",
         scratch.0.display(),
@@ -236,11 +296,7 @@ fn zsh_explicit_claim_uses_selected_ids_and_clears_inherited_id_on_failure() {
         .args(["-f", "-c", &script])
         .output()
         .expect("run zsh");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let selected = String::from_utf8(output.stdout).expect("stdout");
     assert!(
         selected
@@ -269,16 +325,11 @@ fn zsh_explicit_claim_uses_selected_ids_and_clears_inherited_id_on_failure() {
 fn bash_automatic_claim_preserves_debug_trap_and_keeps_pending_publication_id() {
     let scratch = Scratch::new();
     let log = scratch.0.join("calls");
-    scratch.writer(&format!(
-        "if [ -f '{log}' ]; then selected=00000000-0000-4000-8000-000000000202; else selected=00000000-0000-4000-8000-000000000201; fi\n\
-         printf '%s|%s|%s\\n' \"${{WEZTERM_ATTENTION_LAUNCH_ID:-}}\" \"$selected\" \"$*\" >> '{log}'\n\
-         printf '%s\\n' \"$selected\"\n\
-         printf '%s\\n' 'attention: publication pending: unsafe_tty: test failure' >&2\n",
-        log = log.display()
-    ));
-    let claude = scratch.0.join("claude");
-    fs::write(&claude, "#!/bin/sh\nexit 0\n").expect("write claude");
-    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).expect("chmod claude");
+    scratch.selecting_writer(
+        &log,
+        "printf '%s\\n' 'attention: publication pending: unsafe_tty: test failure' >&2\n",
+    );
+    trusted_scratch::write_script(&scratch.0.join("claude"), "exit 0");
     let script = format!(
         "export PATH='{}':\"$PATH\"; export WEZTERM_ATTENTION_ROOT='{}' WEZTERM_PANE=7; trap \"printf '<OLD:quoted phrase>\\n' >/dev/null\" DEBUG; source '{}'; eval \"$_WEZTERM_ATTENTION_PROMPT_INSTALL\"; M=stub claude; MODEL=\"one two\" claude; printf 'SELECTED=%s\\n' \"$WEZTERM_ATTENTION_LAUNCH_ID\"",
         scratch.0.display(),
@@ -289,11 +340,7 @@ fn bash_automatic_claim_preserves_debug_trap_and_keeps_pending_publication_id() 
         .args(["--noprofile", "--norc", "-c", &script])
         .output()
         .expect("run bash");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert!(
         String::from_utf8_lossy(&output.stdout)
             .contains("SELECTED=00000000-0000-4000-8000-000000000202")
@@ -318,9 +365,8 @@ fn every_copy_of_the_product_version_agrees() {
 
 #[test]
 fn the_binary_names_the_commit_it_was_built_from() {
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+    let output = isolated_cli()
         .arg("--version")
-        .env_clear()
         .output()
         .expect("run --version");
     assert!(output.status.success());
@@ -340,12 +386,10 @@ fn the_binary_names_the_commit_it_was_built_from() {
 
 #[test]
 fn usage_text_names_the_attention_command() {
-    let binary = env!("CARGO_BIN_EXE_attention");
     // As the installed wrapper runs it, from `libexec/attention-rs`.
-    let error = Command::new(binary)
+    let error = isolated_cli()
         .arg0("attention-rs")
         .args(["bindings", "--bogus"])
-        .env_clear()
         .output()
         .expect("run with an unknown flag");
     let envelope: Value = serde_json::from_slice(&error.stdout).expect("usage JSON envelope");
@@ -354,9 +398,8 @@ fn usage_text_names_the_attention_command() {
         .expect("message");
     assert!(message.contains("Usage: attention bindings"), "{message}");
 
-    let hooks = Command::new(binary)
+    let hooks = isolated_cli()
         .arg("hooks")
-        .env_clear()
         .output()
         .expect("run hooks without a subcommand");
     let help = String::from_utf8_lossy(&hooks.stdout);
@@ -365,16 +408,16 @@ fn usage_text_names_the_attention_command() {
 
 #[test]
 fn rust_cli_help_errors_and_empty_hook_input_keep_the_documented_shape() {
-    let binary = env!("CARGO_BIN_EXE_attention");
-    let home = Command::new(binary).output().expect("run help");
+    let home = Command::new(env!("CARGO_BIN_EXE_attention"))
+        .output()
+        .expect("run help");
     assert!(home.status.success());
     let home = String::from_utf8_lossy(&home.stdout);
     assert!(home.contains("Example:"));
     // Only the plugin runs the hidden tab-source command.
     assert!(!home.contains("tab-source"), "{home}");
-    let operational = Command::new(binary)
+    let operational = isolated_cli()
         .args(["mark", "notify", "--json"])
-        .env_clear()
         .output()
         .expect("run JSON error");
     assert_eq!(operational.status.code(), Some(1));
@@ -382,7 +425,7 @@ fn rust_cli_help_errors_and_empty_hook_input_keep_the_documented_shape() {
     assert_eq!(envelope["status"], "unavailable");
     assert_eq!(envelope["complete"], false);
 
-    let hook_help = Command::new(binary)
+    let hook_help = Command::new(env!("CARGO_BIN_EXE_attention"))
         .args(["hooks", "event", "--help"])
         .output()
         .expect("run hook help");
@@ -391,18 +434,16 @@ fn rust_cli_help_errors_and_empty_hook_input_keep_the_documented_shape() {
     assert!(help.contains("SubagentStart"));
 
     let started = Instant::now();
-    let empty = Command::new(binary)
+    let empty = isolated_cli()
         .args(["hooks", "event", "claude", "Stop", "--strict"])
-        .env_clear()
         .stdin(Stdio::null())
         .output()
         .expect("run empty hook");
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(empty.status.code(), Some(1));
 
-    let malformed = Command::new(binary)
+    let malformed = isolated_cli()
         .args(["bindings", "--json", "--limit", "nope"])
-        .env_clear()
         .output()
         .expect("run malformed JSON argument");
     assert_eq!(malformed.status.code(), Some(2));
@@ -419,10 +460,9 @@ fn rust_cli_help_errors_and_empty_hook_input_keep_the_documented_shape() {
 #[test]
 fn mark_refuses_activity_options_with_review_and_clear() {
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_attention"))
+        isolated_cli()
             .arg("mark")
             .args(args)
-            .env_clear()
             .output()
             .expect("run mark")
     };
@@ -467,14 +507,7 @@ fn mark_refuses_activity_options_with_review_and_clear() {
 #[test]
 fn query_defaults_errors_and_help_support_agent_composition() {
     use std::io::Write;
-    let binary = env!("CARGO_BIN_EXE_attention");
-    let run = |args: &[&str]| {
-        Command::new(binary)
-            .env_clear()
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| isolated_cli().args(args).output().unwrap();
     let default = run(&["hooks", "describe", "--provider", "claude"]);
     let explicit = run(&["hooks", "describe", "--provider", "claude", "--json"]);
     assert!(default.status.success() && explicit.status.success());
@@ -528,14 +561,7 @@ fn query_defaults_errors_and_help_support_agent_composition() {
             "scope requires address",
         ),
     ] {
-        let mut child = Command::new(binary)
-            .env_clear()
-            .args(["inspect", "--scope", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_with_pipes(isolated_cli().args(["inspect", "--scope", "-"])).unwrap();
         child
             .stdin
             .take()
@@ -605,10 +631,8 @@ fn query_defaults_errors_and_help_support_agent_composition() {
 #[test]
 fn installed_shim_names_the_install_command_when_the_rust_binary_is_missing() {
     let scratch = Scratch::new();
-    let bin = scratch.0.join("bin");
-    fs::create_dir_all(&bin).expect("create bin");
-    fs::copy(repo_file("bin/attention"), bin.join("attention")).expect("copy shim");
-    let output = Command::new(bin.join("attention"))
+    let shim = scratch.copy_shim();
+    let output = Command::new(shim)
         .arg("doctor")
         .output()
         .expect("run shim without Rust binary");
@@ -630,11 +654,9 @@ fn installed_shim_names_the_install_command_when_the_rust_binary_is_missing() {
 #[test]
 fn installed_default_shim_claims_without_python_on_path() {
     let scratch = Scratch::new();
-    let bin = scratch.0.join("bin");
+    let shim = scratch.copy_shim();
     let libexec = scratch.0.join("libexec");
-    fs::create_dir_all(&bin).expect("create bin");
     fs::create_dir_all(&libexec).expect("create libexec");
-    fs::copy(repo_file("bin/attention"), bin.join("attention")).expect("copy shim");
     fs::copy(
         env!("CARGO_BIN_EXE_attention"),
         libexec.join("attention-rs"),
@@ -648,22 +670,9 @@ fn installed_default_shim_claims_without_python_on_path() {
     let socket_path = scratch.0.join("mux.sock");
     let _listener = UnixListener::bind(&socket_path).expect("bind socket");
     let state = scratch.0.join("state");
-    let mut master = 0;
-    let mut slave = 0;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let (master, slave) = open_pty();
     let claim_stdin = unsafe { fs::File::from_raw_fd(libc::dup(slave)) };
-    let output = Command::new(bin.join("attention"))
+    let output = Command::new(shim)
         .args(["hooks", "claim", "--json"])
         .env_clear()
         .env("PATH", "/nonexistent")
@@ -682,11 +691,7 @@ fn installed_default_shim_claims_without_python_on_path() {
         libc::close(master);
         libc::close(slave);
     }
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     let envelope: Value = serde_json::from_slice(&output.stdout).expect("claim envelope");
     assert_eq!(envelope["result"]["publication"], "published");
     assert_eq!(count_named_files(&state, "claim.json"), 1);
@@ -728,11 +733,7 @@ fn installer_creates_libexec_in_a_fresh_checkout() {
         .env("PATH", format!("{}:/usr/bin:/bin", tools.to_string_lossy()))
         .output()
         .expect("run installer");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_success(&output);
     assert!(scratch.0.join("libexec/attention-rs").is_file());
 }
 
@@ -746,10 +747,9 @@ fn publication_exclusions_require_both_socket_and_incarnation() {
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         ],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+        let output = isolated_cli()
             .args(["hooks", "publish", "--json"])
             .args(args)
-            .env_clear()
             .stdin(Stdio::null())
             .output()
             .expect("reject incomplete exclusion arguments");
@@ -771,19 +771,7 @@ fn selective_publication_writes_only_selected_terminals_and_discards_stale_exclu
             .expect("socket identity");
     let mut terminals: Vec<_> = (0..3)
         .map(|_| {
-            let (mut master, mut slave) = (0, 0);
-            assert_eq!(
-                unsafe {
-                    libc::openpty(
-                        &mut master,
-                        &mut slave,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    )
-                },
-                0
-            );
+            let (master, slave) = open_pty();
             let path = wezterm_attention::wezterm::tty_path_from_fd(slave).expect("tty name");
             (
                 unsafe { fs::File::from_raw_fd(master) },
@@ -797,31 +785,19 @@ fn selective_publication_writes_only_selected_terminals_and_discards_stale_exclu
         .enumerate()
         .map(|(index, (_, _, tty))| json!({"pane_id": index + 42, "tty_name": tty}))
         .collect();
-    let wezterm = scratch.0.join("wezterm");
-    fs::write(
-        &wezterm,
-        format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", json!(rows)),
-    )
-    .expect("write pane lister");
-    fs::set_permissions(&wezterm, fs::Permissions::from_mode(0o755)).expect("chmod lister");
+    scratch.write_pane_listing(&rows);
     let mut publish = |expected: &str, excluded: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_attention"));
+        let mut command = cli_at(&scratch.0.join("state"));
         command
             .args(["hooks", "publish", "--json", "--socket"])
             .arg(&socket_path)
             .args(["--incarnation-id", expected])
-            .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", scratch.0.display()))
-            .env("WEZTERM_ATTENTION_DIR", scratch.0.join("state"));
+            .env("PATH", format!("{}:/usr/bin:/bin", scratch.0.display()));
         for id in excluded {
             command.args(["--except-pane", id]);
         }
         let output = command.output().expect("publish");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_success(&output);
         let envelope: Value = serde_json::from_slice(&output.stdout).expect("publish envelope");
         assert_eq!(envelope["complete"], true);
         assert_eq!(envelope["result"]["skipped"], 0);
@@ -872,19 +848,13 @@ fn json_publication_and_binding_output_report_what_they_left_out() {
     let scratch = Scratch::new();
     let socket_path = scratch.0.join("mux.sock");
     let _listener = UnixListener::bind(&socket_path).expect("bind socket");
-    let wezterm = scratch.0.join("wezterm");
     let panes: Vec<_> = (0..60)
         .map(|index| json!({"pane_id":index.to_string(),"tty_name":"/dev/does-not-exist"}))
         .collect();
-    fs::write(
-        &wezterm,
-        format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", json!(panes)),
-    )
-    .expect("write fake wezterm");
-    fs::set_permissions(&wezterm, fs::Permissions::from_mode(0o755)).expect("chmod wezterm");
+    scratch.write_pane_listing(&panes);
     let state = scratch.0.join("state");
     let path = format!("{}:/usr/bin:/bin", scratch.0.display());
-    let publish = Command::new(env!("CARGO_BIN_EXE_attention"))
+    let publish = cli_at(&state)
         .args([
             "hooks",
             "publish",
@@ -892,9 +862,7 @@ fn json_publication_and_binding_output_report_what_they_left_out() {
             socket_path.to_str().expect("socket path"),
             "--json",
         ])
-        .env_clear()
         .env("PATH", &path)
-        .env("WEZTERM_ATTENTION_DIR", &state)
         .output()
         .expect("run publish");
     assert_eq!(publish.status.code(), Some(1));
@@ -904,10 +872,8 @@ fn json_publication_and_binding_output_report_what_they_left_out() {
     assert_eq!(envelope["complete"], false);
 
     write_bindings(&state, 2);
-    let bindings = Command::new(env!("CARGO_BIN_EXE_attention"))
+    let bindings = cli_at(&state)
         .args(["bindings", "--json", "--limit", "1"])
-        .env_clear()
-        .env("WEZTERM_ATTENTION_DIR", &state)
         .output()
         .expect("run limited bindings");
     let envelope: Value = serde_json::from_slice(&bindings.stdout).expect("bindings JSON");
@@ -980,11 +946,9 @@ fn sweep_and_doctor_list_every_detail_and_diagnostic_and_stay_complete() {
         );
     }
     let run = |command: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+        let output = scratch
+            .cli(&state)
             .args([command, "--json"])
-            .env_clear()
-            .env("HOME", &scratch.0)
-            .env("WEZTERM_ATTENTION_DIR", &state)
             .output()
             .expect("run command");
         let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
@@ -1016,12 +980,7 @@ fn tabs_lists_every_window_file_it_refused() {
     for window in 1..=60 {
         fs::write(tabs.join(format!("{window}.json")), "invalid").expect("write tab order");
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
-        .arg("tabs")
-        .env_clear()
-        .env("WEZTERM_ATTENTION_DIR", &state)
-        .output()
-        .expect("run tabs");
+    let output = run_tabs(&state);
     let envelope: Value = serde_json::from_slice(&output.stdout).expect("tabs JSON");
     assert_eq!(envelope["complete"], false, "{envelope}");
     assert_eq!(output.status.code(), Some(1), "{envelope}");
@@ -1049,17 +1008,13 @@ fn a_hook_event_that_failed_is_not_complete() {
             "1000",
         ],
     ] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_attention"))
-            .args(["hooks", "event", "claude", "Stop", "--strict"])
-            .args(&extra)
-            .env_clear()
-            .env("HOME", &scratch.0)
-            .env("WEZTERM_ATTENTION_DIR", &state)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("run hook");
+        let mut child = spawn_with_pipes(
+            scratch
+                .cli(&state)
+                .args(["hooks", "event", "claude", "Stop", "--strict"])
+                .args(&extra),
+        )
+        .expect("run hook");
         child
             .stdin
             .take()
@@ -1083,11 +1038,9 @@ fn bindings_returns_every_matching_row_unless_a_limit_is_given() {
     let state = scratch.0.join("state");
     write_bindings(&state, 101);
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_attention"))
+        cli_at(&state)
             .arg("bindings")
             .args(args)
-            .env_clear()
-            .env("WEZTERM_ATTENTION_DIR", &state)
             .output()
             .expect("run bindings")
     };
@@ -1109,6 +1062,14 @@ fn bindings_returns_every_matching_row_unless_a_limit_is_given() {
     assert_eq!(envelope["complete"], false);
 }
 
+const DRAWN_V2_MARKER: &str = concat!(
+    "v2:",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ":",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    ":16"
+);
+
 #[test]
 fn published_tab_orders_are_read_and_one_refused_file_does_not_withhold_the_others() {
     let scratch = Scratch::new();
@@ -1118,13 +1079,7 @@ fn published_tab_orders_are_read_and_one_refused_file_does_not_withhold_the_othe
     // Drawn order, not sorted order: the bar drew 11 before 4, and that is the
     // fact the file exists to carry. The first tab is a v2 cache key, the
     // second a pair of bare decimal ids, which a schema-1 file may hold.
-    let v2_id = concat!(
-        "v2:",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        ":",
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        ":16"
-    );
+    let v2_id = DRAWN_V2_MARKER;
     fs::write(
         tabs.join("0.json"),
         format!(
@@ -1137,41 +1092,39 @@ fn published_tab_orders_are_read_and_one_refused_file_does_not_withhold_the_othe
         r#"{"published_at_ms":1789884000456,"schema":1,"tabs":[],"window_id":12}"#,
     )
     .expect("write window 12");
-    // A later publisher's shape, a file filed under a window it does not name,
-    // a field this schema does not have, and a name that is not a window ID.
-    fs::write(
-        tabs.join("3.json"),
-        r#"{"published_at_ms":1789884000789,"schema":3,"tabs":[],"window_id":3}"#,
-    )
-    .expect("write future window");
-    fs::write(
-        tabs.join("7.json"),
-        r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[],"window_id":8}"#,
-    )
-    .expect("write misfiled window");
-    fs::write(
-        tabs.join("9.json"),
-        r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[],"window_id":9,"focused":true}"#,
-    )
-    .expect("write window with an unknown field");
-    fs::write(
-        tabs.join("08.json"),
-        r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[],"window_id":8}"#,
-    )
-    .expect("write non-canonical name");
-    fs::write(
-        tabs.join("5.json"),
-        r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[{"marker_ids":["not-an-id"],"number":1,"text":" 1: x "}],"window_id":5}"#,
-    )
-    .expect("write window with an unusable marker id");
-    fs::write(tabs.join("notes.txt"), "not a publication").expect("write unrelated file");
+    for (name, bytes, description) in [
+        (
+            "3.json",
+            r#"{"published_at_ms":1789884000789,"schema":3,"tabs":[],"window_id":3}"#,
+            "future window",
+        ),
+        (
+            "7.json",
+            r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[],"window_id":8}"#,
+            "misfiled window",
+        ),
+        (
+            "9.json",
+            r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[],"window_id":9,"focused":true}"#,
+            "window with an unknown field",
+        ),
+        (
+            "08.json",
+            r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[],"window_id":8}"#,
+            "non-canonical name",
+        ),
+        (
+            "5.json",
+            r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[{"marker_ids":["not-an-id"],"number":1,"text":" 1: x "}],"window_id":5}"#,
+            "window with an unusable marker id",
+        ),
+        ("notes.txt", "not a publication", "unrelated file"),
+    ] {
+        fs::write(tabs.join(name), bytes)
+            .unwrap_or_else(|error| panic!("write {description} ({name}): {error}"));
+    }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
-        .arg("tabs")
-        .env_clear()
-        .env("WEZTERM_ATTENTION_DIR", &state)
-        .output()
-        .expect("run tabs");
+    let output = run_tabs(&state);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stderr.is_empty());
     let envelope: Value = serde_json::from_slice(&output.stdout).expect("tabs JSON");
@@ -1244,24 +1197,13 @@ fn attention_tabs_reads_a_file_the_plugin_encoder_wrote() {
         String::from_utf8_lossy(&encoded.stderr)
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
-        .arg("tabs")
-        .env_clear()
-        .env("WEZTERM_ATTENTION_DIR", &state)
-        .output()
-        .expect("run tabs");
+    let output = run_tabs(&state);
     assert_eq!(output.status.code(), Some(0), "{:?}", output);
     assert!(output.stderr.is_empty());
     let envelope: Value = serde_json::from_slice(&output.stdout).expect("tabs JSON");
     assert_eq!(envelope["status"], "ok");
     assert_eq!(envelope["complete"], true);
-    let v2_id = concat!(
-        "v2:",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        ":",
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        ":16"
-    );
+    let v2_id = DRAWN_V2_MARKER;
     let windows = envelope["result"]["windows"]
         .as_array()
         .expect("windows array");
@@ -1278,8 +1220,7 @@ fn lua_tab_publication_round_trips_identity() {
     let _listener = UnixListener::bind(&socket).unwrap();
     let state = scratch.0.join("state");
     fs::create_dir_all(&state).unwrap();
-    let descriptor = Command::new(env!("CARGO_BIN_EXE_attention"))
-        .env_clear()
+    let descriptor = isolated_cli()
         .args(["tab-source", "--socket", socket.to_str().unwrap()])
         .output()
         .unwrap();
@@ -1302,11 +1243,7 @@ fn lua_tab_publication_round_trips_identity() {
         )
         .output()
         .unwrap();
-    assert!(
-        encoded.status.success(),
-        "{}",
-        String::from_utf8_lossy(&encoded.stderr)
-    );
+    assert_success(&encoded);
     let (windows, diagnostics) = wezterm_attention::query::read_tab_publications(&state).unwrap();
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(
@@ -1404,9 +1341,7 @@ fn tabs_cli_checks_exact_source_without_autostart_or_global_failure() {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(&calls, "").unwrap();
         let started = Instant::now();
-        let output = Command::new(env!("CARGO_BIN_EXE_attention"))
-            .env_clear()
-            .env("WEZTERM_ATTENTION_DIR", &state)
+        let output = cli_at(&state)
             .env("PATH", &scratch.0)
             .env("WEZTERM_UNIX_SOCKET", "/wrong/caller.sock")
             .env("UNRELATED_TEST_VALUE", "must-not-cross")
@@ -1661,9 +1596,7 @@ return config
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    let checked = Command::new(env!("CARGO_BIN_EXE_attention"))
-        .env_clear()
-        .env("WEZTERM_ATTENTION_DIR", &snapshots)
+    let checked = cli_at(&snapshots)
         .env("PATH", wezterm.parent().expect("wezterm directory"))
         .arg("tabs")
         .output()
@@ -1691,14 +1624,7 @@ fn a_state_root_that_has_published_no_tab_order_answers_completely() {
     let scratch = Scratch::new();
     let state = scratch.0.join("state");
     fs::create_dir_all(&state).expect("create state root");
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_attention"))
-            .args(args)
-            .env_clear()
-            .env("WEZTERM_ATTENTION_DIR", &state)
-            .output()
-            .expect("run tabs")
-    };
+    let run = |args: &[&str]| cli_at(&state).args(args).output().expect("run tabs");
     let default = run(&["tabs"]);
     let explicit = run(&["tabs", "--json"]);
     assert_eq!(default.status.code(), Some(0));
@@ -1720,10 +1646,8 @@ fn a_variable_that_is_not_utf8_is_skipped_instead_of_stopping_every_command() {
     let state = scratch.0.join("state");
     fs::create_dir_all(&state).expect("create state root");
     let unreadable = std::ffi::OsStr::from_bytes(b"latin-1 \xe9t\xe9");
-    let tabs = Command::new(env!("CARGO_BIN_EXE_attention"))
+    let tabs = cli_at(&state)
         .arg("tabs")
-        .env_clear()
-        .env("WEZTERM_ATTENTION_DIR", &state)
         .env("SOME_LOCALE_VALUE", unreadable)
         .output()
         .expect("run tabs");
@@ -1731,10 +1655,8 @@ fn a_variable_that_is_not_utf8_is_skipped_instead_of_stopping_every_command() {
     let envelope: Value = serde_json::from_slice(&tabs.stdout).expect("tabs JSON");
     assert_eq!(envelope["complete"], true);
 
-    let hook = Command::new(env!("CARGO_BIN_EXE_attention"))
+    let hook = cli_at(&state)
         .args(["hooks", "event", "claude", "Stop"])
-        .env_clear()
-        .env("WEZTERM_ATTENTION_DIR", &state)
         .env("SOME_LOCALE_VALUE", unreadable)
         .stdin(Stdio::null())
         .output()
@@ -1750,13 +1672,10 @@ fn publish_socket_with(extra: &[(&str, &Path)]) -> (std::process::Output, Durati
     let scratch = Scratch::new();
     let socket = scratch.0.join("mux.sock");
     let _listener = UnixListener::bind(&socket).expect("bind disposable socket");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_attention"));
+    let mut command = scratch.cli(&scratch.0.join("state"));
     command
         .args(["hooks", "publish", "--json", "--socket"])
         .arg(&socket)
-        .env_clear()
-        .env("HOME", &scratch.0)
-        .env("WEZTERM_ATTENTION_DIR", scratch.0.join("state"))
         .env("PATH", "/usr/bin:/bin");
     for (name, value) in extra {
         command.env(name, value);
@@ -1855,9 +1774,8 @@ fn a_reader_that_closes_stdout_early_does_not_make_the_cli_panic() {
     assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
     unsafe { libc::close(ends[0]) };
     let closed = unsafe { Stdio::from_raw_fd(ends[1]) };
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+    let output = isolated_cli()
         .args(["hooks", "describe", "--provider", "claude"])
-        .env_clear()
         .stdout(closed)
         .stderr(Stdio::piped())
         .output()
@@ -1869,9 +1787,8 @@ fn a_reader_that_closes_stdout_early_does_not_make_the_cli_panic() {
 #[test]
 fn printed_json_escapes_c1_control_characters_and_keeps_their_value() {
     let argument = "--unknown\u{9b}31m";
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+    let output = isolated_cli()
         .args(["bindings", argument])
-        .env_clear()
         .output()
         .expect("run with a C1 character in an argument");
     assert!(
@@ -1892,11 +1809,9 @@ fn printed_json_escapes_c1_control_characters_and_keeps_their_value() {
 fn a_query_that_could_not_run_is_incomplete_and_exits_one() {
     let scratch = Scratch::new();
     let run = |args: &[&str], root: &str| {
-        Command::new(env!("CARGO_BIN_EXE_attention"))
+        scratch
+            .cli(Path::new(root))
             .args(args)
-            .env_clear()
-            .env("HOME", &scratch.0)
-            .env("WEZTERM_ATTENTION_DIR", root)
             .output()
             .expect("run query")
     };
@@ -1934,15 +1849,7 @@ fn a_sweep_apply_whose_removal_failed_is_incomplete_and_exits_one() {
     )
     .expect("write tab order");
     fs::set_permissions(&tabs, fs::Permissions::from_mode(0o500)).expect("read-only tabs");
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_attention"))
-            .args(args)
-            .env_clear()
-            .env("HOME", &scratch.0)
-            .env("WEZTERM_ATTENTION_DIR", &state)
-            .output()
-            .expect("run sweep")
-    };
+    let run = |args: &[&str]| scratch.cli(&state).args(args).output().expect("run sweep");
     let preview = run(&["sweep", "--json"]);
     let applied = run(&["sweep", "--apply", "--json"]);
     fs::set_permissions(&tabs, fs::Permissions::from_mode(0o700)).expect("restore tabs");
@@ -1970,11 +1877,9 @@ fn doctor_findings_beside_a_complete_report_exit_zero() {
     let state = scratch.0.join("state");
     fs::create_dir_all(&state).expect("create state root");
     fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).expect("shared state root");
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+    let output = scratch
+        .cli(&state)
         .args(["doctor", "--json"])
-        .env_clear()
-        .env("HOME", &scratch.0)
-        .env("WEZTERM_ATTENTION_DIR", &state)
         .output()
         .expect("run doctor");
     let envelope: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON");
@@ -1988,15 +1893,7 @@ fn a_hook_command_never_exits_two_and_says_why_on_stderr() {
     let scratch = Scratch::new();
     let run = |args: &[&str], stdin: &[u8]| {
         use std::io::Write;
-        let mut child = Command::new(env!("CARGO_BIN_EXE_attention"))
-            .args(args)
-            .env_clear()
-            .env("HOME", &scratch.0)
-            .env("WEZTERM_ATTENTION_DIR", scratch.0.join("state"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let mut child = spawn_with_pipes(scratch.cli(&scratch.0.join("state")).args(args))
             .expect("run hook command");
         let _ = child.stdin.take().expect("stdin").write_all(stdin);
         child.wait_with_output().expect("hook output")
@@ -2049,11 +1946,9 @@ fn a_hook_command_never_exits_two_and_says_why_on_stderr() {
 #[test]
 fn doctor_that_had_nothing_to_look_at_says_unobserved_not_healthy() {
     let scratch = Scratch::new();
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+    let output = scratch
+        .cli(&scratch.0.join("never-created"))
         .args(["doctor", "--json"])
-        .env_clear()
-        .env("HOME", &scratch.0)
-        .env("WEZTERM_ATTENTION_DIR", scratch.0.join("never-created"))
         .output()
         .expect("run doctor");
     assert_eq!(output.status.code(), Some(0));
@@ -2076,11 +1971,9 @@ fn doctor_and_sweep_print_the_json_envelope_by_default() {
         &"c".repeat(64),
     );
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_attention"))
+        scratch
+            .cli(&state)
             .args(args)
-            .env_clear()
-            .env("HOME", &scratch.0)
-            .env("WEZTERM_ATTENTION_DIR", &state)
             .output()
             .expect("run command")
     };
@@ -2127,11 +2020,9 @@ fn only_a_usage_error_names_a_command_for_help() {
         &"c".repeat(64),
     );
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_attention"))
+        scratch
+            .cli(&state)
             .args(args)
-            .env_clear()
-            .env("HOME", &scratch.0)
-            .env("WEZTERM_ATTENTION_DIR", &state)
             .output()
             .expect("run command")
     };
@@ -2177,8 +2068,8 @@ fn only_a_usage_error_names_a_command_for_help() {
 /// its exit code and JSON envelope.
 fn checks_command(state: &Path, verb: &str, entry: &Value) -> (Option<i32>, Value) {
     let text = |field: &str| entry[field].as_str().expect("entry field");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_attention"));
-    command.args([
+    let mut command = cli_at(state);
+    command.env("HOME", state).args([
         "checks",
         verb,
         "--provider",
@@ -2195,12 +2086,7 @@ fn checks_command(state: &Path, verb: &str, entry: &Value) -> (Option<i32>, Valu
     if let Some(time) = entry.get("time_ms") {
         command.args(["--time-ms", &time.to_string()]);
     }
-    let output = command
-        .env_clear()
-        .env("HOME", state)
-        .env("WEZTERM_ATTENTION_DIR", state)
-        .output()
-        .expect("run attention checks");
+    let output = command.output().expect("run attention checks");
     let envelope = serde_json::from_slice(&output.stdout).expect("JSON envelope");
     (output.status.code(), envelope)
 }
@@ -2395,9 +2281,8 @@ fn checks_added_at_once_are_all_kept() {
 /// envelope, as the other commands that print one by default are.
 #[test]
 fn a_checks_command_line_that_cannot_be_used_is_a_json_usage_error() {
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+    let output = isolated_cli()
         .args(["checks", "add", "--provider", "codex", "--kind", "loud"])
-        .env_clear()
         .output()
         .expect("run attention checks add");
     assert_eq!(output.status.code(), Some(2), "{output:?}");

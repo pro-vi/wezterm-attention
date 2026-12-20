@@ -989,10 +989,14 @@ impl LifecycleObservation {
 
     fn within_bounds(&self) -> Result<bool> {
         let limits = &manifest()?.limits;
-        let mut native = self.clone();
-        native.turn_end = None;
-        let native_size = compact_size(&native)?;
         let size = compact_size(self)?;
+        let native_size = if self.turn_end.is_some() {
+            let mut native = self.clone();
+            native.turn_end = None;
+            compact_size(&native)?
+        } else {
+            size
+        };
         Ok(native_size <= limits.lifecycle_native_observation_max_bytes
             && size <= limits.lifecycle_observation_max_bytes
             && size.saturating_sub(native_size) <= limits.lifecycle_envelope_max_bytes)
@@ -1009,9 +1013,8 @@ impl LifecycleObservation {
         key
     }
 
-    // Equality of these borrowed parts is identical to equality of the
-    // length-prefixed public key, without allocating a string on each scan.
-    fn storage_key_parts(&self) -> [&str; 7] {
+    // Compare the parts directly. Only the public string key needs length prefixes.
+    pub(crate) fn storage_key_parts(&self) -> [&str; 7] {
         let c = self.correlation.as_ref();
         let native = c.and_then(|c| match self.body {
             ObservationBody::ToolPreflight { .. }
@@ -1053,26 +1056,13 @@ impl LifecycleObservation {
         ]
     }
 
-    fn semantic(&self) -> Value {
-        #[expect(
-            clippy::expect_used,
-            reason = "`LifecycleObservation` holds only strings, bools and derived enums, which `to_value` always accepts"
-        )]
-        let mut value = serde_json::to_value(self).expect("typed observation serializes");
-        #[expect(
-            clippy::expect_used,
-            reason = "a struct with named fields serializes to an object"
-        )]
-        let object = value.as_object_mut().expect("observation is object");
-        for key in [
-            "observation_id",
-            "observed_mono_ns",
-            "written_at_unix_ns",
-            "turn_end",
-        ] {
-            object.remove(key);
-        }
-        value
+    // A receipt's local id, clocks and hold checks may differ on a replay.
+    fn same_event(&self, other: &Self) -> bool {
+        self.source_event == other.source_event
+            && self.source_version == other.source_version
+            && self.actor == other.actor
+            && self.correlation == other.correlation
+            && self.body == other.body
     }
 }
 
@@ -1086,10 +1076,7 @@ pub fn classify_tool(provider: &str, name: &str) -> (ToolClass, Option<QuestionM
 }
 
 fn invalid() -> AttentionError {
-    AttentionError::new(
-        DiagnosticCode::RecordInvalid,
-        "lifecycle evidence violates its contract",
-    )
+    AttentionError::invalid_record("lifecycle evidence violates its contract")
 }
 
 impl LifecycleSnapshot {
@@ -1233,7 +1220,7 @@ impl LifecycleSnapshot {
                 return false;
             }
         }
-        stored.semantic() == candidate.semantic()
+        stored.same_event(candidate)
     }
 
     pub fn validate_semantics(&self) -> Result<()> {
@@ -1371,19 +1358,24 @@ impl LifecycleSnapshot {
         candidate: LifecycleObservation,
         recorded_prompt: Option<&PromptReference>,
     ) -> Result<bool> {
-        self.reduce_with_continuation(candidate, recorded_prompt, None)
+        self.validate_semantics()?;
+        let Some(next) = self.with_observation(candidate, recorded_prompt, None)? else {
+            return Ok(false);
+        };
+        next.validate_semantics()?;
+        *self = next;
+        Ok(true)
     }
 
-    /// Like [`Self::reduce`], additionally accepting `continued_at` when a
-    /// same-turn continuation reopened `thinking` without a lifecycle
-    /// observation.
-    pub fn reduce_with_continuation(
-        &mut self,
+    /// Propose a change to a valid snapshot. The writer validates the input
+    /// on read and the proposed record when it prepares the write. Direct
+    /// callers of `reduce` have neither boundary, so it checks both itself.
+    pub(crate) fn with_observation(
+        &self,
         candidate: LifecycleObservation,
         recorded_prompt: Option<&PromptReference>,
         continued_at: Option<&str>,
-    ) -> Result<bool> {
-        self.validate_semantics()?;
+    ) -> Result<Option<Self>> {
         let limits = &manifest()?.limits;
         if !candidate.within_bounds()? {
             return Err(invalid());
@@ -1400,7 +1392,7 @@ impl LifecycleSnapshot {
             .as_ref()
             .is_some_and(|floor| candidate.observed_mono_ns <= *floor)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let existing = self
             .pools
@@ -1422,13 +1414,12 @@ impl LifecycleSnapshot {
                     continued_at,
                 )
             {
-                return Ok(false);
+                return Ok(None);
             }
             if candidate.observed_mono_ns == existing.observed_mono_ns {
                 return Err(invalid());
             }
         }
-        // Work on a copy so validation failure cannot mutate the caller's snapshot.
         let mut next = self.clone();
         let pool = if requests {
             &mut next.pools.requests
@@ -1464,12 +1455,10 @@ impl LifecycleSnapshot {
             .iter()
             .any(|item| item.observation_id == candidate_id)
         {
-            return Ok(false);
+            return Ok(None);
         }
         next.snapshot_id = Uuid::new_v4().to_string();
-        next.validate_semantics()?;
-        *self = next;
-        Ok(true)
+        Ok(Some(next))
     }
 }
 
@@ -1495,12 +1484,10 @@ mod tests {
 
     #[test]
     fn borrowed_keys_preserve_namespaces_and_public_encoding() {
-        let fixtures: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/lifecycle/observations.json"
-        ))
-        .unwrap();
+        let fixtures = crate::snapshot_fixtures::all();
         let snapshot: LifecycleSnapshot =
-            serde_json::from_value(fixtures["cases"][1]["value"].clone()).unwrap();
+            serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone())
+                .unwrap();
         let original = snapshot.pools.general.observations[0].clone();
         assert_eq!(
             original.storage_key(),
@@ -1568,12 +1555,9 @@ mod tests {
 
     #[test]
     fn a_candidate_evicted_by_its_own_insertion_is_not_reported_stored() {
-        let fixtures: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/lifecycle/observations.json"
-        ))
-        .unwrap();
         let mut snapshot: LifecycleSnapshot =
-            serde_json::from_value(fixtures["cases"][1]["value"].clone()).unwrap();
+            serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone())
+                .unwrap();
         let template = snapshot.pools.general.observations[0].clone();
         snapshot.pools.general.observations.clear();
         let maximum = manifest().unwrap().limits.lifecycle_pool_max_count;

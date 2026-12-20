@@ -6,7 +6,7 @@
 //! doctor and sweep report that history once, however much of it there is. A
 //! mux that did not answer leaves them incomplete.
 
-use super::pane_retention::{actions, end_long_ago, end_reason, setup_pane_dir, tree_bytes};
+use super::pane_retention::{actions, end_reason, tree_bytes};
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use wezterm_attention::protocol::{AttentionError, Diagnostic};
@@ -35,8 +35,7 @@ fn drain_probe_connections(setup: &Setup) -> usize {
 
 #[test]
 fn failed_presence_checks_open_one_connection_per_socket_per_command() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     bind_panes(&setup, 16);
     assert_eq!(drain_probe_connections(&setup), 0);
     for arguments in [
@@ -68,31 +67,25 @@ impl PaneLister for UnansweredPanes {
     }
 }
 
-/// Two applies a minute apart with the fixture's clock and `panes`.
-fn two_applies(setup: &Setup, panes: &dyn PaneLister) -> (Vec<Vec<Value>>, Vec<Diagnostic>) {
-    let mut runs = Vec::new();
-    let mut diagnostics = Vec::new();
-    for step in 0..2 {
-        setup
-            .clock
-            .set_monotonic(1_000 + step as u64 * ABSENCE_INTERVAL_NS as u64);
-        let (result, found) = sweep(
-            &setup.root(),
-            None,
-            true,
-            &setup.clock,
-            panes,
-            Some(&setup.processes),
-        )
-        .expect("sweep");
-        runs.push(result.details);
-        diagnostics.extend(found);
-    }
-    (runs, diagnostics)
-}
-
 fn codes(diagnostics: &[Diagnostic]) -> Vec<&str> {
     diagnostics.iter().map(|item| item.code.as_str()).collect()
+}
+
+#[track_caller]
+fn assert_ended_by_absence(runs: &[Vec<Value>], binding_dir: &Path) {
+    assert_eq!(
+        actions(&runs[0], "absence"),
+        [&json!("first_absence")],
+        "{:?}",
+        runs[0]
+    );
+    assert_eq!(
+        actions(&runs[1], "absence"),
+        [&json!("end")],
+        "{:?}",
+        runs[1]
+    );
+    assert_eq!(end_reason(binding_dir), Some(json!("sweep_absent")));
 }
 
 /// Changes the socket file's metadata, and so its incarnation, while the same
@@ -114,16 +107,9 @@ fn change_socket_metadata(setup: &Setup) {
 /// A CLI run outside any pane, with a fake `wezterm` first on PATH that runs
 /// `script`.
 fn run_cli(setup: &Setup, script: &str, arguments: &[&str]) -> (Option<i32>, Value) {
-    let directory = setup._scratch.0.join("script-bin");
-    fs::create_dir_all(&directory).expect("fake bin directory");
-    let executable = directory.join("wezterm");
-    fs::write(&executable, format!("#!/bin/sh\n{script}\n")).expect("fake wezterm");
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("chmod");
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
-        .env_clear()
-        .env("HOME", &setup.env["HOME"])
-        .env("WEZTERM_ATTENTION_DIR", &setup.env["WEZTERM_ATTENTION_DIR"])
-        .env("PATH", &directory)
+    let output = setup
+        .command_outside_pane()
+        .env("PATH", setup.fake_wezterm("script-bin", script))
         .args(arguments)
         .output()
         .expect("run attention");
@@ -136,10 +122,7 @@ fn bind_panes(setup: &Setup, count: u32) {
     setup.panes.set(
         std::iter::once(42)
             .chain(100..100 + count)
-            .map(|pane| PaneRow {
-                pane_id: pane.to_string(),
-                tty_name: Some("/dev/ttys888".to_owned()),
-            })
+            .map(|pane| pane_row(pane, "/dev/ttys888"))
             .collect(),
     );
     for index in 0..count {
@@ -167,13 +150,12 @@ fn bind_panes(setup: &Setup, count: u32) {
 #[test]
 fn a_live_socket_whose_metadata_changed_ends_nothing() {
     for presence in [Presence::Present, Presence::Unseen, Presence::Unavailable] {
-        let setup = Setup::new();
-        setup.claim_and_bind();
+        let setup = Setup::bound();
         let binding_dir = setup.binding_dir();
-        let pane = setup_pane_dir(&setup);
+        let pane = setup.pane_dir();
         change_socket_metadata(&setup);
         setup.processes.set(presence);
-        let (runs, diagnostics) = two_applies(&setup, &setup.panes);
+        let (runs, diagnostics) = setup.two_applies(&setup.panes, &setup.processes);
         assert_eq!(end_reason(&binding_dir), None, "{presence:?}");
         assert!(!pane.join("absence-probe.json").exists(), "{presence:?}");
         for details in &runs {
@@ -194,15 +176,14 @@ fn a_live_socket_whose_metadata_changed_ends_nothing() {
 #[test]
 fn a_live_socket_whose_metadata_changed_keeps_an_old_panes_tree() {
     for presence in [Presence::Present, Presence::Unseen, Presence::Unavailable] {
-        let setup = Setup::new();
-        setup.claim_and_bind();
+        let setup = Setup::bound();
         wezterm_attention::lifecycle::apply_mark_review(&setup.env, "build").expect("mark review");
-        end_long_ago(&setup);
-        let pane = setup_pane_dir(&setup);
+        setup.end_long_ago();
+        let pane = setup.pane_dir();
         change_socket_metadata(&setup);
         setup.processes.set(presence);
         let before = tree_bytes(&setup.root());
-        let (runs, _) = two_applies(&setup, &setup.panes);
+        let (runs, _) = setup.two_applies(&setup.panes, &setup.processes);
         for details in &runs {
             assert!(actions(details, "pane_retention").is_empty(), "{details:?}");
         }
@@ -215,18 +196,15 @@ fn a_live_socket_whose_metadata_changed_keeps_an_old_panes_tree() {
 /// process and found none carrying the old pane: that pane is gone.
 #[test]
 fn a_replaced_socket_with_no_process_left_on_the_pane_is_reclaimed() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let binding_dir = setup.binding_dir();
     let socket = PathBuf::from(&setup.env["WEZTERM_UNIX_SOCKET"]);
     setup.stop_listening();
     fs::remove_file(&socket).expect("remove socket");
     let _new_server = UnixListener::bind(&socket).expect("rebind socket");
     setup.processes.set(Presence::Absent);
-    let (runs, _) = two_applies(&setup, &setup.panes);
-    assert_eq!(actions(&runs[0], "absence"), [&json!("first_absence")]);
-    assert_eq!(actions(&runs[1], "absence"), [&json!("end")]);
-    assert_eq!(end_reason(&binding_dir), Some(json!("sweep_absent")));
+    let (runs, _) = setup.two_applies(&setup.panes, &setup.processes);
+    assert_ended_by_absence(&runs, &binding_dir);
 }
 
 /// The pid of a process that has exited.
@@ -283,16 +261,15 @@ fn fill_accept_queue(socket: &str) -> (Vec<std::os::fd::OwnedFd>, bool) {
 #[test]
 fn a_live_mux_with_a_full_accept_queue_ends_nothing() {
     for presence in [Presence::Present, Presence::Unseen, Presence::Unavailable] {
-        let setup = Setup::new();
-        setup.claim_and_bind();
+        let setup = Setup::bound();
         let binding_dir = setup.binding_dir();
-        let pane = setup_pane_dir(&setup);
+        let pane = setup.pane_dir();
         let (_queued, refused) = fill_accept_queue(&setup.env["WEZTERM_UNIX_SOCKET"]);
         if cfg!(target_os = "macos") {
             assert!(refused, "the full queue must refuse a connection");
         }
         setup.processes.set(presence);
-        let (runs, diagnostics) = two_applies(&setup, &UnansweredPanes);
+        let (runs, diagnostics) = setup.two_applies(&UnansweredPanes, &setup.processes);
         assert_eq!(
             end_reason(&binding_dir),
             None,
@@ -312,15 +289,14 @@ fn a_live_mux_with_a_full_accept_queue_ends_nothing() {
 #[test]
 fn a_live_mux_with_a_full_accept_queue_keeps_an_old_panes_tree() {
     for presence in [Presence::Present, Presence::Unseen, Presence::Unavailable] {
-        let setup = Setup::new();
-        setup.claim_and_bind();
+        let setup = Setup::bound();
         wezterm_attention::lifecycle::apply_mark_review(&setup.env, "build").expect("mark review");
-        end_long_ago(&setup);
-        let pane = setup_pane_dir(&setup);
+        setup.end_long_ago();
+        let pane = setup.pane_dir();
         let (_queued, _) = fill_accept_queue(&setup.env["WEZTERM_UNIX_SOCKET"]);
         setup.processes.set(presence);
         let before = tree_bytes(&setup.root());
-        let (runs, _) = two_applies(&setup, &UnansweredPanes);
+        let (runs, _) = setup.two_applies(&UnansweredPanes, &setup.processes);
         for details in &runs {
             assert!(
                 !actions(details, "pane_retention").contains(&&json!("prune")),
@@ -337,8 +313,7 @@ fn a_live_mux_with_a_full_accept_queue_keeps_an_old_panes_tree() {
 /// absent, the binding ends after two sightings, and every answer is complete.
 #[test]
 fn an_exited_guis_stale_socket_file_is_reclaimed() {
-    let setup = Setup::with_socket_name(&format!("gui-sock-{}", exited_pid()));
-    setup.claim_and_bind();
+    let setup = Setup::bound_at(&format!("gui-sock-{}", exited_pid()));
     let binding_dir = setup.binding_dir();
     setup.stop_listening();
     setup.processes.set(Presence::Unseen);
@@ -366,10 +341,8 @@ fn an_exited_guis_stale_socket_file_is_reclaimed() {
         !codes(&doctor_diagnostics).contains(&"realm_unavailable"),
         "{doctor_diagnostics:?}"
     );
-    let (runs, diagnostics) = two_applies(&setup, &UnansweredPanes);
-    assert_eq!(actions(&runs[0], "absence"), [&json!("first_absence")]);
-    assert_eq!(actions(&runs[1], "absence"), [&json!("end")]);
-    assert_eq!(end_reason(&binding_dir), Some(json!("sweep_absent")));
+    let (runs, diagnostics) = setup.two_applies(&UnansweredPanes, &setup.processes);
+    assert_ended_by_absence(&runs, &binding_dir);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
@@ -377,12 +350,11 @@ fn an_exited_guis_stale_socket_file_is_reclaimed() {
 /// the records are kept, and reported as history.
 #[test]
 fn a_refusing_gui_socket_whose_process_runs_is_kept() {
-    let setup = Setup::with_socket_name(&format!("gui-sock-{}", std::process::id()));
-    setup.claim_and_bind();
+    let setup = Setup::bound_at(&format!("gui-sock-{}", std::process::id()));
     let binding_dir = setup.binding_dir();
     setup.stop_listening();
     setup.processes.set(Presence::Unseen);
-    let (runs, diagnostics) = two_applies(&setup, &UnansweredPanes);
+    let (runs, diagnostics) = setup.two_applies(&UnansweredPanes, &setup.processes);
     for details in &runs {
         assert!(actions(details, "absence").is_empty(), "{details:?}");
     }
@@ -395,15 +367,14 @@ fn a_refusing_gui_socket_whose_process_runs_is_kept() {
 /// complete.
 #[test]
 fn a_refusing_mux_socket_is_kept_as_history() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let binding_dir = setup.binding_dir();
-    let pane = setup_pane_dir(&setup);
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let pane = setup.pane_dir();
+    let address = setup.address();
     setup.stop_listening();
     for presence in [Presence::Present, Presence::Unseen, Presence::Unavailable] {
         setup.processes.set(presence);
-        let (runs, _) = two_applies(&setup, &UnansweredPanes);
+        let (runs, _) = setup.two_applies(&UnansweredPanes, &setup.processes);
         for details in &runs {
             assert!(actions(details, "absence").is_empty(), "{details:?}");
         }
@@ -439,8 +410,8 @@ fn a_refusing_mux_socket_is_kept_as_history() {
 #[test]
 fn a_tab_order_pane_whose_mux_does_not_answer_leaves_sweep_incomplete() {
     let setup = Setup::new();
-    wezterm_attention::claim_launch(&setup.env, &setup.ports()).expect("claim");
-    let (address, _) = pane_address(&setup.env).expect("address");
+    setup.claim();
+    let address = setup.address();
     let marker = format!("v2:{}:{}:42", address.realm_id, address.incarnation_id);
     let path = write_tab_order(&setup.root(), 5, &[&marker]);
     for arguments in [&["sweep", "--json"][..], &["sweep", "--apply", "--json"]] {
@@ -469,21 +440,13 @@ fn a_failed_listing_leaves_a_tab_order_undecided_as_it_does_a_binding() {
         DiagnosticCode::RealmUnavailable,
         DiagnosticCode::RecordInvalid,
     ] {
-        let setup = Setup::new();
-        setup.claim_and_bind();
-        let (address, _) = pane_address(&setup.env).expect("address");
+        let setup = Setup::bound();
+        let address = setup.address();
         let marker = format!("v2:{}:{}:42", address.realm_id, address.incarnation_id);
         let path = write_tab_order(&setup.root(), 5, &[&marker]);
         for apply in [false, true] {
-            let (_, diagnostics) = sweep(
-                &setup.root(),
-                None,
-                apply,
-                &setup.clock,
-                &FailingPanes(code),
-                Some(&setup.processes),
-            )
-            .expect("sweep");
+            let (_, diagnostics) =
+                setup.sweep_with(apply, &FailingPanes(code), Some(&setup.processes));
             let undecided = |named: &str| {
                 diagnostics.iter().any(|item| {
                     item.code == DiagnosticCode::ProbeUnavailable
@@ -512,30 +475,17 @@ impl PaneLister for CountedUnansweredPanes {
 /// pane against a mux that does not answer.
 #[test]
 fn an_apply_asks_an_unanswered_socket_once() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     bind_panes(&setup, 3);
     let panes = CountedUnansweredPanes(std::sync::atomic::AtomicUsize::new(0));
-    let (result, diagnostics) = sweep(
-        &setup.root(),
-        None,
-        true,
-        &setup.clock,
-        &panes,
-        Some(&setup.processes),
-    )
-    .expect("sweep");
+    let (result, diagnostics) = setup.sweep_with(true, &panes, Some(&setup.processes));
     assert_eq!(actions(&result.details, "absence").len(), 4);
     assert!(
         actions(&result.details, "absence")
             .iter()
             .all(|action| **action == json!("unavailable"))
     );
-    assert!(
-        diagnostics
-            .iter()
-            .any(|item| item.code == DiagnosticCode::ProbeUnavailable)
-    );
+    assert_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
     assert_eq!(panes.0.load(Ordering::SeqCst), 1);
 }
 
@@ -545,15 +495,12 @@ fn an_apply_asks_an_unanswered_socket_once() {
 /// process.
 #[test]
 fn a_gone_gui_socket_whose_process_exited_is_reclaimed() {
-    let setup = Setup::with_socket_name(&format!("gui-sock-{}", exited_pid()));
-    setup.claim_and_bind();
+    let setup = Setup::bound_at(&format!("gui-sock-{}", exited_pid()));
     let binding_dir = setup.binding_dir();
     fs::remove_file(&setup.env["WEZTERM_UNIX_SOCKET"]).expect("remove socket");
     setup.processes.set(Presence::Unseen);
-    let (runs, diagnostics) = two_applies(&setup, &setup.panes);
-    assert_eq!(actions(&runs[0], "absence"), [&json!("first_absence")]);
-    assert_eq!(actions(&runs[1], "absence"), [&json!("end")]);
-    assert_eq!(end_reason(&binding_dir), Some(json!("sweep_absent")));
+    let (runs, diagnostics) = setup.two_applies(&setup.panes, &setup.processes);
+    assert_ended_by_absence(&runs, &binding_dir);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
@@ -561,13 +508,12 @@ fn a_gone_gui_socket_whose_process_exited_is_reclaimed() {
 /// still run with its socket removed.
 #[test]
 fn a_gone_gui_socket_whose_process_runs_is_kept() {
-    let setup = Setup::with_socket_name(&format!("gui-sock-{}", std::process::id()));
-    setup.claim_and_bind();
+    let setup = Setup::bound_at(&format!("gui-sock-{}", std::process::id()));
     let binding_dir = setup.binding_dir();
-    let pane = setup_pane_dir(&setup);
+    let pane = setup.pane_dir();
     fs::remove_file(&setup.env["WEZTERM_UNIX_SOCKET"]).expect("remove socket");
     setup.processes.set(Presence::Unseen);
-    let (runs, diagnostics) = two_applies(&setup, &setup.panes);
+    let (runs, diagnostics) = setup.two_applies(&setup.panes, &setup.processes);
     for details in &runs {
         assert!(actions(details, "absence").is_empty(), "{details:?}");
     }
@@ -585,10 +531,9 @@ fn a_gone_gui_socket_whose_process_runs_is_kept() {
 /// it holds, and stay complete.
 #[test]
 fn many_panes_under_a_gone_socket_leave_doctor_and_sweep_complete() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     bind_panes(&setup, 59);
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let address = setup.address();
     fs::remove_file(&setup.env["WEZTERM_UNIX_SOCKET"]).expect("remove socket");
     for arguments in [
         &["doctor", "--json"][..],
@@ -632,8 +577,7 @@ fn many_panes_under_a_gone_socket_leave_doctor_and_sweep_complete() {
 /// panes unknown: doctor and sweep both say so and exit 1.
 #[test]
 fn a_mux_that_does_not_answer_leaves_doctor_and_sweep_incomplete() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     for arguments in [&["doctor", "--json"][..], &["sweep", "--json"]] {
         let (code, response) = run_cli(&setup, "exit 3", arguments);
         assert_eq!(code, Some(1), "{arguments:?}: {response}");
@@ -648,33 +592,18 @@ fn a_mux_that_does_not_answer_leaves_doctor_and_sweep_incomplete() {
 /// Every reader names a removed socket the same way: `socket_gone`.
 #[test]
 fn every_reader_calls_a_removed_socket_gone() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let root = setup.root();
     let socket = setup.env["WEZTERM_UNIX_SOCKET"].clone();
     write_sourced_tab_order(&root, &socket, 0);
-    let launch_id = setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].clone();
-    let scope = PaneScope::new(
-        pane_address(&setup.env).expect("address").0,
-        launch_id.clone(),
-        Some(binding_id("claude", "session-a", &launch_id)),
-    )
-    .expect("scope");
+    let scope = setup.claude_scope("session-a");
     fs::remove_file(&socket).expect("remove socket");
     let (rows, diagnostics) =
         read_bindings_with_ports(&root, Some(&setup.panes), Some(&setup.processes))
             .expect("bindings");
     assert_eq!(rows[0].pane_presence, PanePresence::Unavailable);
     assert_eq!(codes(&diagnostics), ["socket_gone"]);
-    let facts = read_pane_facts_with_ports(
-        &root,
-        &scope,
-        &FileRecords,
-        &setup.clock,
-        Some(&setup.panes),
-        Some(&setup.processes),
-    )
-    .expect("inspect");
+    let facts = setup.inspect(&scope);
     assert_eq!(facts.scope_relation, ScopeRelation::Unavailable);
     assert_eq!(codes(&facts.diagnostics), ["socket_gone"]);
     let error = read_bindings_for_socket_with_ports(
@@ -704,25 +633,10 @@ fn every_reader_calls_a_removed_socket_gone() {
 /// scope matches and the pane is absent.
 #[test]
 fn inspect_reads_a_pane_of_an_exited_server_as_absent() {
-    let setup = Setup::with_socket_name(&format!("gui-sock-{}", exited_pid()));
-    setup.claim_and_bind();
+    let setup = Setup::bound_at(&format!("gui-sock-{}", exited_pid()));
     setup.stop_listening();
-    let launch_id = setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].clone();
-    let scope = PaneScope::new(
-        pane_address(&setup.env).expect("address").0,
-        launch_id.clone(),
-        Some(binding_id("claude", "session-a", &launch_id)),
-    )
-    .expect("scope");
-    let facts = read_pane_facts_with_ports(
-        &setup.root(),
-        &scope,
-        &FileRecords,
-        &setup.clock,
-        Some(&UnansweredPanes),
-        Some(&setup.processes),
-    )
-    .expect("inspect");
+    let scope = setup.claude_scope("session-a");
+    let facts = setup.inspect_with_panes(&scope, &UnansweredPanes);
     assert_eq!(facts.scope_relation, ScopeRelation::Matched);
     assert_eq!(facts.pane_presence, PanePresence::VerifiedAbsent);
     assert!(facts.diagnostics.is_empty(), "{:?}", facts.diagnostics);
@@ -732,24 +646,15 @@ fn inspect_reads_a_pane_of_an_exited_server_as_absent() {
 /// once per run, although an apply looks at the pane twice.
 #[test]
 fn sweep_names_each_pane_it_could_not_decide_once() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
-    let (address, _) = pane_address(&setup.env).expect("address");
+    let setup = Setup::bound();
+    let address = setup.address();
     let binding = binding_id(
         "claude",
         "session-a",
         &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"],
     );
     for apply in [false, true] {
-        let (_, diagnostics) = sweep(
-            &setup.root(),
-            None,
-            apply,
-            &setup.clock,
-            &UnansweredPanes,
-            Some(&setup.processes),
-        )
-        .expect("sweep");
+        let (_, diagnostics) = setup.sweep_with(apply, &UnansweredPanes, Some(&setup.processes));
         assert_eq!(
             codes(&diagnostics),
             ["realm_unavailable", "probe_unavailable"],
@@ -779,10 +684,7 @@ impl PaneLister for UnansweredAt {
         if socket_path == self.0 {
             return UnansweredPanes.list(socket_path);
         }
-        Ok(vec![PaneRow {
-            pane_id: "42".to_owned(),
-            tty_name: Some("/dev/ttys888".to_owned()),
-        }])
+        Ok(vec![pane_row("42", "/dev/ttys888")])
     }
 }
 
@@ -791,15 +693,12 @@ impl PaneLister for UnansweredAt {
 /// applies end its binding.
 #[test]
 fn a_refusing_socket_with_no_process_left_on_the_pane_is_reclaimed() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let binding_dir = setup.binding_dir();
     setup.stop_listening();
     setup.processes.set(Presence::Absent);
-    let (runs, diagnostics) = two_applies(&setup, &UnansweredPanes);
-    assert_eq!(actions(&runs[0], "absence"), [&json!("first_absence")]);
-    assert_eq!(actions(&runs[1], "absence"), [&json!("end")]);
-    assert_eq!(end_reason(&binding_dir), Some(json!("sweep_absent")));
+    let (runs, diagnostics) = setup.two_applies(&UnansweredPanes, &setup.processes);
+    assert_ended_by_absence(&runs, &binding_dir);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
@@ -808,25 +707,10 @@ fn a_refusing_socket_with_no_process_left_on_the_pane_is_reclaimed() {
 /// says why.
 #[test]
 fn inspect_answers_a_refusing_scope_as_a_gone_one() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     setup.stop_listening();
-    let launch_id = setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].clone();
-    let scope = PaneScope::new(
-        pane_address(&setup.env).expect("address").0,
-        launch_id.clone(),
-        Some(binding_id("claude", "session-a", &launch_id)),
-    )
-    .expect("scope");
-    let facts = read_pane_facts_with_ports(
-        &setup.root(),
-        &scope,
-        &FileRecords,
-        &setup.clock,
-        Some(&UnansweredPanes),
-        Some(&setup.processes),
-    )
-    .expect("inspect");
+    let scope = setup.claude_scope("session-a");
+    let facts = setup.inspect_with_panes(&scope, &UnansweredPanes);
     assert_eq!(facts.scope_relation, ScopeRelation::Unavailable);
     assert_eq!(codes(&facts.diagnostics), ["socket_refused"]);
     assert_eq!(
@@ -840,8 +724,7 @@ fn inspect_answers_a_refusing_scope_as_a_gone_one() {
 /// not call it one either.
 #[test]
 fn a_binding_under_a_refusing_socket_is_no_rival_in_inspect() {
-    let setup = Setup::new();
-    setup.claim_and_bind();
+    let setup = Setup::bound();
     let (_live, _) =
         super::realm_filters::bind_on_another_socket(&setup, "second.sock", "session-a");
     let refusing = fs::canonicalize(&setup.env["WEZTERM_UNIX_SOCKET"])
@@ -857,22 +740,8 @@ fn a_binding_under_a_refusing_socket_is_no_rival_in_inspect() {
             .all(|row| row.binding_health == BindingHealth::Valid),
         "{rows:?}"
     );
-    let launch_id = setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].clone();
-    let scope = PaneScope::new(
-        pane_address(&setup.env).expect("address").0,
-        launch_id.clone(),
-        Some(binding_id("claude", "session-a", &launch_id)),
-    )
-    .expect("scope");
-    let facts = read_pane_facts_with_ports(
-        &setup.root(),
-        &scope,
-        &FileRecords,
-        &setup.clock,
-        Some(&panes),
-        Some(&setup.processes),
-    )
-    .expect("inspect");
+    let scope = setup.claude_scope("session-a");
+    let facts = setup.inspect_with_panes(&scope, &panes);
     assert_eq!(
         facts.binding_health,
         BindingHealth::Valid,
@@ -1081,8 +950,7 @@ fn a_socket_changed_during_a_bindings_look_reads_as_one_changed_before() {
         (Presence::Present, PanePresence::Unavailable),
     ] {
         for (rebind, answers) in [(true, true), (false, true), (true, false), (false, false)] {
-            let setup = Setup::new();
-            setup.claim_and_bind();
+            let setup = Setup::bound();
             setup.processes.set(probe);
             let lister = ReplacedWhileListing {
                 setup: &setup,
@@ -1099,8 +967,7 @@ fn a_socket_changed_during_a_bindings_look_reads_as_one_changed_before() {
         }
         // The old server lists no such pane, and a replacement takes the
         // socket before the process listing is asked whether one carries it.
-        let setup = Setup::new();
-        setup.claim_and_bind();
+        let setup = Setup::bound();
         setup.processes.set(probe);
         setup.panes.set(Vec::new());
         let probing = ReplacedWhileProbing {
@@ -1121,8 +988,7 @@ fn a_socket_changed_during_a_bindings_look_reads_as_one_changed_before() {
 #[test]
 fn a_server_replaced_while_sweep_lists_ends_only_on_proof() {
     for (probe, ends) in [(Presence::Absent, true), (Presence::Present, false)] {
-        let setup = Setup::new();
-        setup.claim_and_bind();
+        let setup = Setup::bound();
         let binding_dir = setup.binding_dir();
         setup.processes.set(probe);
         let lister = ReplacedWhileListing {
@@ -1132,13 +998,11 @@ fn a_server_replaced_while_sweep_lists_ends_only_on_proof() {
             on_call: 2,
             calls: Default::default(),
         };
-        let (runs, _) = two_applies(&setup, &lister);
+        let (runs, _) = setup.two_applies(&lister, &setup.processes);
         let calls = lister.calls.load(Ordering::SeqCst);
         assert!(calls >= lister.on_call, "the fresh look listed: {calls}");
         if ends {
-            assert_eq!(actions(&runs[0], "absence"), [&json!("first_absence")]);
-            assert_eq!(actions(&runs[1], "absence"), [&json!("end")]);
-            assert_eq!(end_reason(&binding_dir), Some(json!("sweep_absent")));
+            assert_ended_by_absence(&runs, &binding_dir);
         } else {
             for run in &runs {
                 assert!(!actions(run, "absence").contains(&&json!("end")), "{run:?}");

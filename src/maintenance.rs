@@ -11,8 +11,8 @@ use crate::claude_status::{self, Reading};
 use crate::identity::{PaneAddress, marker_address, socket_identity};
 use crate::launch::{ClaimOwner, OwnerState, owner_state};
 use crate::presence::{
-    FailedListingOncePerSocket, ListOncePerSocket, PaneEvidence, PanePresence,
-    ProbeOncePerAssembly, kept_history_code, pane_evidence, reader_presence, recorded_socket,
+    FailedListingOncePerSocket, ListOncePerSocket, PanePresence, ProbeOncePerAssembly,
+    kept_history_code, reader_presence, recorded_socket,
 };
 use crate::protocol::{
     AttentionError, Diagnostic, DiagnosticCode, EMBEDDED_MANIFEST, Result, elapsed_beyond,
@@ -119,10 +119,7 @@ fn audit_state(root: &Path) -> (Vec<Value>, Vec<Diagnostic>) {
     let mut records = Vec::new();
     for path in files {
         let Some((kind, identity)) = RecordIdentity::locate(root, &path) else {
-            let error = AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                "unknown v2 state file is uninspected",
-            );
+            let error = AttentionError::invalid_record("unknown v2 state file is uninspected");
             diagnostics.push(naming_record(root, &path, error).diagnostic);
             continue;
         };
@@ -137,12 +134,8 @@ fn audit_state(root: &Path) -> (Vec<Value>, Vec<Diagnostic>) {
 }
 
 fn runtime_manifest_bytes() -> Result<Option<Vec<u8>>> {
-    let executable = std::env::current_exe().map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
-            "current executable path is unavailable",
-        )
-    })?;
+    let executable = std::env::current_exe()
+        .map_err(|_| AttentionError::probe_unavailable("current executable path is unavailable"))?;
     // Resolve the link before walking ancestors. macOS returns the symlink from
     // `current_exe()`, so a link on PATH would otherwise search the link's own
     // parents -- finding nothing, or worse, an unrelated `protocol/v2.json` that
@@ -154,22 +147,13 @@ fn runtime_manifest_bytes() -> Result<Option<Vec<u8>>> {
     }) else {
         return Ok(None);
     };
-    let file = fs::File::open(path).map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
-            "installed manifest is unreadable",
-        )
-    })?;
+    let file = fs::File::open(path)
+        .map_err(|_| AttentionError::probe_unavailable("installed manifest is unreadable"))?;
     let maximum = manifest()?.limits.max_json_bytes;
-    let bytes = read_bounded(file, maximum).map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
-            "installed manifest is unreadable",
-        )
-    })?;
+    let bytes = read_bounded(file, maximum)
+        .map_err(|_| AttentionError::probe_unavailable("installed manifest is unreadable"))?;
     if bytes.len() > maximum {
-        return Err(AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
+        return Err(AttentionError::probe_unavailable(
             "installed manifest exceeds its size bound",
         ));
     }
@@ -990,15 +974,14 @@ fn absence_presence(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> SweepPresence {
     let before = diagnostics.len();
-    let presence = match pane_evidence(root, address, Some(panes), processes, diagnostics) {
-        PaneEvidence::Observed(presence) => SweepPresence::Observed(presence),
-        PaneEvidence::KeptHistory { diagnostic } => {
-            diagnostics.push(diagnostic);
-            SweepPresence::KeptHistory
-        }
-    };
+    let (presence, kept_history) =
+        reader_presence(root, address, Some(panes), processes, diagnostics);
     name_pane(&mut diagnostics[before..], address, binding_id);
-    presence
+    if kept_history {
+        SweepPresence::KeptHistory
+    } else {
+        SweepPresence::Observed(presence)
+    }
 }
 
 /// Names the pane and binding each diagnostic is about.

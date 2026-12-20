@@ -1,5 +1,7 @@
 #[path = "support/executables.rs"]
 mod executables;
+#[path = "support/pty.rs"]
+mod pty;
 #[path = "support/trusted_scratch.rs"]
 mod trusted_scratch;
 
@@ -16,10 +18,11 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use pty::open_pty;
 use serde_json::{Value, json};
 use trusted_scratch::TrustedScratch;
 use uuid::Uuid;
-use wezterm_attention::identity::{length_prefixed_digest, pane_address};
+use wezterm_attention::identity::{PaneAddress, length_prefixed_digest, pane_address};
 use wezterm_attention::protocol::{
     DiagnosticCode, EMBEDDED_MANIFEST, manifest, parse_manifest, parse_record_value,
     parse_wire_value,
@@ -36,6 +39,13 @@ use wezterm_attention::wezterm::{
     SystemProcessInspector, SystemProcessProbe, SystemTtyWriter, TtyWriter, parse_pane_rows,
     publication_bytes, resolve_wezterm_executable, tty_path_from_fd,
 };
+use wezterm_attention::{
+    ApplyResult, PublicationExclusions, PublishReport, claim_launch, publish_realm,
+};
+
+const INITIAL_CLOCK: FixedClock = FixedClock("00000000000000000100");
+const INITIAL_LAUNCH: &str = "00000000-0000-4000-8000-000000000101";
+const FAKE_TTY_PATH: &str = "/dev/ttys999";
 
 struct Scratch {
     path: PathBuf,
@@ -48,18 +58,8 @@ fn c8_socket_rebirth_inside_realm_publication_is_rejected() {
         socket_path: scratch.path.join("mux.sock"),
         replacement: Mutex::new(None),
     };
-    let clock = FixedClock("00000000000000000100");
-    let panes = FakePanes(vec![PaneRow {
-        pane_id: "42".into(),
-        tty_name: Some("/dev/ttys999".into()),
-    }]);
-    let report = wezterm_attention::publish_realm(
-        &environment["WEZTERM_UNIX_SOCKET"],
-        None,
-        &environment,
-        &ports(&clock, &tty, &panes),
-    )
-    .unwrap();
+    let panes = this_pane();
+    let report = publish_socket(&environment, None, &ports(&INITIAL_CLOCK, &tty, &panes)).unwrap();
     assert_eq!(report.published, 0);
     assert_eq!(
         report.diagnostics[0].code,
@@ -86,7 +86,7 @@ fn selective_publication_refuses_socket_replacement_even_when_all_rows_are_exclu
     }
     let (scratch, _listener, environment) = setup();
     let (address, _) = pane_address(&environment).expect("address");
-    let exclusions = wezterm_attention::PublicationExclusions {
+    let exclusions = PublicationExclusions {
         incarnation_id: address.incarnation_id,
         pane_ids: ["42".to_owned()].into(),
     };
@@ -95,11 +95,10 @@ fn selective_publication_refuses_socket_replacement_even_when_all_rows_are_exclu
         listener: Mutex::new(None),
     };
     let tty = FakeTty::new();
-    let result = wezterm_attention::publish_realm(
-        &environment["WEZTERM_UNIX_SOCKET"],
-        Some(&exclusions),
+    let result = publish_socket(
         &environment,
-        &ports(&FixedClock("00000000000000000100"), &tty, &panes),
+        Some(&exclusions),
+        &ports(&INITIAL_CLOCK, &tty, &panes),
     );
     assert_eq!(
         result.expect_err("replacement must refuse").diagnostic.code,
@@ -116,15 +115,14 @@ fn invalid_publication_exclusions_are_refused_before_pane_enumeration() {
     };
     let tty = FakeTty::new();
     for (incarnation, id) in [("wrong".to_owned(), "42"), ("a".repeat(64), "042")] {
-        let exclusions = wezterm_attention::PublicationExclusions {
+        let exclusions = PublicationExclusions {
             incarnation_id: incarnation,
             pane_ids: [id.to_owned()].into(),
         };
-        let result = wezterm_attention::publish_realm(
-            &environment["WEZTERM_UNIX_SOCKET"],
-            Some(&exclusions),
+        let result = publish_socket(
             &environment,
-            &ports(&FixedClock("00000000000000000100"), &tty, &panes),
+            Some(&exclusions),
+            &ports(&INITIAL_CLOCK, &tty, &panes),
         );
         assert_eq!(
             result.expect_err("invalid exclusion").diagnostic.code,
@@ -185,7 +183,7 @@ struct FakePanes(Vec<PaneRow>);
 fn this_pane() -> FakePanes {
     FakePanes(vec![PaneRow {
         pane_id: "42".into(),
-        tty_name: Some(FakeTty::new().path),
+        tty_name: Some(FAKE_TTY_PATH.to_owned()),
     }])
 }
 
@@ -202,10 +200,7 @@ struct CountingPanes {
 impl PaneLister for CountingPanes {
     fn list(&self, _socket_path: &str) -> wezterm_attention::protocol::Result<Vec<PaneRow>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(vec![PaneRow {
-            pane_id: "42".to_owned(),
-            tty_name: Some("/dev/ttys999".to_owned()),
-        }])
+        Ok(this_pane().0)
     }
 }
 
@@ -218,7 +213,7 @@ struct FakeTty {
 impl FakeTty {
     fn new() -> Self {
         Self {
-            path: "/dev/ttys999".to_owned(),
+            path: FAKE_TTY_PATH.to_owned(),
             fingerprint: "f".repeat(64),
             writes: Mutex::new(Vec::new()),
         }
@@ -280,7 +275,7 @@ struct RebirthTty {
 
 impl TtyWriter for RebirthTty {
     fn current_path(&self) -> wezterm_attention::protocol::Result<String> {
-        Ok("/dev/ttys999".to_owned())
+        Ok(FAKE_TTY_PATH.to_owned())
     }
 
     fn fingerprint(&self, _path: &str) -> wezterm_attention::protocol::Result<String> {
@@ -321,7 +316,7 @@ fn setup() -> (Scratch, UnixListener, BTreeMap<String, String>) {
         ("WEZTERM_PANE".to_owned(), "42".to_owned()),
         (
             "WEZTERM_ATTENTION_LAUNCH_ID".to_owned(),
-            "00000000-0000-4000-8000-000000000101".to_owned(),
+            INITIAL_LAUNCH.to_owned(),
         ),
     ]);
     (scratch, listener, environment)
@@ -339,6 +334,27 @@ fn ports<'a>(
         processes: &SystemProcessInspector,
         followers: &wezterm_attention::wezterm::NoTurnFollowers,
     }
+}
+
+fn claim_own_pane(
+    environment: &BTreeMap<String, String>,
+    clock: &dyn Clock,
+    tty: &dyn TtyWriter,
+) -> wezterm_attention::protocol::Result<ApplyResult> {
+    claim_launch(environment, &ports(clock, tty, &this_pane()))
+}
+
+fn publish_socket(
+    environment: &BTreeMap<String, String>,
+    exclusions: Option<&PublicationExclusions>,
+    runtime: &RuntimePorts<'_>,
+) -> wezterm_attention::protocol::Result<PublishReport> {
+    publish_realm(
+        &environment["WEZTERM_UNIX_SOCKET"],
+        exclusions,
+        environment,
+        runtime,
+    )
 }
 
 fn fill_tty_output_queue(fd: libc::c_int) -> usize {
@@ -584,10 +600,8 @@ fn pane_enumeration_keeps_rows_without_a_tty_for_per_row_skipping() {
 #[test]
 fn realm_publish_skips_only_the_row_without_a_tty() {
     let (_scratch, _listener, environment) = setup();
-    let clock = FixedClock("00000000000000000100");
     let tty = FakeTty::new();
-    wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &this_pane()))
-        .expect("claim succeeds");
+    claim_own_pane(&environment, &INITIAL_CLOCK, &tty).expect("claim succeeds");
     let panes = FakePanes(vec![
         PaneRow {
             pane_id: "42".to_owned(),
@@ -598,13 +612,8 @@ fn realm_publish_skips_only_the_row_without_a_tty() {
             tty_name: None,
         },
     ]);
-    let report = wezterm_attention::publish_realm(
-        &environment["WEZTERM_UNIX_SOCKET"],
-        None,
-        &environment,
-        &ports(&clock, &tty, &panes),
-    )
-    .expect("realm publish returns a report");
+    let report = publish_socket(&environment, None, &ports(&INITIAL_CLOCK, &tty, &panes))
+        .expect("realm publish returns a report");
     assert_eq!(report.attempted, 2);
     assert_eq!(report.published, 1);
     assert_eq!(report.launches_published, 1);
@@ -692,15 +701,12 @@ fn executable_resolution_skips_a_relative_path_entry() {
 #[test]
 fn claim_is_private_durable_and_published() {
     let (_scratch, _listener, environment) = setup();
-    let clock = FixedClock("00000000000000000100");
     let tty = FakeTty::new();
-    let result = wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &this_pane()))
-        .expect("claim succeeds");
+    let result = claim_own_pane(&environment, &INITIAL_CLOCK, &tty).expect("claim succeeds");
     let (address, _) = pane_address(&environment).expect("pane address");
-    let claim =
-        pane_dir(&state_root(&environment).expect("state root"), &address).join("claim.json");
-    let claim_record: Value =
-        serde_json::from_slice(&fs::read(&claim).expect("claim record")).expect("claim JSON");
+    let root = state_root(&environment).expect("state root");
+    let claim = pane_dir(&root, &address).join("claim.json");
+    let claim_record = read_json(&claim);
     assert_eq!(result.disposition, "applied");
     assert_eq!(result.publication, "published");
     assert_eq!(result.launch_id, environment["WEZTERM_ATTENTION_LAUNCH_ID"]);
@@ -712,27 +718,13 @@ fn claim_is_private_durable_and_published() {
         claim_record["launch_id"],
         environment["WEZTERM_ATTENTION_LAUNCH_ID"]
     );
-    let root = state_root(&environment).expect("state root");
-    let realm: Value = serde_json::from_slice(
-        &fs::read(
-            root.join("v2/realms")
-                .join(&address.realm_id)
-                .join("realm.json"),
-        )
-        .expect("realm record"),
-    )
-    .expect("realm JSON");
-    let incarnation: Value = serde_json::from_slice(
-        &fs::read(
-            root.join("v2/realms")
-                .join(&address.realm_id)
-                .join("incarnations")
-                .join(&address.incarnation_id)
-                .join("incarnation.json"),
-        )
-        .expect("incarnation record"),
-    )
-    .expect("incarnation JSON");
+    let realm = read_json(
+        &root
+            .join("v2/realms")
+            .join(&address.realm_id)
+            .join("realm.json"),
+    );
+    let incarnation = read_json(&incarnation_manifest(&root, &address));
     assert_eq!(realm["realm_id"], address.realm_id);
     assert_eq!(incarnation["incarnation_id"], address.incarnation_id);
     assert_eq!(
@@ -771,10 +763,8 @@ fn claim_is_private_durable_and_published() {
 fn claim_mints_a_launch_id_when_the_shell_has_none() {
     let (_scratch, _listener, mut environment) = setup();
     environment.remove("WEZTERM_ATTENTION_LAUNCH_ID");
-    let clock = FixedClock("00000000000000000100");
     let tty = FakeTty::new();
-    let result = wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &this_pane()))
-        .expect("claim succeeds");
+    let result = claim_own_pane(&environment, &INITIAL_CLOCK, &tty).expect("claim succeeds");
     Uuid::parse_str(&result.launch_id).expect("Rust minted a UUID");
     assert_eq!(result.publication, "published");
 }
@@ -783,9 +773,8 @@ fn claim_mints_a_launch_id_when_the_shell_has_none() {
 fn committed_claim_reports_pending_when_tty_publication_fails() {
     let (_scratch, _listener, mut environment) = setup();
     environment.remove("WEZTERM_ATTENTION_LAUNCH_ID");
-    let clock = FixedClock("00000000000000000100");
     let tty = FailingWriteTty(FakeTty::new());
-    let result = wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &this_pane()))
+    let result = claim_own_pane(&environment, &INITIAL_CLOCK, &tty)
         .expect("durable claim is still successful");
     assert_eq!(result.publication, "pending");
     assert_eq!(
@@ -795,11 +784,7 @@ fn committed_claim_reports_pending_when_tty_publication_fails() {
             .map(|diagnostic| diagnostic.code.as_str()),
         Some("unsafe_tty")
     );
-    let (address, _) = pane_address(&environment).expect("pane address");
-    let claim_path =
-        pane_dir(&state_root(&environment).expect("state root"), &address).join("claim.json");
-    let claim: Value = serde_json::from_slice(&fs::read(claim_path).expect("claim persisted"))
-        .expect("claim JSON");
+    let claim = read_json(&claim_file(&environment));
     assert_eq!(claim["launch_id"], result.launch_id);
 }
 
@@ -807,21 +792,15 @@ fn committed_claim_reports_pending_when_tty_publication_fails() {
 fn duplicate_claim_republishes_without_rewrite() {
     let (_scratch, _listener, environment) = setup();
     let tty = FakeTty::new();
-    let first_clock = FixedClock("00000000000000000100");
-    wezterm_attention::claim_launch(&environment, &ports(&first_clock, &tty, &this_pane()))
-        .expect("first claim");
-    let (address, _) = pane_address(&environment).expect("pane address");
-    let claim =
-        pane_dir(&state_root(&environment).expect("state root"), &address).join("claim.json");
+    claim_own_pane(&environment, &INITIAL_CLOCK, &tty).expect("first claim");
+    let claim = claim_file(&environment);
     let before = fs::read(&claim).expect("claim bytes");
     let modified = fs::metadata(&claim)
         .expect("claim metadata")
         .modified()
         .expect("modified time");
     let second_clock = FixedClock("00000000000000000200");
-    let result =
-        wezterm_attention::claim_launch(&environment, &ports(&second_clock, &tty, &this_pane()))
-            .expect("duplicate claim");
+    let result = claim_own_pane(&environment, &second_clock, &tty).expect("duplicate claim");
     assert_eq!(result.disposition, "confirmed");
     assert_eq!(fs::read(&claim).expect("claim bytes"), before);
     assert_eq!(
@@ -854,20 +833,11 @@ fn delayed_older_claim_loses() {
         release: &release,
     };
     let result = thread::scope(|scope| {
-        let older = scope.spawn(|| {
-            wezterm_attention::claim_launch(
-                &older_environment,
-                &ports(&older_clock, &tty, &this_pane()),
-            )
-            .expect("older claim")
-        });
+        let older = scope
+            .spawn(|| claim_own_pane(&older_environment, &older_clock, &tty).expect("older claim"));
         entered.wait();
         let newer_clock = FixedClock("00000000000000000200");
-        wezterm_attention::claim_launch(
-            &newer_environment,
-            &ports(&newer_clock, &tty, &this_pane()),
-        )
-        .expect("newer claim");
+        claim_own_pane(&newer_environment, &newer_clock, &tty).expect("newer claim");
         release.wait();
         older.join().expect("older claimant")
     });
@@ -876,14 +846,7 @@ fn delayed_older_claim_loses() {
         result.launch_id,
         newer_environment["WEZTERM_ATTENTION_LAUNCH_ID"]
     );
-    let (address, _) = pane_address(&newer_environment).expect("pane address");
-    let claim_path = pane_dir(
-        &state_root(&newer_environment).expect("state root"),
-        &address,
-    )
-    .join("claim.json");
-    let claim: Value =
-        serde_json::from_slice(&fs::read(claim_path).expect("claim")).expect("claim JSON");
+    let claim = read_json(&claim_file(&newer_environment));
     assert_eq!(
         claim["launch_id"],
         newer_environment["WEZTERM_ATTENTION_LAUNCH_ID"]
@@ -984,8 +947,7 @@ fn socket_rebirth_before_commit_is_rejected_without_a_claim_write() {
         socket_path: scratch.path.join("mux.sock"),
         replacement: Mutex::new(None),
     };
-    let clock = FixedClock("00000000000000000100");
-    let error = wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &this_pane()))
+    let error = claim_own_pane(&environment, &INITIAL_CLOCK, &tty)
         .expect_err("socket rebirth must reject claim");
     assert_eq!(error.diagnostic.code, DiagnosticCode::IncarnationChanged);
     let old_claim =
@@ -1020,34 +982,8 @@ fn lock_contention_is_bounded_and_diagnosed() {
 
 #[test]
 fn opened_tty_descriptor_is_revalidated() {
-    let mut first_master = 0;
-    let mut first_slave = 0;
-    let mut second_master = 0;
-    let mut second_slave = 0;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut first_master,
-                &mut first_slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut second_master,
-                &mut second_slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let (first_master, first_slave) = open_pty();
+    let (second_master, second_slave) = open_pty();
     let first_path = tty_path_from_fd(first_slave).expect("first tty path");
     let expected =
         wezterm_attention::identity::tty_fingerprint(&first_path).expect("first tty fingerprint");
@@ -1064,20 +1000,7 @@ fn opened_tty_descriptor_is_revalidated() {
 
 #[test]
 fn real_disposable_pty_receives_osc_output() {
-    let mut master = 0;
-    let mut slave = 0;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let (master, slave) = open_pty();
     let path = tty_path_from_fd(slave).expect("tty path");
     let writer = SystemTtyWriter;
     let fingerprint = writer.fingerprint(&path).expect("tty fingerprint");
@@ -1104,20 +1027,7 @@ fn real_disposable_pty_receives_osc_output() {
 fn tty_input_guard_records_zero_stdin_bytes_during_a_real_claim() {
     let (scratch, _listener, mut environment) = setup();
     environment.remove("WEZTERM_ATTENTION_LAUNCH_ID");
-    let mut master = 0;
-    let mut slave = 0;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let (master, slave) = open_pty();
     let guard_result = scratch.path.join("tty-guard.json");
     let guard_path = std::env::var_os("WEZTERM_ATTENTION_TTY_INPUT_GUARD")
         .map(PathBuf::from)
@@ -1157,14 +1067,7 @@ fn tty_input_guard_records_zero_stdin_bytes_during_a_real_claim() {
         .trim()
         .to_owned();
     Uuid::parse_str(&selected_launch).expect("claim stdout is a UUID");
-    let (address, _) = pane_address(&environment).expect("pane address");
-    let claim_record: Value = serde_json::from_slice(
-        &fs::read(
-            pane_dir(&state_root(&environment).expect("state root"), &address).join("claim.json"),
-        )
-        .expect("claim record"),
-    )
-    .expect("claim JSON");
+    let claim_record = read_json(&claim_file(&environment));
     assert_eq!(claim_record["launch_id"], selected_launch);
     // The guard's `write_text` creates the file before it holds any bytes, so
     // waiting for the path to exist hands back an empty file whenever the machine
@@ -1195,30 +1098,16 @@ fn tty_input_guard_records_zero_stdin_bytes_during_a_real_claim() {
 #[test]
 fn full_tty_output_queue_returns_a_pending_claim_within_the_deadline() {
     let (_scratch, _listener, environment) = setup();
-    let mut master = 0;
-    let mut slave = 0;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let (master, slave) = open_pty();
     let filled = fill_tty_output_queue(slave);
     assert!(filled > 0);
     let tty_path = tty_path_from_fd(slave).expect("full tty path");
-    let clock = FixedClock("00000000000000000100");
     let writer = SystemTtyWriter;
     let panes = FakePanes::default();
     let started = Instant::now();
     let result = wezterm_attention::claim_launch_at_tty(
         &environment,
-        &ports(&clock, &writer, &panes),
+        &ports(&INITIAL_CLOCK, &writer, &panes),
         &tty_path,
     )
     .expect("durable claim remains successful when tty publication times out");
@@ -1244,27 +1133,8 @@ fn full_tty_output_queue_returns_a_pending_claim_within_the_deadline() {
 #[test]
 fn full_tty_output_queue_does_not_block_later_realm_panes() {
     let (_scratch, _listener, environment) = setup();
-    let mut first_master = 0;
-    let mut first_slave = 0;
-    let mut second_master = 0;
-    let mut second_slave = 0;
-    for (master, slave) in [
-        (&mut first_master, &mut first_slave),
-        (&mut second_master, &mut second_slave),
-    ] {
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    master,
-                    slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0
-        );
-    }
+    let (first_master, first_slave) = open_pty();
+    let (second_master, second_slave) = open_pty();
     assert!(fill_tty_output_queue(first_slave) > 0);
     let first_path = tty_path_from_fd(first_slave).expect("first tty path");
     let second_path = tty_path_from_fd(second_slave).expect("second tty path");
@@ -1278,16 +1148,10 @@ fn full_tty_output_queue_does_not_block_later_realm_panes() {
             tty_name: Some(second_path),
         },
     ]);
-    let clock = FixedClock("00000000000000000100");
     let writer = SystemTtyWriter;
     let started = Instant::now();
-    let report = wezterm_attention::publish_realm(
-        &environment["WEZTERM_UNIX_SOCKET"],
-        None,
-        &environment,
-        &ports(&clock, &writer, &panes),
-    )
-    .expect("realm publication report");
+    let report = publish_socket(&environment, None, &ports(&INITIAL_CLOCK, &writer, &panes))
+        .expect("realm publication report");
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(report.attempted, 2);
     assert_eq!(report.published, 1);
@@ -1313,77 +1177,103 @@ fn full_tty_output_queue_does_not_block_later_realm_panes() {
 #[test]
 fn claimed_pane_has_no_bindings_yet() {
     let (_scratch, _listener, environment) = setup();
-    let clock = FixedClock("00000000000000000100");
     let tty = FakeTty::new();
-    wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &this_pane()))
-        .expect("claim succeeds");
+    claim_own_pane(&environment, &INITIAL_CLOCK, &tty).expect("claim succeeds");
     let (rows, diagnostics) =
         read_bindings(&state_root(&environment).expect("state root")).expect("bindings query");
     assert!(rows.is_empty());
     assert!(diagnostics.is_empty());
 }
 
-fn binding_record(
-    address: &wezterm_attention::identity::PaneAddress,
-    launch_id: &str,
-    binding_id: &str,
-) -> Value {
-    json!({
-        "kind": "binding",
-        "schema": 3,
-        "address": address,
-        "launch_id": launch_id,
-        "binding_id": binding_id,
-        "event_id": "00000000-0000-4000-8000-000000000301",
-        "provider": "claude",
-        "provider_session_id": "session-42",
-        "start_source": "startup",
-        "observed_mono_ns": "00000000000000000300",
-        "written_at_unix_ns": "00000000001000000000",
-        "writer_version": "1.0.0"
-    })
+struct ClaimedLaunch<'a> {
+    root: PathBuf,
+    address: PaneAddress,
+    launch_id: &'a str,
+    directory: PathBuf,
+}
+
+impl<'a> ClaimedLaunch<'a> {
+    #[track_caller]
+    fn new(environment: &'a BTreeMap<String, String>) -> Self {
+        claim_own_pane(environment, &INITIAL_CLOCK, &FakeTty::new()).expect("claim succeeds");
+        let root = state_root(environment).expect("state root");
+        let (address, _) = pane_address(environment).expect("pane address");
+        let launch_id = &environment["WEZTERM_ATTENTION_LAUNCH_ID"];
+        let directory = launch_dir(&root, &address, launch_id);
+        Self {
+            root,
+            address,
+            launch_id,
+            directory,
+        }
+    }
+
+    fn binding_dir(&self, binding_id: &str) -> PathBuf {
+        self.directory.join("bindings").join(binding_id)
+    }
+
+    #[track_caller]
+    fn write_binding(&self, binding_id: &str) {
+        self.write_binding_at(binding_id, binding_id)
+            .expect("write binding");
+    }
+
+    fn write_binding_at(
+        &self,
+        file_id: &str,
+        record_id: &str,
+    ) -> wezterm_attention::protocol::Result<()> {
+        atomic_replace(
+            &self.binding_dir(file_id).join("binding.json"),
+            &json!({
+                "kind": "binding",
+                "schema": 3,
+                "address": self.address,
+                "launch_id": self.launch_id,
+                "binding_id": record_id,
+                "event_id": "00000000-0000-4000-8000-000000000301",
+                "provider": "claude",
+                "provider_session_id": "session-42",
+                "start_source": "startup",
+                "observed_mono_ns": "00000000000000000300",
+                "written_at_unix_ns": "00000000001000000000",
+                "writer_version": "1.0.0"
+            }),
+        )
+    }
+
+    fn write_current_binding(&self, binding_id: &str) -> wezterm_attention::protocol::Result<()> {
+        atomic_replace(
+            &self.directory.join("current-binding.json"),
+            &json!({
+                "kind": "current_binding",
+                "schema": 3,
+                "address": self.address,
+                "launch_id": self.launch_id,
+                "binding_id": binding_id,
+            }),
+        )
+    }
 }
 
 #[test]
 fn bindings_query_returns_all_identity_axes_and_rejects_path_mismatch() {
     let (_scratch, _listener, environment) = setup();
-    let clock = FixedClock("00000000000000000100");
-    let tty = FakeTty::new();
-    wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &this_pane()))
-        .expect("claim succeeds");
-    let root = state_root(&environment).expect("state root");
-    let (address, _) = pane_address(&environment).expect("pane address");
-    let launch_id = &environment["WEZTERM_ATTENTION_LAUNCH_ID"];
+    let launch = ClaimedLaunch::new(&environment);
     let binding_id = "c".repeat(64);
-    let launch = launch_dir(&root, &address, launch_id);
-    let binding_dir = launch.join("bindings").join(&binding_id);
-    atomic_replace(
-        &binding_dir.join("binding.json"),
-        &binding_record(&address, launch_id, &binding_id),
-    )
-    .expect("write binding");
-    atomic_replace(
-        &launch.join("current-binding.json"),
-        &json!({
-            "kind": "current_binding",
-            "schema": 3,
-            "address": address,
-            "launch_id": launch_id,
-            "binding_id": binding_id,
-        }),
-    )
-    .expect("write pointer");
+    launch.write_binding(&binding_id);
+    launch
+        .write_current_binding(&binding_id)
+        .expect("write pointer");
     let wrong_id = "d".repeat(64);
-    atomic_replace(
-        &launch.join("bindings").join(&wrong_id).join("binding.json"),
-        &binding_record(&address, launch_id, &binding_id),
-    )
-    .expect("write path-mismatched binding");
+    launch
+        .write_binding_at(&wrong_id, &binding_id)
+        .expect("write path-mismatched binding");
 
-    let (rows, diagnostics) = read_bindings(&root).expect("bindings query");
+    let (rows, diagnostics) = read_bindings(&launch.root).expect("bindings query");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].address, address);
-    assert_eq!(rows[0].launch_id, *launch_id);
+    assert_eq!(rows[0].address, launch.address);
+    assert_eq!(rows[0].launch_id, launch.launch_id);
     assert_eq!(rows[0].binding_id, binding_id);
     assert_eq!(rows[0].provider_session_id, "session-42");
     assert!(rows[0].current);
@@ -1397,33 +1287,21 @@ fn bindings_query_returns_all_identity_axes_and_rejects_path_mismatch() {
 #[test]
 fn bindings_query_rejects_foreign_end_pointer_and_claim_records() {
     let (_scratch, _listener, environment) = setup();
-    let clock = FixedClock("00000000000000000100");
-    let tty = FakeTty::new();
-    wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &this_pane()))
-        .expect("claim succeeds");
-    let root = state_root(&environment).expect("state root");
-    let (address, _) = pane_address(&environment).expect("pane address");
-    let launch_id = &environment["WEZTERM_ATTENTION_LAUNCH_ID"];
+    let launch = ClaimedLaunch::new(&environment);
     let binding_id = "c".repeat(64);
-    let launch = launch_dir(&root, &address, launch_id);
-    let binding_dir = launch.join("bindings").join(&binding_id);
+    launch.write_binding(&binding_id);
     atomic_replace(
-        &binding_dir.join("binding.json"),
-        &binding_record(&address, launch_id, &binding_id),
-    )
-    .expect("write binding");
-    atomic_replace(
-        &launch.join("current-binding.json"),
+        &launch.directory.join("current-binding.json"),
         &json!({
-            "kind":"current_binding","schema":3,"address":address,
+            "kind":"current_binding","schema":3,"address":launch.address,
             "launch_id":"00000000-0000-4000-8000-000000000999","binding_id":binding_id
         }),
     )
     .expect("write foreign pointer");
     atomic_replace(
-        &binding_dir.join("end.json"),
+        &launch.binding_dir(&binding_id).join("end.json"),
         &json!({
-            "kind":"binding_end","schema":3,"address":address,
+            "kind":"binding_end","schema":3,"address":launch.address,
             "launch_id":"00000000-0000-4000-8000-000000000999",
             "binding_id":"f".repeat(64),"reason":"session_end",
             "event_id":"00000000-0000-4000-8000-000000000998",
@@ -1432,13 +1310,12 @@ fn bindings_query_rejects_foreign_end_pointer_and_claim_records() {
         }),
     )
     .expect("write foreign end");
-    let claim_path = pane_dir(&root, &address).join("claim.json");
-    let mut claim: Value =
-        serde_json::from_slice(&fs::read(&claim_path).expect("claim")).expect("claim JSON");
+    let claim_path = claim_file(&environment);
+    let mut claim = read_json(&claim_path);
     claim["address"]["pane_id"] = json!("99");
     atomic_replace(&claim_path, &claim).expect("write foreign claim");
 
-    let (rows, diagnostics) = read_bindings(&root).expect("bindings query");
+    let (rows, diagnostics) = read_bindings(&launch.root).expect("bindings query");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].binding_phase, "active");
     assert!(!rows[0].current);
@@ -1455,28 +1332,15 @@ fn bindings_query_rejects_foreign_end_pointer_and_claim_records() {
 #[test]
 fn bindings_query_probes_presence_once_per_pane() {
     let (_scratch, _listener, environment) = setup();
-    let clock = FixedClock("00000000000000000100");
-    let tty = FakeTty::new();
-    wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &this_pane()))
-        .expect("claim succeeds");
-    let root = state_root(&environment).expect("state root");
-    let (address, _) = pane_address(&environment).expect("pane address");
-    let launch_id = &environment["WEZTERM_ATTENTION_LAUNCH_ID"];
-    let launch = launch_dir(&root, &address, launch_id);
+    let launch = ClaimedLaunch::new(&environment);
     for binding_id in ["c".repeat(64), "d".repeat(64)] {
-        atomic_replace(
-            &launch
-                .join("bindings")
-                .join(&binding_id)
-                .join("binding.json"),
-            &binding_record(&address, launch_id, &binding_id),
-        )
-        .expect("write binding");
+        launch.write_binding(&binding_id);
     }
     let panes = CountingPanes {
         calls: AtomicUsize::new(0),
     };
-    let (rows, _) = read_bindings_with_ports(&root, Some(&panes), None).expect("bindings query");
+    let (rows, _) =
+        read_bindings_with_ports(&launch.root, Some(&panes), None).expect("bindings query");
     assert_eq!(rows.len(), 2);
     assert_eq!(panes.calls.load(Ordering::SeqCst), 1);
     assert!(
@@ -1488,40 +1352,19 @@ fn bindings_query_probes_presence_once_per_pane() {
 #[test]
 fn missing_incarnation_manifest_fails_presence_closed() {
     let (_scratch, _listener, environment) = setup();
-    let clock = FixedClock("00000000000000000100");
-    let tty = FakeTty::new();
-    wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &this_pane()))
-        .expect("claim succeeds");
-    let root = state_root(&environment).expect("state root");
-    let (address, _) = pane_address(&environment).expect("pane address");
-    let launch_id = &environment["WEZTERM_ATTENTION_LAUNCH_ID"];
+    let launch = ClaimedLaunch::new(&environment);
     let binding_id = "c".repeat(64);
-    let launch = launch_dir(&root, &address, launch_id);
-    atomic_replace(
-        &launch
-            .join("bindings")
-            .join(&binding_id)
-            .join("binding.json"),
-        &binding_record(&address, launch_id, &binding_id),
-    )
-    .expect("write binding");
-    atomic_replace(
-        &launch.join("current-binding.json"),
-        &json!({"kind":"current_binding","schema":3,"address":address,"launch_id":launch_id,"binding_id":binding_id}),
-    )
-    .expect("write pointer");
-    fs::remove_file(
-        root.join("v2/realms")
-            .join(&address.realm_id)
-            .join("incarnations")
-            .join(&address.incarnation_id)
-            .join("incarnation.json"),
-    )
-    .expect("remove incarnation manifest");
+    launch.write_binding(&binding_id);
+    launch
+        .write_current_binding(&binding_id)
+        .expect("write pointer");
+    fs::remove_file(incarnation_manifest(&launch.root, &launch.address))
+        .expect("remove incarnation manifest");
     let panes = CountingPanes {
         calls: AtomicUsize::new(0),
     };
-    let (rows, _) = read_bindings_with_ports(&root, Some(&panes), None).expect("bindings query");
+    let (rows, _) =
+        read_bindings_with_ports(&launch.root, Some(&panes), None).expect("bindings query");
     assert_eq!(rows[0].pane_presence, PanePresence::Unavailable);
     assert_eq!(rows[0].reader_confidence, ReaderConfidence::Unconfirmed);
     assert_eq!(panes.calls.load(Ordering::SeqCst), 0);
@@ -1659,6 +1502,21 @@ impl PaneLister for UnavailablePanes {
     }
 }
 
+fn read_json(path: &Path) -> Value {
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("parse JSON at {}: {error}", path.display()))
+}
+
+fn incarnation_manifest(root: &Path, address: &PaneAddress) -> PathBuf {
+    root.join("v2/realms")
+        .join(&address.realm_id)
+        .join("incarnations")
+        .join(&address.incarnation_id)
+        .join("incarnation.json")
+}
+
+#[track_caller]
 fn claim_file(environment: &BTreeMap<String, String>) -> PathBuf {
     let (address, _) = pane_address(environment).expect("pane address");
     pane_dir(&state_root(environment).expect("state root"), &address).join("claim.json")
@@ -1667,20 +1525,19 @@ fn claim_file(environment: &BTreeMap<String, String>) -> PathBuf {
 #[test]
 fn a_claim_from_a_terminal_other_than_the_pane_s_own_is_refused() {
     let (_scratch, _listener, environment) = setup();
-    let clock = FixedClock("00000000000000000100");
     let tty = FakeTty::new();
     let elsewhere = FakePanes(vec![PaneRow {
         pane_id: "42".into(),
         tty_name: Some("/dev/ttys001".into()),
     }]);
-    let error = wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &elsewhere))
+    let error = claim_launch(&environment, &ports(&INITIAL_CLOCK, &tty, &elsewhere))
         .expect_err("an inherited pane id must not claim from another terminal");
     assert_eq!(error.diagnostic.code, DiagnosticCode::UnsafeTty);
     let unlisted = FakePanes(vec![PaneRow {
         pane_id: "7".into(),
         tty_name: Some(tty.path.clone()),
     }]);
-    let error = wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &unlisted))
+    let error = claim_launch(&environment, &ports(&INITIAL_CLOCK, &tty, &unlisted))
         .expect_err("a pane its mux does not list must not be claimed");
     assert_eq!(error.diagnostic.code, DiagnosticCode::UnsafeTty);
     assert!(!claim_file(&environment).exists());
@@ -1690,19 +1547,17 @@ fn a_claim_from_a_terminal_other_than_the_pane_s_own_is_refused() {
 #[test]
 fn a_claim_takes_one_pane_listing() {
     let (_scratch, _listener, environment) = setup();
-    let clock = FixedClock("00000000000000000100");
     let tty = FakeTty::new();
     let panes = CountingPanes {
         calls: AtomicUsize::new(0),
     };
-    wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &panes))
+    claim_launch(&environment, &ports(&INITIAL_CLOCK, &tty, &panes))
         .expect("the pane's own terminal claims");
     assert_eq!(panes.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn without_a_listing_a_claim_inside_tmux_or_screen_is_refused_and_others_proceed() {
-    let clock = FixedClock("00000000000000000100");
     let tty = FakeTty::new();
     for (name, value, refused) in [
         ("TMUX", "/tmp/tmux-501/default,1,0", true),
@@ -1712,8 +1567,10 @@ fn without_a_listing_a_claim_inside_tmux_or_screen_is_refused_and_others_proceed
     ] {
         let (_scratch, _listener, mut environment) = setup();
         environment.insert(name.into(), value.into());
-        let result =
-            wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &UnavailablePanes));
+        let result = claim_launch(
+            &environment,
+            &ports(&INITIAL_CLOCK, &tty, &UnavailablePanes),
+        );
         if refused {
             assert_eq!(
                 result.expect_err("refused").diagnostic.code,
@@ -1731,32 +1588,13 @@ fn without_a_listing_a_claim_inside_tmux_or_screen_is_refused_and_others_proceed
 #[test]
 fn a_complete_realm_wide_answer_exits_zero_beside_its_diagnostics() {
     let (scratch, _listener, environment) = setup();
-    let clock = FixedClock("00000000000000000100");
-    let tty = FakeTty::new();
-    wezterm_attention::claim_launch(&environment, &ports(&clock, &tty, &this_pane()))
-        .expect("claim succeeds");
-    let root = state_root(&environment).expect("state root");
-    let (address, _) = pane_address(&environment).expect("pane address");
-    let launch_id = &environment["WEZTERM_ATTENTION_LAUNCH_ID"];
+    let launch = ClaimedLaunch::new(&environment);
     let binding_id = "c".repeat(64);
-    let launch = launch_dir(&root, &address, launch_id);
-    atomic_replace(
-        &launch
-            .join("bindings")
-            .join(&binding_id)
-            .join("binding.json"),
-        &binding_record(&address, launch_id, &binding_id),
-    )
-    .expect("write binding");
+    launch.write_binding(&binding_id);
     // A binding filed under another id is refused with a diagnostic.
-    atomic_replace(
-        &launch
-            .join("bindings")
-            .join("d".repeat(64))
-            .join("binding.json"),
-        &binding_record(&address, launch_id, &binding_id),
-    )
-    .expect("write path-mismatched binding");
+    launch
+        .write_binding_at(&"d".repeat(64), &binding_id)
+        .expect("write path-mismatched binding");
     let bin = scratch.path.join("bin");
     fs::create_dir(&bin).expect("create bin");
     trusted_scratch::write_script(
@@ -1790,26 +1628,12 @@ fn a_complete_realm_wide_answer_exits_zero_beside_its_diagnostics() {
 fn a_publication_cut_short_by_a_stalled_tty_is_closed_once_the_tty_drains() {
     let (_scratch, _listener, environment) = setup();
     let (address, _) = pane_address(&environment).expect("pane address");
-    let mut master = 0;
-    let mut slave = 0;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let (master, slave) = open_pty();
     let filled = fill_tty_output_queue(slave);
     let tty_path = tty_path_from_fd(slave).expect("tty path");
     let fingerprint =
         wezterm_attention::identity::tty_fingerprint(&tty_path).expect("tty fingerprint");
-    let data = publication_bytes(&address, Some("00000000-0000-4000-8000-000000000101"))
-        .expect("publication");
+    let data = publication_bytes(&address, Some(INITIAL_LAUNCH)).expect("publication");
     // Free less room than the publication needs, so it starts and stalls.
     let mut room = vec![0_u8; data.len() / 2];
     let freed = unsafe { libc::read(master, room.as_mut_ptr().cast(), room.len()) };
@@ -1975,18 +1799,17 @@ fn claim_during_publication(
         release: Mutex::new(release_rx),
     };
     let panes = this_pane();
-    let older = FixedClock("00000000000000000100");
     let newer = FixedClock("00000000000000000200");
     let mut newer_env = environment.clone();
     newer_env.insert("WEZTERM_ATTENTION_LAUNCH_ID".into(), NEWER_LAUNCH.into());
     let claimed = std::sync::atomic::AtomicBool::new(false);
     let waited = thread::scope(|scope| {
-        let publisher = scope.spawn(|| publish(&ports(&older, &tty, &panes)));
+        let publisher = scope.spawn(|| publish(&ports(&INITIAL_CLOCK, &tty, &panes)));
         entered
             .recv_timeout(Duration::from_secs(5))
             .expect("the publication reached the terminal");
         let competitor = scope.spawn(|| {
-            let result = wezterm_attention::claim_launch(&newer_env, &ports(&newer, &tty, &panes));
+            let result = claim_launch(&newer_env, &ports(&newer, &tty, &panes));
             claimed.store(true, Ordering::SeqCst);
             result
         });
@@ -2013,7 +1836,7 @@ fn claim_during_publication(
 fn terminal_launch(environment: &BTreeMap<String, String>, writes: &[Vec<u8>]) -> Option<String> {
     let (address, _) = pane_address(environment).expect("address");
     writes.iter().rev().find_map(|write| {
-        ["00000000-0000-4000-8000-000000000101", NEWER_LAUNCH]
+        [INITIAL_LAUNCH, NEWER_LAUNCH]
             .into_iter()
             .find(|launch| {
                 *write == publication_bytes(&address, Some(launch)).expect("publication")
@@ -2030,7 +1853,7 @@ fn every_publisher_holds_the_claim_until_its_terminal_write_lands() {
             "a claim's own publication",
             false,
             Box::new(|environment, ports| {
-                wezterm_attention::claim_launch(environment, ports).expect("older claim");
+                claim_launch(environment, ports).expect("older claim");
             }),
         ),
         (
@@ -2044,13 +1867,7 @@ fn every_publisher_holds_the_claim_until_its_terminal_write_lands() {
             "a reattached mux's publication",
             true,
             Box::new(|environment, ports| {
-                let report = wezterm_attention::publish_realm(
-                    &environment["WEZTERM_UNIX_SOCKET"],
-                    None,
-                    environment,
-                    ports,
-                )
-                .expect("publication");
+                let report = publish_socket(environment, None, ports).expect("publication");
                 assert_eq!(report.published, 1, "{report:?}");
             }),
         ),
@@ -2059,11 +1876,8 @@ fn every_publisher_holds_the_claim_until_its_terminal_write_lands() {
         let (_scratch, _listener, environment) = setup();
         if claim_first {
             let tty = FakeTty::new();
-            wezterm_attention::claim_launch(
-                &environment,
-                &ports(&FixedClock("00000000000000000050"), &tty, &this_pane()),
-            )
-            .expect("older claim");
+            claim_own_pane(&environment, &FixedClock("00000000000000000050"), &tty)
+                .expect("older claim");
         }
         let (waited, writes) =
             claim_during_publication(&environment, |ports| publish(&environment, ports));
@@ -2116,11 +1930,8 @@ fn a_publication_that_found_no_claim_never_outlasts_a_new_one() {
     );
     let (_scratch, _listener, environment) = setup();
     let tty = FakeTty::new();
-    wezterm_attention::publish_current(
-        &environment,
-        &ports(&FixedClock("00000000000000000100"), &tty, &this_pane()),
-    )
-    .expect("publication");
+    wezterm_attention::publish_current(&environment, &ports(&INITIAL_CLOCK, &tty, &this_pane()))
+        .expect("publication");
     let (address, _) = pane_address(&environment).expect("address");
     assert!(
         !pane_dir(&state_root(&environment).expect("state root"), &address).exists(),

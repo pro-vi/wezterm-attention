@@ -1,5 +1,7 @@
 # Instructions for agents working in this repository
 
+[E2E map](docs/e2e-map.md)
+
 ## Releasing
 
 Cut a release only when the maintainer asks for one. This repository has no CI,

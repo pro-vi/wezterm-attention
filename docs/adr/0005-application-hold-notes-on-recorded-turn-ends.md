@@ -171,7 +171,7 @@ Revisit if transport overhead regularly exhausts the outer allowance, native tas
 - `src/providers.rs`: `parse_provider_event`, `listed_task_ids`, `reply_content`, `parse_run_observation`.
 - `src/lifecycle.rs`: `resolve_launch`, `apply_activity`, `plan_activity`, `append_observation`, `apply_observed_outputs`.
 - `src/consumer.rs`: `HookDelivery`, `delivery_bytes`, `dispatch`.
-- `src/observations.rs`: `LifecycleObservation`, `storage_key_parts`, `semantic`.
+- `src/observations.rs`: `LifecycleObservation`, `storage_key_parts`, `same_event`.
 - [Consumer guide](../consumer-guide.md): turn-end kinds and transient delivery.
 - [Record contract](../record-contract.md): ordering, child presence and trust boundary.
 - [ADR 0002](0002-subagent-counted-until-it-ends.md): child reconciliation remains independent.

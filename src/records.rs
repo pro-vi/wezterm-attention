@@ -138,21 +138,11 @@ impl RecordIdentity {
     pub fn from_state_path(root: &Path, path: &Path, kind: &str) -> Result<Self> {
         let parts: Vec<_> = path
             .strip_prefix(root)
-            .map_err(|_| {
-                AttentionError::new(
-                    DiagnosticCode::RecordInvalid,
-                    "state path is outside its root",
-                )
-            })?
+            .map_err(|_| AttentionError::invalid_record("state path is outside its root"))?
             .iter()
             .map(|part| part.to_str())
             .collect();
-        let invalid = || {
-            AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                "state record path has the wrong shape",
-            )
-        };
+        let invalid = || AttentionError::invalid_record("state record path has the wrong shape");
         if parts.first() == Some(&Some("v2")) && parts.get(1) == Some(&Some("sessions")) {
             // The index names each entry by what it holds, which the reader
             // checks; the path fixes no field of the record.
@@ -202,10 +192,9 @@ impl RecordIdentity {
     /// or names more, places nothing.
     pub fn path(&self, root: &Path, kind: &str) -> Result<PathBuf> {
         let unplaced = || {
-            AttentionError::new(
-                DiagnosticCode::RecordInvalid,
-                format!("a {kind} record has no place for this identity"),
-            )
+            AttentionError::invalid_record(format!(
+                "a {kind} record has no place for this identity"
+            ))
         };
         if let Some((_, name, depth, field)) = keyed_record(kind) {
             let key = self
@@ -282,8 +271,7 @@ impl RecordIdentity {
         if self.matches(record) {
             Ok(())
         } else {
-            Err(AttentionError::new(
-                DiagnosticCode::RecordInvalid,
+            Err(AttentionError::invalid_record(
                 "state record identity does not match its path",
             ))
         }
@@ -583,10 +571,9 @@ fn state_root_and_variable(env: &BTreeMap<String, String>) -> Result<(PathBuf, &
         .find(|name| env.get(*name).is_some_and(|value| !value.is_empty()))
         && env[name] == NOT_UTF8
     {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            format!("{name} is not UTF-8"),
-        ));
+        return Err(AttentionError::invalid_record(format!(
+            "{name} is not UTF-8"
+        )));
     }
     if let Some(path) = env
         .get("WEZTERM_ATTENTION_DIR")
@@ -605,7 +592,7 @@ fn state_root_and_variable(env: &BTreeMap<String, String>) -> Result<(PathBuf, &
     }
     let home = env
         .get("HOME")
-        .ok_or_else(|| AttentionError::new(DiagnosticCode::RecordInvalid, "HOME is missing"))?;
+        .ok_or_else(|| AttentionError::invalid_record("HOME is missing"))?;
     Ok((
         absolute_path(home, "HOME")?.join(".local/state/wezterm-attention"),
         "HOME",
@@ -638,10 +625,9 @@ fn absolute_path(value: &str, name: &str) -> Result<PathBuf> {
         || !free_of_control(value)
         || !Path::new(value).is_absolute()
     {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            format!("{name} must be an absolute safe path"),
-        ));
+        return Err(AttentionError::invalid_record(format!(
+            "{name} must be an absolute safe path"
+        )));
     }
     Ok(PathBuf::from(value))
 }
@@ -784,8 +770,7 @@ pub fn session_entry_path(
 
 /// A binding record's session index entry and where it goes.
 pub fn binding_session_entry(root: &Path, binding: &Value) -> Result<(PathBuf, Value)> {
-    let invalid =
-        || AttentionError::new(DiagnosticCode::RecordInvalid, "binding record is invalid");
+    let invalid = || AttentionError::invalid_record("binding record is invalid");
     let text = |field: &str| {
         binding
             .get(field)
@@ -937,8 +922,7 @@ pub(crate) fn binding_ended(root: &Path, binding: &Value, identity: &RecordIdent
 pub fn mkdir_private(path: &Path) -> Result<()> {
     // The chmod below would otherwise replace a file's mode with 0700.
     if fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir()) {
-        return Err(AttentionError::new(
-            DiagnosticCode::StatePermissions,
+        return Err(AttentionError::state_permissions(
             "state path is not a directory",
         ));
     }
@@ -947,10 +931,7 @@ pub fn mkdir_private(path: &Path) -> Result<()> {
     while !cursor.exists() {
         missing.push(cursor.to_path_buf());
         cursor = cursor.parent().ok_or_else(|| {
-            AttentionError::new(
-                DiagnosticCode::StatePermissions,
-                "state path has no existing ancestor",
-            )
+            AttentionError::state_permissions("state path has no existing ancestor")
         })?;
     }
     for directory in missing.iter().rev() {
@@ -962,24 +943,17 @@ pub fn mkdir_private(path: &Path) -> Result<()> {
             Err(error)
                 if error.kind() == std::io::ErrorKind::AlreadyExists && directory.is_dir() => {}
             Err(_) => {
-                return Err(AttentionError::new(
-                    DiagnosticCode::StatePermissions,
+                return Err(AttentionError::state_permissions(
                     "state directory could not be created",
                 ));
             }
         }
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).map_err(|_| {
-            AttentionError::new(
-                DiagnosticCode::StatePermissions,
-                "state directory permissions could not be set",
-            )
+            AttentionError::state_permissions("state directory permissions could not be set")
         })?;
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::StatePermissions,
-            "state directory permissions could not be set",
-        )
+        AttentionError::state_permissions("state directory permissions could not be set")
     })
 }
 
@@ -1010,12 +984,8 @@ fn sync_parent_directory_with(
     let Ok(directory) = File::open(parent) else {
         return Ok(());
     };
-    sync(&directory).map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::StatePermissions,
-            "state directory could not be made durable",
-        )
-    })
+    sync(&directory)
+        .map_err(|_| AttentionError::state_permissions("state directory could not be made durable"))
 }
 
 fn sync_parent_directory(parent: &Path) -> Result<()> {
@@ -1188,8 +1158,7 @@ impl RecordReader for FileRecords {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
             Err(_) => {
-                return Err(AttentionError::new(
-                    DiagnosticCode::ProbeUnavailable,
+                return Err(AttentionError::probe_unavailable(
                     "record directory could not be enumerated",
                 ));
             }
@@ -1197,23 +1166,16 @@ impl RecordReader for FileRecords {
         let mut paths = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|_| {
-                AttentionError::new(
-                    DiagnosticCode::ProbeUnavailable,
-                    "record directory entry is unavailable",
-                )
+                AttentionError::probe_unavailable("record directory entry is unavailable")
             })?;
             if entry.path().extension().and_then(|v| v.to_str()) != Some("json") {
                 continue;
             }
             let kind = entry.file_type().map_err(|_| {
-                AttentionError::new(
-                    DiagnosticCode::ProbeUnavailable,
-                    "record entry type is unavailable",
-                )
+                AttentionError::probe_unavailable("record entry type is unavailable")
             })?;
             if kind.is_symlink() {
-                return Err(AttentionError::new(
-                    DiagnosticCode::RecordInvalid,
+                return Err(AttentionError::invalid_record(
                     "record collection contains a symlink",
                 ));
             }
@@ -1233,8 +1195,7 @@ pub fn read_record_typed(
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return RecordRead::Missing,
         Err(_) => {
-            return RecordRead::Unavailable(AttentionError::new(
-                DiagnosticCode::ProbeUnavailable,
+            return RecordRead::Unavailable(AttentionError::probe_unavailable(
                 "state record could not be read",
             ));
         }
@@ -1245,8 +1206,7 @@ pub fn read_record_typed(
     };
     let maximum = read_bound(protocol, expected_kind);
     let Ok(bytes) = read_bounded(file, maximum) else {
-        return RecordRead::Unavailable(AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
+        return RecordRead::Unavailable(AttentionError::probe_unavailable(
             "state record could not be read",
         ));
     };
@@ -1277,27 +1237,23 @@ fn decode_record(
     expected_identity: &RecordIdentity,
 ) -> Result<Value> {
     if bytes.len() > maximum {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "state record exceeds its bound",
         ));
     }
     if expected_kind.is_some_and(crate::protocol::is_lifecycle_snapshot_kind)
         && !crate::protocol::bounded_lifecycle_json(bytes)
     {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "lifecycle JSON nesting exceeds its bound",
         ));
     }
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| {
-        AttentionError::new(DiagnosticCode::RecordInvalid, "state record is invalid")
-    })?;
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| AttentionError::invalid_record("state record is invalid"))?;
     if let Some(kind) = expected_kind {
         validate_record(&value, Some(kind))?;
     } else if !value.is_object() {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "state value is not an object",
         ));
     }
@@ -1320,8 +1276,7 @@ fn read_bound(protocol: &Manifest, kind: Option<&str>) -> usize {
 pub(crate) fn within_read_bound(value: &Value) -> Result<()> {
     let kind = value.get("kind").and_then(Value::as_str);
     if canonical_json(value)?.len() > read_bound(manifest()?, kind) {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "state record is larger than its readers accept",
         ));
     }
@@ -1356,9 +1311,9 @@ impl PreparedRecordWrite {
 }
 
 fn atomic_replace_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        AttentionError::new(DiagnosticCode::StatePermissions, "state path has no parent")
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| AttentionError::state_permissions("state path has no parent"))?;
     mkdir_private(parent)?;
     let temporary = parent.join(format!(
         ".{}.{}",
@@ -1374,30 +1329,17 @@ fn atomic_replace_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
             .mode(0o600)
             .open(&temporary)
             .map_err(|_| {
-                AttentionError::new(
-                    DiagnosticCode::StatePermissions,
-                    "temporary state record could not be created",
-                )
+                AttentionError::state_permissions("temporary state record could not be created")
             })?;
         file.write_all(bytes)
             .and_then(|()| sync_via_fsync(&file))
             .map_err(|_| {
-                AttentionError::new(
-                    DiagnosticCode::StatePermissions,
-                    "state record could not be made durable",
-                )
+                AttentionError::state_permissions("state record could not be made durable")
             })?;
-        fs::rename(&temporary, path).map_err(|_| {
-            AttentionError::new(
-                DiagnosticCode::StatePermissions,
-                "state record could not be replaced",
-            )
-        })?;
+        fs::rename(&temporary, path)
+            .map_err(|_| AttentionError::state_permissions("state record could not be replaced"))?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| {
-            AttentionError::new(
-                DiagnosticCode::StatePermissions,
-                "state record permissions could not be set",
-            )
+            AttentionError::state_permissions("state record permissions could not be set")
         })?;
         sync_parent_directory(parent)?;
         Ok(())
@@ -1435,8 +1377,7 @@ pub fn remove_file_durable(path: &Path) -> Result<bool> {
             Ok(true)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(AttentionError::new(
-            DiagnosticCode::StatePermissions,
+        Err(_) => Err(AttentionError::state_permissions(
             "state record could not be removed",
         )),
     }
@@ -1479,10 +1420,7 @@ fn remove_path_durable(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
             fs::remove_dir_all(path).map_err(|_| {
-                AttentionError::new(
-                    DiagnosticCode::StatePermissions,
-                    "state directory could not be removed",
-                )
+                AttentionError::state_permissions("state directory could not be removed")
             })?;
             if let Some(parent) = path.parent() {
                 sync_parent_directory(parent)?;
@@ -1491,8 +1429,7 @@ fn remove_path_durable(path: &Path) -> Result<bool> {
         }
         Ok(_) => remove_file_durable(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(AttentionError::new(
-            DiagnosticCode::StatePermissions,
+        Err(_) => Err(AttentionError::state_permissions(
             "state path could not be inspected",
         )),
     }
@@ -1533,9 +1470,9 @@ impl Drop for HeldLock {
 
 /// Open the state lock at `path`, creating it, and its directory, private.
 pub(crate) fn open_state_lock(path: &Path) -> Result<File> {
-    let parent = path.parent().ok_or_else(|| {
-        AttentionError::new(DiagnosticCode::StatePermissions, "lock path has no parent")
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| AttentionError::state_permissions("lock path has no parent"))?;
     mkdir_private(parent)?;
     OpenOptions::new()
         .read(true)
@@ -1544,12 +1481,7 @@ pub(crate) fn open_state_lock(path: &Path) -> Result<File> {
         .truncate(false)
         .mode(0o600)
         .open(path)
-        .map_err(|_| {
-            AttentionError::new(
-                DiagnosticCode::StatePermissions,
-                "state lock could not be opened",
-            )
-        })
+        .map_err(|_| AttentionError::state_permissions("state lock could not be opened"))
 }
 
 fn acquire(path: &Path, timeout: Duration) -> Result<HeldLock> {
@@ -1561,18 +1493,14 @@ fn acquire(path: &Path, timeout: Duration) -> Result<HeldLock> {
             Err(std::fs::TryLockError::WouldBlock) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(AttentionError::new(
-                        DiagnosticCode::ProbeUnavailable,
-                        "state lock timed out",
-                    ));
+                    return Err(AttentionError::probe_unavailable("state lock timed out"));
                 }
                 // The last sleep ends at the deadline, not past it: the GUI
                 // waits on the plugin's commands.
                 thread::sleep(remaining.min(Duration::from_millis(10)));
             }
             Err(std::fs::TryLockError::Error(_)) => {
-                return Err(AttentionError::new(
-                    DiagnosticCode::ProbeUnavailable,
+                return Err(AttentionError::probe_unavailable(
                     "state lock is unavailable",
                 ));
             }
@@ -1963,11 +1891,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("attention-prepared-{}", uuid::Uuid::new_v4()));
         let path = root.join("lifecycle.json");
-        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/lifecycle/observations.json"
-        ))
-        .unwrap();
-        let mut value = fixtures["cases"][1]["value"].clone();
+        let mut value = crate::snapshot_fixtures::sample("tool_preflight").clone();
         let prepared = PreparedRecordWrite::new(path.clone(), &value).unwrap();
         assert!(!root.exists(), "preparation must not touch the filesystem");
         value["schema"] = serde_json::json!("invalid");
@@ -1976,7 +1900,7 @@ mod tests {
         prepared.apply().unwrap();
         let stored: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(stored, fixtures["cases"][1]["value"]);
+        assert_eq!(&stored, crate::snapshot_fixtures::sample("tool_preflight"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

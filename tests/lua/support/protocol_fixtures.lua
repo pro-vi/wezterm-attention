@@ -155,7 +155,21 @@ return function(protocol_api)
     return results
   end
 
+  local function lifecycle_cases(fixture)
+    fixture.by_id = {}
+    for _, case in ipairs(fixture.cases) do
+      for field, value in pairs(fixture.snapshot_fields) do
+        assert(case.value[field] == nil, "duplicate " .. field)
+        case.value[field] = deep_copy(value)
+      end
+      assert(not fixture.by_id[case.id], "duplicate " .. case.id)
+      fixture.by_id[case.id] = case.value
+    end
+    return fixture
+  end
+
   return {
+    lifecycle_cases = lifecycle_cases,
     fixture_set_path = fixture_set_path,
     fixture_remove_path = fixture_remove_path,
     fixture_case_value = fixture_case_value,

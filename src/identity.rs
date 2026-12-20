@@ -27,8 +27,7 @@ pub struct SocketMetadata {
 
 pub fn canonical_pane_id(value: &str) -> Result<String> {
     if !crate::protocol::canonical_decimal_text(value, manifest()?.limits.pane_id_max_digits) {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "WEZTERM_PANE is not canonical",
         ));
     }
@@ -53,22 +52,16 @@ pub fn marker_address(text: &str) -> Option<PaneAddress> {
 
 pub fn canonical_uuid(value: Option<&str>, name: &str) -> Result<String> {
     let Some(value) = value else {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            format!("{name} is not a UUID"),
-        ));
+        return Err(AttentionError::invalid_record(format!(
+            "{name} is not a UUID"
+        )));
     };
-    let parsed = Uuid::parse_str(value).map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            format!("{name} is not a UUID"),
-        )
-    })?;
+    let parsed = Uuid::parse_str(value)
+        .map_err(|_| AttentionError::invalid_record(format!("{name} is not a UUID")))?;
     if parsed.to_string() != value {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
-            format!("{name} is not canonical"),
-        ));
+        return Err(AttentionError::invalid_record(format!(
+            "{name} is not canonical"
+        )));
     }
     Ok(value.to_owned())
 }
@@ -91,23 +84,14 @@ pub(crate) fn effective_uid() -> libc::uid_t {
 
 pub fn socket_identity(socket_value: &str) -> Result<(String, String, SocketMetadata)> {
     if !Path::new(socket_value).is_absolute() {
-        return Err(AttentionError::new(
-            DiagnosticCode::RecordInvalid,
+        return Err(AttentionError::invalid_record(
             "WEZTERM_UNIX_SOCKET must be absolute",
         ));
     }
-    let canonical = fs::canonicalize(socket_value).map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
-            "mux socket identity could not be read",
-        )
-    })?;
-    let metadata = fs::metadata(&canonical).map_err(|_| {
-        AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
-            "mux socket identity could not be read",
-        )
-    })?;
+    let canonical = fs::canonicalize(socket_value)
+        .map_err(|_| AttentionError::probe_unavailable("mux socket identity could not be read"))?;
+    let metadata = fs::metadata(&canonical)
+        .map_err(|_| AttentionError::probe_unavailable("mux socket identity could not be read"))?;
     if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
         return Err(AttentionError::new(
             DiagnosticCode::RealmUnavailable,
@@ -223,8 +207,7 @@ pub fn monotonic_raw_ns() -> Result<u128> {
     // SAFETY: `value` is a live `timespec` for the call to write into.
     let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut value) };
     if result != 0 || value.tv_sec < 0 || value.tv_nsec < 0 {
-        return Err(AttentionError::new(
-            DiagnosticCode::ProbeUnavailable,
+        return Err(AttentionError::probe_unavailable(
             "monotonic clock is unavailable",
         ));
     }

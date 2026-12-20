@@ -2,8 +2,13 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Instant;
-use wezterm_attention::hold_check::{self, Request};
-use wezterm_attention::lifecycle::apply_provider_event_with_checks;
+use wezterm_attention::hold_check::{self, Registration, Request};
+use wezterm_attention::hook_content::HookContent;
+use wezterm_attention::lifecycle::{
+    HookOutcome, LifecycleResult, apply_provider_event_with_checks,
+    apply_provider_event_with_outcome,
+};
+use wezterm_attention::observations::TurnEndStatus;
 
 const HOLD_LINE: &str = "{\"hold\": true, \"answer\": \"waiting_on_own_work\"}\n";
 
@@ -12,33 +17,58 @@ const HOLD_LINE: &str = "{\"hold\": true, \"answer\": \"waiting_on_own_work\"}\n
 /// shell script has started, and then the check never runs.
 const CHECK_BUDGET: Duration = Duration::from_secs(30);
 
-fn wait_for_check_start(ready: &Path) {
-    let until = Instant::now() + CHECK_BUDGET;
-    while !ready.exists() {
-        assert!(Instant::now() < until, "check never began");
-        thread::sleep(Duration::from_millis(2));
+/// A real check that drains stdin, then waits while another writer runs.
+struct PausedCheck {
+    path: PathBuf,
+    ready: PathBuf,
+    released: PathBuf,
+}
+
+impl PausedCheck {
+    fn new(setup: &Setup, answer: &str) -> Self {
+        let ready = setup._scratch.0.join("ready");
+        let released = setup._scratch.0.join("released");
+        let path = executable(
+            setup,
+            &format!(
+                "/bin/cat >/dev/null\n: > '{}'\nwhile [ ! -f '{}' ]; do :; done\nprintf '%s' '{answer}'",
+                ready.display(),
+                released.display(),
+            ),
+        );
+        Self {
+            path,
+            ready,
+            released,
+        }
+    }
+
+    fn run_while(
+        &self,
+        update: impl FnOnce() + Send,
+        run_check: impl FnOnce() -> HookOutcome,
+    ) -> HookOutcome {
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let until = Instant::now() + CHECK_BUDGET;
+                while !self.ready.exists() {
+                    assert!(Instant::now() < until, "check never began");
+                    thread::sleep(Duration::from_millis(2));
+                }
+                update();
+                fs::write(&self.released, "").unwrap();
+            });
+            let outcome = run_check();
+            writer.join().unwrap();
+            outcome
+        })
     }
 }
 
-fn bind(setup: &Setup, provider: &str) {
-    setup.claim();
-    setup.apply(
-        &event(
-            provider,
-            if provider == "pi" {
-                "session_start"
-            } else {
-                "SessionStart"
-            },
-            "hold-session",
-            if provider == "pi" {
-                json!({"start_source":"startup"})
-            } else {
-                json!({"source":"startup"})
-            },
-        ),
-        "00000000000000000200",
-    );
+const SESSION: &str = "hold-session";
+
+fn bound(provider: &str) -> Setup {
+    Setup::started(provider, SESSION)
 }
 
 fn executable(setup: &Setup, body: &str) -> PathBuf {
@@ -48,40 +78,93 @@ fn executable(setup: &Setup, body: &str) -> PathBuf {
     path
 }
 
+fn answering_check(setup: &Setup, answer: &str) -> PathBuf {
+    executable(
+        setup,
+        &format!("/bin/cat >/dev/null\nprintf '%s' '{answer}'"),
+    )
+}
+
+fn capturing_check(setup: &Setup, captured: &Path, answer: &str) -> PathBuf {
+    executable(
+        setup,
+        &format!(
+            "/bin/cat > '{}'\nprintf '%s' '{answer}'",
+            captured.display()
+        ),
+    )
+}
+
 fn payload() -> Value {
-    json!({"hook_event_name":"Stop", "session_id":"hold-session",
+    json!({"hook_event_name":"Stop", "session_id":SESSION,
         "last_assistant_message":"SYNTHETIC-REPLY-ONLY",
         "background_tasks":[{"id":"job-1","type":"shell","status":"running","description":"SYNTHETIC-TASK-DESCRIPTION","extra":{"native":true}}]})
 }
 
-fn hook(
-    setup: &Setup,
-    payload: &Value,
-    check: &std::path::Path,
-    extra: &[&str],
-) -> std::process::Output {
+fn hold_hook(setup: &Setup, payload: &Value, check: &Path, extra: &[&str]) -> std::process::Output {
     let check = format!("jev={}", check.display());
-    let mut arguments = vec![
-        "hooks",
-        "event",
-        payload
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or("claude"),
-        payload["hook_event_name"].as_str().unwrap(),
-        "--debug",
-        "--hold-check",
-        &check,
-    ];
-    arguments.extend_from_slice(extra);
-    run_hook(setup, &arguments, payload)
+    let provider = payload
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("claude");
+    let name = payload["hook_event_name"].as_str().unwrap();
+    let mut flags = vec!["--debug", "--hold-check", &check];
+    flags.extend_from_slice(extra);
+    event_hook(setup, provider, name, &flags, payload)
+}
+
+#[track_caller]
+fn assert_hook_success(output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn records(setup: &Setup, provider: &str) -> (Value, Value) {
-    let dir = setup.binding_dir(provider, "hold-session");
+    let dir = setup.binding_dir(provider, SESSION);
     (
-        serde_json::from_slice(&fs::read(dir.join("activity.json")).unwrap()).unwrap(),
-        serde_json::from_slice(&fs::read(dir.join("lifecycle.json")).unwrap()).unwrap(),
+        read_json_file(dir.join("activity.json")),
+        read_json_file(dir.join("lifecycle.json")),
+    )
+}
+
+fn apply_event(
+    setup: &Setup,
+    provider: &str,
+    name: &str,
+    patch: Value,
+    order: &str,
+) -> LifecycleResult {
+    setup.apply(&event(provider, name, SESSION, patch), order)
+}
+
+fn apply_with_outcome(setup: &Setup, event: &ProviderEvent, order: &str) -> HookOutcome {
+    apply_provider_event_with_outcome(event, &setup.env, order, &setup.ports())
+}
+
+fn apply_stop_check(
+    setup: &Setup,
+    env: &BTreeMap<String, String>,
+    stop: &ProviderEvent,
+    payload: &Value,
+    registrations: &[Registration],
+    order: &str,
+) -> HookOutcome {
+    let reply = wezterm_attention::providers::reply_content(stop, payload, true);
+    apply_provider_event_with_checks(
+        stop,
+        env,
+        order,
+        &setup.ports(),
+        &Request {
+            registrations,
+            reply: &reply,
+            background_tasks: payload["background_tasks"].as_array().map(Vec::as_slice),
+            prompt: &HookContent::NotRequested,
+            budget: CHECK_BUDGET,
+        },
     )
 }
 
@@ -97,26 +180,14 @@ fn last_end(snapshot: &Value) -> &Value {
 
 #[test]
 fn always_hold_keeps_running_claude_stop_out_of_checkmark() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     let captured = setup._scratch.0.join("input.json");
-    let check = executable(
-        &setup,
-        &format!(
-            "/bin/cat > '{}'\nprintf '%s' '{}'",
-            captured.display(),
-            HOLD_LINE
-        ),
-    );
+    let check = capturing_check(&setup, &captured, HOLD_LINE);
     let input = payload();
-    let output = hook(&setup, &input, &check, &["--strict"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = hold_hook(&setup, &input, &check, &["--strict"]);
+    assert_hook_success(&output);
     assert!(output.stdout.is_empty());
-    let delivered: Value = serde_json::from_slice(&fs::read(captured).unwrap()).unwrap();
+    let delivered: Value = read_json_file(captured);
     assert_eq!(delivered["background_tasks"], input["background_tasks"]);
     assert_eq!(delivered["reply"]["text"], input["last_assistant_message"]);
     assert_eq!(delivered["phase"], "before_turn_end");
@@ -136,22 +207,15 @@ fn always_hold_keeps_running_claude_stop_out_of_checkmark() {
     assert_eq!(end["turn_end"]["status"], "recorded");
     assert_eq!(end["turn_end"]["held"], true);
     assert_eq!(end["turn_end"]["hold_checks"][0]["stage"], "completed");
-    let root = state_root(&setup.env).unwrap();
-    let (address, _) = pane_address(&setup.env).unwrap();
-    let ack = wezterm_attention::lifecycle::acknowledge_activity(
-        &root,
-        &address,
-        &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"],
-        activity["event_id"].as_str().unwrap(),
-        "00000000020000000000",
-    )
-    .unwrap();
-    assert_eq!(ack.disposition, "ignored");
+    assert_eq!(acknowledge(&setup, &activity["event_id"]), "ignored");
     let record_text = snapshot.to_string() + &activity.to_string();
     assert!(!record_text.contains("SYNTHETIC-REPLY-ONLY"));
     assert!(!record_text.contains("SYNTHETIC-TASK-DESCRIPTION"));
-    setup.apply(
-        &event("claude", "UserPromptSubmit", "hold-session", json!({})),
+    apply_event(
+        &setup,
+        "claude",
+        "UserPromptSubmit",
+        json!({}),
         "99999999999999999999",
     );
     let (activity, _) = records(&setup, "claude");
@@ -172,16 +236,12 @@ fn a_child_waiting_for_permission_keeps_the_hold_check_from_running() {
         ("SubagentStart", true, true),
     ] {
         let case = format!("{child_event} listed={listed}");
-        let setup = Setup::new();
-        bind(&setup, "claude");
+        let setup = bound("claude");
         let mut patch = json!({"agent_id":"child-a","agent_type":"Explore"});
         if child_event == "PermissionRequest" {
             patch["tool_name"] = json!("Bash");
         }
-        setup.apply(
-            &event("claude", child_event, "hold-session", patch),
-            "00000000000000000300",
-        );
+        apply_event(&setup, "claude", child_event, patch, "00000000000000000300");
         let mut input = payload();
         if listed {
             input["background_tasks"]
@@ -198,7 +258,7 @@ fn a_child_waiting_for_permission_keeps_the_hold_check_from_running() {
                 HOLD_LINE
             ),
         );
-        let output = hook(&setup, &input, &check, &["--strict"]);
+        let output = hold_hook(&setup, &input, &check, &["--strict"]);
         assert!(
             output.status.success(),
             "{case}: {}",
@@ -228,8 +288,7 @@ fn a_child_waiting_for_permission_keeps_the_hold_check_from_running() {
 
 #[test]
 fn timed_out_hold_check_records_unheld_stop() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     // A budget shorter than the default keeps the test short.
     let budget = Duration::from_millis(2000);
     let check = executable(
@@ -241,7 +300,7 @@ fn timed_out_hold_check_records_unheld_stop() {
         ),
     );
     let began = Instant::now();
-    let output = hook(
+    let output = hold_hook(
         &setup,
         &payload(),
         &check,
@@ -249,11 +308,7 @@ fn timed_out_hold_check_records_unheld_stop() {
     );
     let elapsed = began.elapsed();
     println!("disposable Stop hook elapsed_ms={}", elapsed.as_millis());
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_hook_success(&output);
     let (activity, snapshot) = records(&setup, "claude");
     assert_eq!(
         last_end(&snapshot)["turn_end"]["hold_checks"][0]["stage"],
@@ -273,14 +328,10 @@ fn timed_out_hold_check_records_unheld_stop() {
 
 #[test]
 fn next_unheld_stop_replaces_held_stop_and_delivers_exact_receipt() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
-    let hold = executable(
-        &setup,
-        &format!("/bin/cat >/dev/null\nprintf '%s' '{}'", HOLD_LINE),
-    );
+    let setup = bound("claude");
+    let hold = answering_check(&setup, HOLD_LINE);
     assert!(
-        hook(&setup, &payload(), &hold, &["--strict"])
+        hold_hook(&setup, &payload(), &hold, &["--strict"])
             .status
             .success()
     );
@@ -289,7 +340,7 @@ fn next_unheld_stop_replaces_held_stop_and_delivers_exact_receipt() {
     let consumer = executable(&setup, &format!("/bin/cat > '{}'", sink.display()));
     let mut finished = payload();
     finished["background_tasks"] = json!([]);
-    let output = hook(
+    let output = hold_hook(
         &setup,
         &finished,
         &no_hold,
@@ -301,15 +352,11 @@ fn next_unheld_stop_replaces_held_stop_and_delivers_exact_receipt() {
             "10000",
         ],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_hook_success(&output);
     let (activity, snapshot) = records(&setup, "claude");
     assert!(activity.get("hold_notes").is_none());
     let end = last_end(&snapshot);
-    let delivery: Value = serde_json::from_slice(&fs::read(sink).unwrap()).unwrap();
+    let delivery: Value = read_json_file(sink);
     assert_eq!(delivery["observation_id"], end["observation_id"]);
     assert_eq!(delivery["turn_end"], end["turn_end"]);
     assert_eq!(delivery["turn_end"]["held"], false);
@@ -333,83 +380,55 @@ fn newer_prompt_supersedes_stop_while_already_thinking() {
 }
 
 fn assert_newer_prompt_supersedes_stop(already_thinking: bool) {
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     if already_thinking {
-        let prompt = event("claude", "UserPromptSubmit", "hold-session", json!({}));
+        let prompt = event("claude", "UserPromptSubmit", SESSION, json!({}));
         setup.apply(&prompt, "00000000000000000300");
     }
-    let ready = setup._scratch.0.join("ready");
-    let released = setup._scratch.0.join("released");
-    let check = executable(
-        &setup,
-        &format!(
-            "/bin/cat >/dev/null\n: > '{}'\nwhile [ ! -f '{}' ]; do :; done\nprintf '%s' '{}'",
-            ready.display(),
-            released.display(),
-            HOLD_LINE
-        ),
-    );
+    let check = PausedCheck::new(&setup, HOLD_LINE);
     let registrations =
-        hold_check::validate_registrations(&[format!("jev={}", check.display())]).unwrap();
+        hold_check::validate_registrations(&[format!("jev={}", check.path.display())]).unwrap();
     let payload = payload();
     let stop = parse_provider_event("claude", "Stop", &payload, &setup.env);
-    let reply = wezterm_attention::providers::reply_content(&stop, &payload, true);
-    thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            wait_for_check_start(&ready);
-            let prompt = event("claude", "UserPromptSubmit", "hold-session", json!({}));
+
+    let outcome = check.run_while(
+        || {
+            let prompt = event("claude", "UserPromptSubmit", SESSION, json!({}));
             let result = setup.apply(&prompt, "00000000000000000500");
             assert_ne!(result.disposition, "ignored");
-            fs::write(&released, "").unwrap();
-        });
-        let outcome = apply_provider_event_with_checks(
-            &stop,
-            &setup.env,
-            "00000000000000000400",
-            &setup.ports(),
-            &Request {
-                registrations: &registrations,
-                reply: &reply,
-                background_tasks: payload["background_tasks"].as_array().map(Vec::as_slice),
-                prompt: &wezterm_attention::hook_content::HookContent::NotRequested,
-                budget: CHECK_BUDGET,
-            },
-        );
-        writer.join().unwrap();
-        assert_eq!(outcome.result.as_ref().unwrap().disposition, "ignored");
-        assert_eq!(
-            outcome.turn_end.as_ref().unwrap().status,
-            wezterm_attention::observations::TurnEndStatus::Superseded
-        );
-        assert_eq!(outcome.turn_end.as_ref().unwrap().held, Some(false));
-    });
+        },
+        || {
+            apply_stop_check(
+                &setup,
+                &setup.env,
+                &stop,
+                &payload,
+                &registrations,
+                "00000000000000000400",
+            )
+        },
+    );
+    assert_eq!(outcome.result.as_ref().unwrap().disposition, "ignored");
+    assert_eq!(
+        outcome.turn_end.as_ref().unwrap().status,
+        TurnEndStatus::Superseded
+    );
+    assert_eq!(outcome.turn_end.as_ref().unwrap().held, Some(false));
+
     assert_eq!(records(&setup, "claude").0["type"], "thinking");
 }
 
 #[test]
 fn binding_rotation_during_hold_check_cannot_follow_new_occupant() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
-    let ready = setup._scratch.0.join("ready");
-    let released = setup._scratch.0.join("released");
-    let check = executable(
-        &setup,
-        &format!(
-            "/bin/cat >/dev/null\n: > '{}'\nwhile [ ! -f '{}' ]; do :; done\nprintf '%s' '{}'",
-            ready.display(),
-            released.display(),
-            HOLD_LINE
-        ),
-    );
+    let setup = bound("claude");
+    let check = PausedCheck::new(&setup, HOLD_LINE);
     let registrations =
-        hold_check::validate_registrations(&[format!("jev={}", check.display())]).unwrap();
+        hold_check::validate_registrations(&[format!("jev={}", check.path.display())]).unwrap();
     let payload = payload();
     let stop = parse_provider_event("claude", "Stop", &payload, &setup.env);
-    let reply = wezterm_attention::providers::reply_content(&stop, &payload, true);
-    thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            wait_for_check_start(&ready);
+
+    let outcome = check.run_while(
+        || {
             let changed = setup.apply(
                 &event(
                     "claude",
@@ -420,30 +439,26 @@ fn binding_rotation_during_hold_check_cannot_follow_new_occupant() {
                 "00000000000000000500",
             );
             assert_eq!(changed.disposition, "replaced");
-            fs::write(&released, "").unwrap();
-        });
-        let outcome = apply_provider_event_with_checks(
-            &stop,
-            &setup.env,
-            "00000000000000000400",
-            &setup.ports(),
-            &Request {
-                registrations: &registrations,
-                reply: &reply,
-                background_tasks: payload["background_tasks"].as_array().map(Vec::as_slice),
-                prompt: &wezterm_attention::hook_content::HookContent::NotRequested,
-                budget: CHECK_BUDGET,
-            },
-        );
-        writer.join().unwrap();
-        assert!(outcome.admission.is_none());
-        assert!(outcome.turn_end.is_none());
-        assert!(
-            outcome.hold_checks[0].note.is_some(),
-            "{:?}",
-            outcome.hold_checks
-        );
-    });
+        },
+        || {
+            apply_stop_check(
+                &setup,
+                &setup.env,
+                &stop,
+                &payload,
+                &registrations,
+                "00000000000000000400",
+            )
+        },
+    );
+    assert!(outcome.admission.is_none());
+    assert!(outcome.turn_end.is_none());
+    assert!(
+        outcome.hold_checks[0].note.is_some(),
+        "{:?}",
+        outcome.hold_checks
+    );
+
     assert!(
         !setup
             .binding_dir("claude", "replacement")
@@ -452,7 +467,7 @@ fn binding_rotation_during_hold_check_cannot_follow_new_occupant() {
     );
     assert!(
         !setup
-            .binding_dir("claude", "hold-session")
+            .binding_dir("claude", SESSION)
             .join("lifecycle.json")
             .exists()
     );
@@ -469,76 +484,51 @@ fn inherited_host_changed_during_hold_check_writes_no_turn_end() {
             ControllingTerminal::Device(PANE_TTY_DEVICE + 1),
         )),
     ] {
-        let setup = Setup::new();
-        bind(&setup, "claude");
-        let mut env = setup.env.clone();
-        env.insert("WEZTERM_ATTENTION_HOST_PID".into(), AGENT_PID.to_string());
-        let ready = setup._scratch.0.join("ready");
-        let released = setup._scratch.0.join("released");
-        let check = executable(
-            &setup,
-            &format!(
-                "/bin/cat >/dev/null\n: > '{}'\nwhile [ ! -f '{}' ]; do :; done\nprintf '%s' '{}'",
-                ready.display(),
-                released.display(),
-                HOLD_LINE
-            ),
-        );
+        let setup = bound("claude");
+        let env = setup.naming(AGENT_PID);
+        let check = PausedCheck::new(&setup, HOLD_LINE);
         let registrations =
-            hold_check::validate_registrations(&[format!("jev={}", check.display())]).unwrap();
+            hold_check::validate_registrations(&[format!("jev={}", check.path.display())]).unwrap();
         let payload = payload();
         let stop = parse_provider_event("claude", "Stop", &payload, &env);
-        let reply = wezterm_attention::providers::reply_content(&stop, &payload, true);
+
         let before = super::self_claim::records(&setup);
-        thread::scope(|scope| {
-            let change = scope.spawn(|| {
-                wait_for_check_start(&ready);
+        let outcome = check.run_while(
+            || {
                 setup.processes.set(AGENT_PID, state);
-                fs::write(&released, "").unwrap();
-            });
-            let outcome = apply_provider_event_with_checks(
-                &stop,
-                &env,
-                "00000000000000000400",
-                &setup.ports(),
-                &Request {
-                    registrations: &registrations,
-                    reply: &reply,
-                    background_tasks: payload["background_tasks"].as_array().map(Vec::as_slice),
-                    prompt: &wezterm_attention::hook_content::HookContent::NotRequested,
-                    budget: CHECK_BUDGET,
-                },
-            );
-            change.join().unwrap();
-            assert!(
-                outcome.hold_checks[0].note.is_some(),
-                "{:?}",
-                outcome.hold_checks
-            );
-            assert_eq!(outcome.result.as_ref().unwrap().disposition, "ignored");
-            assert!(outcome.admission.is_none());
-            assert!(outcome.turn_end.is_none());
-        });
+            },
+            || {
+                apply_stop_check(
+                    &setup,
+                    &env,
+                    &stop,
+                    &payload,
+                    &registrations,
+                    "00000000000000000400",
+                )
+            },
+        );
+        assert!(
+            outcome.hold_checks[0].note.is_some(),
+            "{:?}",
+            outcome.hold_checks
+        );
+        assert_eq!(outcome.result.as_ref().unwrap().disposition, "ignored");
+        assert!(outcome.admission.is_none());
+        assert!(outcome.turn_end.is_none());
+
         assert_eq!(super::self_claim::records(&setup), before);
     }
 }
 
 #[test]
 fn running_task_gate_does_not_require_reconciliation_ids() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
-    let check = executable(
-        &setup,
-        &format!("/bin/cat >/dev/null\nprintf '%s' '{}'", HOLD_LINE),
-    );
+    let setup = bound("claude");
+    let check = answering_check(&setup, HOLD_LINE);
     let mut input = payload();
     input["background_tasks"] = json!([{"type":"future_task","status":"running"}]);
-    let output = hook(&setup, &input, &check, &["--strict"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output = hold_hook(&setup, &input, &check, &["--strict"]);
+    assert_hook_success(&output);
     assert_eq!(
         records(&setup, "claude").0["hold_notes"]["jev"]["hold"],
         true
@@ -553,8 +543,7 @@ fn hold_check_bypasses_adjacent_events_and_unavailable_reply() {
         (json!({"id":"job"}), json!("text"), "not_applicable"),
         (json!([{"id":"job"}]), Value::Null, "reply_unavailable"),
     ] {
-        let setup = Setup::new();
-        bind(&setup, "claude");
+        let setup = bound("claude");
         let ran = setup._scratch.0.join("ran");
         let check = executable(
             &setup,
@@ -567,7 +556,7 @@ fn hold_check_bypasses_adjacent_events_and_unavailable_reply() {
         let mut input = payload();
         input["background_tasks"] = tasks;
         input["last_assistant_message"] = reply;
-        let output = hook(&setup, &input, &check, &[]);
+        let output = hold_hook(&setup, &input, &check, &[]);
         let report: Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(
             report["result"]["hold_checks"][0]["stage"],
@@ -577,8 +566,7 @@ fn hold_check_bypasses_adjacent_events_and_unavailable_reply() {
         assert!(!ran.exists());
         assert!(records(&setup, "claude").0.get("hold_notes").is_none());
     }
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     let check = executable(&setup, "exit 99");
     for (provider, native, extra) in [
         ("claude", "PreToolUse", json!({"tool_name":"Bash"})),
@@ -595,7 +583,7 @@ fn hold_check_bypasses_adjacent_events_and_unavailable_reply() {
         for (k, v) in extra.as_object().unwrap() {
             input[k] = v.clone();
         }
-        let output = hook(&setup, &input, &check, &[]);
+        let output = hold_hook(&setup, &input, &check, &[]);
         let report: Value = serde_json::from_slice(&output.stderr).unwrap();
         assert_eq!(
             report["result"]["hold_checks"][0]["stage"],
@@ -606,21 +594,10 @@ fn hold_check_bypasses_adjacent_events_and_unavailable_reply() {
 
 #[test]
 fn native_stop_replay_ignores_execution_audit() {
-    let setup = Setup::new();
-    bind(&setup, "codex");
-    let stop = event("codex", "Stop", "hold-session", json!({"turn_id":"turn-1"}));
-    let first = wezterm_attention::lifecycle::apply_provider_event_with_outcome(
-        &stop,
-        &setup.env,
-        "00000000000000000300",
-        &setup.ports(),
-    );
-    let second = wezterm_attention::lifecycle::apply_provider_event_with_outcome(
-        &stop,
-        &setup.env,
-        "00000000000000000400",
-        &setup.ports(),
-    );
+    let setup = bound("codex");
+    let stop = event("codex", "Stop", SESSION, json!({"turn_id":"turn-1"}));
+    let first = apply_with_outcome(&setup, &stop, "00000000000000000300");
+    let second = apply_with_outcome(&setup, &stop, "00000000000000000400");
     assert_eq!(first.observation_id, second.observation_id);
     assert_eq!(first.turn_end, second.turn_end);
     assert_eq!(
@@ -635,14 +612,10 @@ fn native_stop_replay_ignores_execution_audit() {
         1
     );
 
-    let setup = Setup::new();
-    bind(&setup, "claude");
-    let check = executable(
-        &setup,
-        &format!("/bin/cat >/dev/null\nprintf '%s' '{}'", HOLD_LINE),
-    );
+    let setup = bound("claude");
+    let check = answering_check(&setup, HOLD_LINE);
     assert!(
-        hook(&setup, &payload(), &check, &["--strict"])
+        hold_hook(&setup, &payload(), &check, &["--strict"])
             .status
             .success()
     );
@@ -675,15 +648,9 @@ fn existing_provider_turn_end_kinds_have_unheld_receipts() {
         ("codex", "Interrupt", json!({})),
         ("pi", "agent_settled", json!({})),
     ] {
-        let setup = Setup::new();
-        bind(&setup, provider);
-        let callback = event(provider, native, "hold-session", extra);
-        let result = wezterm_attention::lifecycle::apply_provider_event_with_outcome(
-            &callback,
-            &setup.env,
-            "00000000000000000300",
-            &setup.ports(),
-        );
+        let setup = bound(provider);
+        let callback = event(provider, native, SESSION, extra);
+        let result = apply_with_outcome(&setup, &callback, "00000000000000000300");
         assert_eq!(
             result.turn_end.as_ref().unwrap().held,
             Some(false),
@@ -691,74 +658,77 @@ fn existing_provider_turn_end_kinds_have_unheld_receipts() {
         );
         assert_eq!(
             result.turn_end.as_ref().unwrap().status,
-            wezterm_attention::observations::TurnEndStatus::Recorded
+            TurnEndStatus::Recorded
         );
     }
-    let setup = Setup::new();
-    bind(&setup, "pi");
+    let setup = bound("pi");
     let failed = event(
         "pi",
         "message_end",
-        "hold-session",
+        SESSION,
         json!({"role":"assistant","stop_reason":"error"}),
     );
     assert!(
-        wezterm_attention::lifecycle::apply_provider_event_with_outcome(
-            &failed,
-            &setup.env,
-            "00000000000000000300",
-            &setup.ports()
-        )
-        .turn_end
-        .is_none()
+        apply_with_outcome(&setup, &failed, "00000000000000000300")
+            .turn_end
+            .is_none()
     );
 }
 
 #[test]
 fn older_interrupt_is_superseded_by_a_newer_prompt() {
-    let setup = Setup::new();
-    bind(&setup, "codex");
-    setup.apply(
-        &event("codex", "UserPromptSubmit", "hold-session", json!({})),
+    let setup = bound("codex");
+    apply_event(
+        &setup,
+        "codex",
+        "UserPromptSubmit",
+        json!({}),
         "00000000000000000500",
     );
-    let interrupt = event("codex", "Interrupt", "hold-session", json!({}));
-    let outcome = wezterm_attention::lifecycle::apply_provider_event_with_outcome(
-        &interrupt,
-        &setup.env,
-        "00000000000000000400",
-        &setup.ports(),
-    );
+    let interrupt = event("codex", "Interrupt", SESSION, json!({}));
+    let outcome = apply_with_outcome(&setup, &interrupt, "00000000000000000400");
     assert_eq!(
         outcome.turn_end.as_ref().unwrap().status,
-        wezterm_attention::observations::TurnEndStatus::Superseded
+        TurnEndStatus::Superseded
     );
     assert_eq!(records(&setup, "codex").0["type"], "thinking");
 }
 
 #[test]
 fn failed_checks_never_attach_notes() {
-    for body in [
-        format!("/bin/cat >/dev/null\nprintf '%s' '{}'\nexit 7",HOLD_LINE),
-        "/bin/cat >/dev/null\nprintf '%s' '{\"hold\":true,\"answer\":\"a\",\"actor\":{\"kind\":\"lead\"}}'".to_owned(),
-        "/bin/cat >/dev/null\nprintf '%s' '{\"hold\":true,\"answer\":\"a\",\"hold\":true}'".to_owned(),
-        "/bin/cat >/dev/null\nprintf '%s' '{} {}'".to_owned(),
+    for (case, answer, exit) in [
+        ("failed process", HOLD_LINE, 7),
+        (
+            "unknown field",
+            r#"{"hold":true,"answer":"a","actor":{"kind":"lead"}}"#,
+            0,
+        ),
+        (
+            "duplicate field",
+            r#"{"hold":true,"answer":"a","hold":true}"#,
+            0,
+        ),
+        ("trailing JSON", "{} {}", 0),
     ] {
-        let setup=Setup::new();bind(&setup,"claude");
-        let check=executable(&setup,&body);
-        let output=hook(&setup,&payload(),&check,&["--strict"]);
-        assert_eq!(output.status.code(),Some(1));
-        let (activity,snapshot)=records(&setup,"claude");
-        assert!(activity.get("hold_notes").is_none());
-        assert_eq!(last_end(&snapshot)["turn_end"]["held"],false);
-        assert_eq!(last_end(&snapshot)["turn_end"]["status"],"recorded");
+        let setup = bound("claude");
+        let mut body = format!("/bin/cat >/dev/null\nprintf '%s' '{answer}'");
+        if exit != 0 {
+            body.push_str(&format!("\nexit {exit}"));
+        }
+        let check = executable(&setup, &body);
+        let output = hold_hook(&setup, &payload(), &check, &["--strict"]);
+        assert_eq!(output.status.code(), Some(1), "{case}");
+        let (activity, snapshot) = records(&setup, "claude");
+        let end = &last_end(&snapshot)["turn_end"];
+        assert!(activity.get("hold_notes").is_none(), "{case}");
+        assert_eq!(end["held"], false, "{case}");
+        assert_eq!(end["status"], "recorded", "{case}");
     }
 }
 
 #[test]
 fn hold_audit_reservation_preserves_large_native_observation() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     let payload = payload();
     let mut stop = parse_provider_event("claude", "Stop", &payload, &setup.env);
     let observation = stop.observation.as_mut().unwrap();
@@ -776,19 +746,14 @@ fn hold_audit_reservation_preserves_large_native_observation() {
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let reply = wezterm_attention::providers::reply_content(&stop, &payload, true);
-    let result = apply_provider_event_with_checks(
-        &stop,
+
+    let result = apply_stop_check(
+        &setup,
         &setup.env,
+        &stop,
+        &payload,
+        &registrations,
         "00000000000000000300",
-        &setup.ports(),
-        &Request {
-            registrations: &registrations,
-            reply: &reply,
-            background_tasks: payload["background_tasks"].as_array().map(Vec::as_slice),
-            prompt: &wezterm_attention::hook_content::HookContent::NotRequested,
-            budget: CHECK_BUDGET,
-        },
     );
     assert_eq!(
         result.persistence.lifecycle,
@@ -812,62 +777,31 @@ fn hold_audit_reservation_preserves_large_native_observation() {
 
 const QUIET_LINE: &str = "{\"quiet\":true,\"answer\":\"wezpup_submitted\"}\n";
 
-fn quiet_stop(
-    setup: &Setup,
-    provider: &str,
-    check: &std::path::Path,
-    order: &str,
-) -> wezterm_attention::lifecycle::HookOutcome {
-    let registrations = hold_check::validate_checks(
-        &[],
-        &[format!("wezpup={}", check.display())],
-        hold_check::DEFAULT_BUDGET,
-    )
-    .unwrap();
-    let stop = event(
-        provider,
-        "Stop",
-        "hold-session",
-        json!({"turn_id":"driven-turn"}),
-    );
-    apply_provider_event_with_checks(
+fn quiet_stop(setup: &Setup, provider: &str, check: &Path, order: &str) -> HookOutcome {
+    let registrations = quiet_registrations(check);
+    let stop = event(provider, "Stop", SESSION, json!({"turn_id":"driven-turn"}));
+    apply_quiet_check(
+        setup,
         &stop,
-        &setup.env,
         order,
-        &setup.ports(),
-        &Request {
-            registrations: &registrations,
-            reply: &wezterm_attention::hook_content::HookContent::NotRequested,
-            background_tasks: None,
-            prompt: &wezterm_attention::hook_content::HookContent::NotRequested,
-            budget: CHECK_BUDGET,
-        },
+        &registrations,
+        &HookContent::NotRequested,
     )
 }
 
 #[test]
 fn quiet_checks_receive_frozen_history_without_reply_or_background_tasks() {
     for provider in ["claude", "codex"] {
-        let setup = Setup::new();
-        bind(&setup, provider);
-        setup.apply(
-            &event(
-                provider,
-                "UserPromptSubmit",
-                "hold-session",
-                json!({"turn_id":"driven-turn"}),
-            ),
+        let setup = bound(provider);
+        apply_event(
+            &setup,
+            provider,
+            "UserPromptSubmit",
+            json!({"turn_id":"driven-turn"}),
             "00000000000000000300",
         );
         let captured = setup._scratch.0.join("quiet-input.json");
-        let check = executable(
-            &setup,
-            &format!(
-                "/bin/cat > '{}'\nprintf '%s' '{}'",
-                captured.display(),
-                QUIET_LINE
-            ),
-        );
+        let check = capturing_check(&setup, &captured, QUIET_LINE);
         let outcome = quiet_stop(&setup, provider, &check, "00000000000000000400");
         assert_eq!(outcome.result.as_ref().unwrap().disposition, "applied");
         assert_eq!(outcome.turn_end.as_ref().unwrap().held, Some(false));
@@ -878,7 +812,7 @@ fn quiet_checks_receive_frozen_history_without_reply_or_background_tasks() {
             last_end(&snapshot)["turn_end"]["hold_checks"][0]["note"]["quiet"],
             true
         );
-        let input: Value = serde_json::from_slice(&fs::read(captured).unwrap()).unwrap();
+        let input: Value = read_json_file(captured);
         assert_eq!(input["provider"], provider);
         assert_eq!(input["reply"]["availability"], "not_requested");
         assert!(input["lifecycle"]["snapshot_id"].is_string());
@@ -897,13 +831,11 @@ fn quiet_checks_receive_frozen_history_without_reply_or_background_tasks() {
             let repeated = quiet_stop(&setup, provider, &check, "00000000000000000500");
             assert_eq!(repeated.observation_id, outcome.observation_id);
             assert_eq!(records(&setup, provider).0, activity);
-            setup.apply(
-                &event(
-                    provider,
-                    "UserPromptSubmit",
-                    "hold-session",
-                    json!({"turn_id":"human-turn"}),
-                ),
+            apply_event(
+                &setup,
+                provider,
+                "UserPromptSubmit",
+                json!({"turn_id":"human-turn"}),
                 "00000000000000000600",
             );
             quiet_stop(&setup, provider, &check, "00000000000000000700");
@@ -916,16 +848,13 @@ fn quiet_checks_receive_frozen_history_without_reply_or_background_tasks() {
 // the turn ran reaches it as answered.
 #[test]
 fn a_quiet_check_sees_a_question_answered_during_its_turn() {
-    let setup = Setup::new();
-    bind(&setup, "codex");
+    let setup = bound("codex");
     let prompt = |text: &str, at: &str| {
-        setup.apply(
-            &event(
-                "codex",
-                "UserPromptSubmit",
-                "hold-session",
-                json!({"turn_id":"answered-turn","prompt":text}),
-            ),
+        apply_event(
+            &setup,
+            "codex",
+            "UserPromptSubmit",
+            json!({"turn_id":"answered-turn","prompt":text}),
             at,
         );
     };
@@ -944,7 +873,7 @@ fn a_quiet_check_sees_a_question_answered_during_its_turn() {
             .as_object_mut()
             .unwrap()
             .extend(patch.as_object().unwrap().clone());
-        setup.apply(&event("codex", name, "hold-session", payload), at);
+        apply_event(&setup, "codex", name, payload, at);
     }
     let id = json!(["request_user_input_async", "call_quiet", 0]).to_string();
     prompt(
@@ -955,16 +884,9 @@ fn a_quiet_check_sees_a_question_answered_during_its_turn() {
         "00000000000000000320",
     );
     let captured = setup._scratch.0.join("quiet-input.json");
-    let check = executable(
-        &setup,
-        &format!(
-            "/bin/cat > '{}'\nprintf '%s' '{}'",
-            captured.display(),
-            QUIET_LINE
-        ),
-    );
+    let check = capturing_check(&setup, &captured, QUIET_LINE);
     quiet_stop(&setup, "codex", &check, "00000000000000000400");
-    let input: Value = serde_json::from_slice(&fs::read(captured).unwrap()).unwrap();
+    let input: Value = read_json_file(captured);
     let question = input["lifecycle"]["requests"]
         .as_array()
         .unwrap()
@@ -984,25 +906,20 @@ fn a_quiet_check_sees_a_question_answered_during_its_turn() {
 
 #[test]
 fn a_quiet_check_on_the_command_line_attaches_its_note_and_prints_nothing() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     // A quiet check reads the turn's history, so the turn needs one observation.
-    setup.apply(
-        &event("claude", "UserPromptSubmit", "hold-session", json!({})),
+    apply_event(
+        &setup,
+        "claude",
+        "UserPromptSubmit",
+        json!({}),
         "00000000000000000300",
     );
-    let check = executable(
-        &setup,
-        &format!("/bin/cat >/dev/null\nprintf '%s' '{QUIET_LINE}'"),
-    );
+    let check = answering_check(&setup, QUIET_LINE);
     let mut input = payload();
     input.as_object_mut().unwrap().remove("background_tasks");
     let quiet = format!("wezpup={}", check.display());
-    let output = run_hook(
-        &setup,
-        &["hooks", "event", "claude", "Stop", "--quiet-check", &quiet],
-        &input,
-    );
+    let output = event_hook(&setup, "claude", "Stop", &["--quiet-check", &quiet], &input);
     assert!(output.status.success());
     // Without --debug or --consumer, a hook prints only its diagnostics, and
     // this event has none.
@@ -1016,16 +933,11 @@ fn a_quiet_check_on_the_command_line_attaches_its_note_and_prints_nothing() {
 #[test]
 fn a_malformed_quiet_check_is_reported_under_its_own_flag() {
     let setup = Setup::new();
-    let output = run_hook(
+    let output = event_hook(
         &setup,
-        &[
-            "hooks",
-            "event",
-            "claude",
-            "Stop",
-            "--quiet-check",
-            "wezpup",
-        ],
+        "claude",
+        "Stop",
+        &["--quiet-check", "wezpup"],
         &payload(),
     );
     assert!(output.status.success());
@@ -1038,9 +950,11 @@ fn a_malformed_quiet_check_is_reported_under_its_own_flag() {
 #[test]
 fn a_check_budget_outside_its_range_is_refused() {
     let setup = Setup::new();
-    let output = run_hook(
+    let output = event_hook(
         &setup,
-        &["hooks", "event", "claude", "Stop", "--check-budget-ms", "0"],
+        "claude",
+        "Stop",
+        &["--check-budget-ms", "0"],
         &payload(),
     );
     assert!(output.status.success());
@@ -1055,21 +969,14 @@ fn a_check_budget_outside_its_range_is_refused() {
 
 #[test]
 fn a_failed_check_without_debug_still_names_its_stage() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     let check = executable(&setup, "/bin/cat >/dev/null\nexit 99");
     let hold = format!("jev={}", check.display());
-    let output = run_hook(
+    let output = event_hook(
         &setup,
-        &[
-            "hooks",
-            "event",
-            "claude",
-            "Stop",
-            "--strict",
-            "--hold-check",
-            &hold,
-        ],
+        "claude",
+        "Stop",
+        &["--strict", "--hold-check", &hold],
         &payload(),
     );
     assert_eq!(output.status.code(), Some(1));
@@ -1079,47 +986,42 @@ fn a_failed_check_without_debug_still_names_its_stage() {
 
 #[test]
 fn a_prompt_committed_during_quiet_check_discards_its_note() {
-    for prompt_order in ["00000000000000000350", "00000000000000000500"] {
-        let setup = Setup::new();
-        bind(&setup, "claude");
-        setup.apply(
-            &event("claude", "UserPromptSubmit", "hold-session", json!({})),
+    for (prompt_order, disposition) in [
+        ("00000000000000000350", "applied"),
+        ("00000000000000000500", "ignored"),
+    ] {
+        let setup = bound("claude");
+        apply_event(
+            &setup,
+            "claude",
+            "UserPromptSubmit",
+            json!({}),
             "00000000000000000300",
         );
-        let ready = setup._scratch.0.join("ready");
-        let released = setup._scratch.0.join("released");
-        let check = executable(
-            &setup,
-            &format!(
-                "/bin/cat >/dev/null\n: > '{}'\nwhile [ ! -f '{}' ]; do :; done\nprintf '%s' '{}'",
-                ready.display(),
-                released.display(),
-                QUIET_LINE
-            ),
-        );
-        thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                wait_for_check_start(&ready);
-                setup.apply(
-                    &event("claude", "UserPromptSubmit", "hold-session", json!({})),
+        let check = PausedCheck::new(&setup, QUIET_LINE);
+        let outcome = check.run_while(
+            || {
+                apply_event(
+                    &setup,
+                    "claude",
+                    "UserPromptSubmit",
+                    json!({}),
                     prompt_order,
                 );
-                fs::write(&released, "").unwrap();
-            });
-            let outcome = quiet_stop(&setup, "claude", &check, "00000000000000000400");
-            writer.join().unwrap();
-            assert_eq!(
-                outcome.hold_checks[0].stage,
-                hold_check::Stage::EvidenceChanged
-            );
-            assert!(outcome.hold_checks[0].note.is_none());
-            assert!(records(&setup, "claude").0.get("hold_notes").is_none());
-            if prompt_order > "00000000000000000400" {
-                assert_eq!(outcome.result.as_ref().unwrap().disposition, "ignored");
-            } else {
-                assert_eq!(outcome.result.as_ref().unwrap().disposition, "applied");
-            }
-        });
+            },
+            || quiet_stop(&setup, "claude", &check.path, "00000000000000000400"),
+        );
+        assert_eq!(
+            outcome.hold_checks[0].stage,
+            hold_check::Stage::EvidenceChanged
+        );
+        assert!(outcome.hold_checks[0].note.is_none());
+        assert!(records(&setup, "claude").0.get("hold_notes").is_none());
+        assert_eq!(
+            outcome.result.as_ref().unwrap().disposition,
+            disposition,
+            "{prompt_order}"
+        );
     }
 }
 
@@ -1134,79 +1036,61 @@ fn a_child_permission_committed_during_hold_check_discards_its_note() {
 }
 
 fn permission_during_check(hold: bool) {
-    let setup = Setup::new();
-    bind(&setup, "claude");
-    setup.apply(
-        &event("claude", "UserPromptSubmit", "hold-session", json!({})),
+    let setup = bound("claude");
+    apply_event(
+        &setup,
+        "claude",
+        "UserPromptSubmit",
+        json!({}),
         "00000000000000000300",
     );
-    setup.apply(
-        &event(
-            "claude",
-            "SubagentStart",
-            "hold-session",
-            json!({"agent_id":"child-a"}),
-        ),
+    apply_event(
+        &setup,
+        "claude",
+        "SubagentStart",
+        json!({"agent_id":"child-a"}),
         "00000000000000000310",
     );
-    let ready = setup._scratch.0.join("ready");
-    let released = setup._scratch.0.join("released");
-    let check = executable(
-        &setup,
-        &format!(
-            "/bin/cat >/dev/null\n: > '{}'\nwhile [ ! -f '{}' ]; do :; done\nprintf '%s' '{}'",
-            ready.display(),
-            released.display(),
-            if hold { HOLD_LINE } else { QUIET_LINE }
-        ),
-    );
-    let named = vec![format!("checker={}", check.display())];
+    let check = PausedCheck::new(&setup, if hold { HOLD_LINE } else { QUIET_LINE });
+    let named = vec![format!("checker={}", check.path.display())];
     let registrations = if hold {
         hold_check::validate_checks(&named, &[], hold_check::DEFAULT_BUDGET)
     } else {
         hold_check::validate_checks(&[], &named, hold_check::DEFAULT_BUDGET)
     }
     .unwrap();
-    let payload = json!({"hook_event_name":"Stop", "session_id":"hold-session",
+    let payload = json!({"hook_event_name":"Stop", "session_id":SESSION,
         "last_assistant_message":"still waiting", "background_tasks":[{"id":"child-a","type":"subagent","status":"running"}]});
     let stop = parse_provider_event("claude", "Stop", &payload, &setup.env);
-    let reply = wezterm_attention::providers::reply_content(&stop, &payload, true);
-    thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            wait_for_check_start(&ready);
-            setup.apply(
-                &event(
-                    "claude",
-                    "PermissionRequest",
-                    "hold-session",
-                    json!({"agent_id":"child-a","tool_name":"Bash"}),
-                ),
+
+    let outcome = check.run_while(
+        || {
+            apply_event(
+                &setup,
+                "claude",
+                "PermissionRequest",
+                json!({"agent_id":"child-a","tool_name":"Bash"}),
                 "00000000000000000350",
             );
-            fs::write(&released, "").unwrap();
-        });
-        let outcome = apply_provider_event_with_checks(
-            &stop,
-            &setup.env,
-            "00000000000000000400",
-            &setup.ports(),
-            &Request {
-                registrations: &registrations,
-                reply: &reply,
-                background_tasks: payload["background_tasks"].as_array().map(Vec::as_slice),
-                prompt: &wezterm_attention::hook_content::HookContent::NotRequested,
-                budget: CHECK_BUDGET,
-            },
-        );
-        writer.join().unwrap();
-        assert_eq!(
-            outcome.hold_checks[0].stage,
-            hold_check::Stage::EvidenceChanged
-        );
-        assert!(outcome.hold_checks[0].note.is_none());
-        assert_eq!(outcome.turn_end.unwrap().held, Some(false));
-        assert!(records(&setup, "claude").0.get("hold_notes").is_none());
-    });
+        },
+        || {
+            apply_stop_check(
+                &setup,
+                &setup.env,
+                &stop,
+                &payload,
+                &registrations,
+                "00000000000000000400",
+            )
+        },
+    );
+    assert_eq!(
+        outcome.hold_checks[0].stage,
+        hold_check::Stage::EvidenceChanged
+    );
+    assert!(outcome.hold_checks[0].note.is_none());
+    assert_eq!(outcome.turn_end.unwrap().held, Some(false));
+    assert!(records(&setup, "claude").0.get("hold_notes").is_none());
 }
 
 // A check compares its deadline with its own reading of the same clock, so the
@@ -1214,15 +1098,12 @@ fn permission_during_check(hold: bool) {
 // `time.clock_gettime_ns`, as jev's check would.
 #[test]
 fn a_check_in_another_language_reads_its_deadline_on_the_same_clock() {
-    let setup = Setup::new();
-    bind(&setup, "codex");
-    setup.apply(
-        &event(
-            "codex",
-            "UserPromptSubmit",
-            "hold-session",
-            json!({"turn_id":"driven-turn"}),
-        ),
+    let setup = bound("codex");
+    apply_event(
+        &setup,
+        "codex",
+        "UserPromptSubmit",
+        json!({"turn_id":"driven-turn"}),
         "00000000000000000300",
     );
     let captured = setup._scratch.0.join("clock.json");
@@ -1269,19 +1150,14 @@ fn the_guide_example_input_has_the_fields_a_hold_check_receives() {
         .and_then(|(_, rest)| rest.split_once("\n```"))
         .map(|(block, _)| serde_json::from_str(block).unwrap())
         .expect("consumer guide shows a hold-check input");
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     let captured = setup._scratch.0.join("input.json");
     let check = executable(&setup, &format!("/bin/cat > '{}'", captured.display()));
     let mut input = payload();
     input["transcript_path"] = json!("/tmp/hold-session.jsonl");
-    let output = hook(&setup, &input, &check, &[]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let delivered: Value = serde_json::from_slice(&fs::read(captured).unwrap()).unwrap();
+    let output = hold_hook(&setup, &input, &check, &[]);
+    assert_hook_success(&output);
+    let delivered: Value = read_json_file(captured);
     assert_eq!(delivered["transcript_path"], "/tmp/hold-session.jsonl");
     let keys = |value: &Value| {
         value
@@ -1299,99 +1175,96 @@ fn the_guide_example_input_has_the_fields_a_hold_check_receives() {
 // supersedes the older Stop, and the check's note is not applied.
 #[test]
 fn a_same_turn_prompt_committed_during_quiet_check_supersedes_the_stop() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     let prompt = json!({"prompt_id":"turn-1"});
-    setup.apply(
-        &event("claude", "UserPromptSubmit", "hold-session", prompt.clone()),
+    apply_event(
+        &setup,
+        "claude",
+        "UserPromptSubmit",
+        prompt.clone(),
         "00000000000000000300",
     );
-    let ready = setup._scratch.0.join("ready");
-    let released = setup._scratch.0.join("released");
-    let check = executable(
-        &setup,
-        &format!(
-            "/bin/cat >/dev/null\n: > '{}'\nwhile [ ! -f '{}' ]; do :; done\nprintf '%s' '{}'",
-            ready.display(),
-            released.display(),
-            QUIET_LINE
-        ),
-    );
-    let registrations = hold_check::validate_checks(
-        &[],
-        &[format!("wezpup={}", check.display())],
-        hold_check::DEFAULT_BUDGET,
-    )
-    .unwrap();
-    thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            wait_for_check_start(&ready);
-            setup.apply(
-                &event("claude", "UserPromptSubmit", "hold-session", prompt.clone()),
+    let check = PausedCheck::new(&setup, QUIET_LINE);
+    let registrations = quiet_registrations(&check.path);
+    let outcome = check.run_while(
+        || {
+            apply_event(
+                &setup,
+                "claude",
+                "UserPromptSubmit",
+                prompt.clone(),
                 "00000000000000000500",
             );
-            fs::write(&released, "").unwrap();
-        });
-        let outcome = apply_provider_event_with_checks(
-            &event(
+        },
+        || {
+            let stop = event(
                 "claude",
                 "Stop",
-                "hold-session",
+                SESSION,
                 json!({"prompt_id":"turn-1","stop_hook_active":false}),
-            ),
-            &setup.env,
-            "00000000000000000400",
-            &setup.ports(),
-            &Request {
-                registrations: &registrations,
-                reply: &wezterm_attention::hook_content::HookContent::NotRequested,
-                background_tasks: None,
-                prompt: &wezterm_attention::hook_content::HookContent::NotRequested,
-                budget: CHECK_BUDGET,
-            },
-        );
-        writer.join().unwrap();
-        assert_eq!(outcome.hold_checks[0].stage, hold_check::Stage::Completed);
-        assert_eq!(outcome.result.as_ref().unwrap().disposition, "ignored");
-        assert_eq!(
-            outcome.turn_end.as_ref().unwrap().status,
-            wezterm_attention::observations::TurnEndStatus::Superseded
-        );
-        assert!(records(&setup, "claude").0.get("hold_notes").is_none());
-    });
+            );
+            apply_quiet_check(
+                &setup,
+                &stop,
+                "00000000000000000400",
+                &registrations,
+                &HookContent::NotRequested,
+            )
+        },
+    );
+    assert_eq!(outcome.hold_checks[0].stage, hold_check::Stage::Completed);
+    assert_eq!(outcome.result.as_ref().unwrap().disposition, "ignored");
+    assert_eq!(
+        outcome.turn_end.as_ref().unwrap().status,
+        TurnEndStatus::Superseded
+    );
+    assert!(records(&setup, "claude").0.get("hold_notes").is_none());
 }
 
 /// Applies `name` with the quiet check `check` registered, as a hook line
 /// with `--quiet-check wezpup=…` does, handing the check the prompt as the
 /// command does.
-fn quiet_thinking(
+fn quiet_hook(
     setup: &Setup,
     provider: &str,
     name: &str,
     patch: Value,
-    check: &std::path::Path,
+    check: &Path,
     order: &str,
-) -> wezterm_attention::lifecycle::HookOutcome {
-    use wezterm_attention::hook_content::HookContent;
-    let registrations = hold_check::validate_checks(
+) -> HookOutcome {
+    let registrations = quiet_registrations(check);
+    let payload = super::payload(provider, name, SESSION, patch);
+    let event = parse_provider_event(provider, name, &payload, &BTreeMap::new());
+    let prompt = wezterm_attention::providers::prompt_content(&event, &payload, true);
+    apply_quiet_check(setup, &event, order, &registrations, &prompt)
+}
+
+fn quiet_registrations(check: &Path) -> Vec<Registration> {
+    hold_check::validate_checks(
         &[],
         &[format!("wezpup={}", check.display())],
         hold_check::DEFAULT_BUDGET,
     )
-    .unwrap();
-    let payload = super::payload(provider, name, "hold-session", patch);
-    let event = parse_provider_event(provider, name, &payload, &BTreeMap::new());
-    let prompt = wezterm_attention::providers::prompt_content(&event, &payload, true);
+    .unwrap()
+}
+
+fn apply_quiet_check(
+    setup: &Setup,
+    event: &ProviderEvent,
+    order: &str,
+    registrations: &[Registration],
+    prompt: &HookContent,
+) -> HookOutcome {
     apply_provider_event_with_checks(
-        &event,
+        event,
         &setup.env,
         order,
         &setup.ports(),
         &Request {
-            registrations: &registrations,
+            registrations,
             reply: &HookContent::NotRequested,
             background_tasks: None,
-            prompt: &prompt,
+            prompt,
             budget: CHECK_BUDGET,
         },
     )
@@ -1425,19 +1298,16 @@ fn logged_inputs(log: &Path) -> Vec<Value> {
 #[test]
 fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mark() {
     for provider in ["claude", "codex"] {
-        let setup = Setup::new();
-        bind(&setup, provider);
+        let setup = bound(provider);
         let (check, log, answer) = logging_check(&setup);
+        let checked = |name, patch, order| quiet_hook(&setup, provider, name, patch, &check, order);
         let tool = |id: &str| json!({"tool_name":"Bash","tool_use_id":id,"turn_id":"agent-turn"});
 
         // The prompt is the binding's first observation: there is no history
         // yet, and the check still runs.
-        let outcome = quiet_thinking(
-            &setup,
-            provider,
+        let outcome = checked(
             "UserPromptSubmit",
             json!({"turn_id":"agent-turn","prompt":"SYNTHETIC-AGENT-PROMPT"}),
-            &check,
             "00000000000000000300",
         );
         assert_eq!(outcome.result.as_ref().unwrap().disposition, "applied");
@@ -1472,14 +1342,7 @@ fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mar
 
         // The turn's first tool call is asked again, with no prompt in its
         // input, and the same answer leaves the activity as it was.
-        let outcome = quiet_thinking(
-            &setup,
-            provider,
-            "PreToolUse",
-            tool("call_1"),
-            &check,
-            "00000000000000000310",
-        );
+        let outcome = checked("PreToolUse", tool("call_1"), "00000000000000000310");
         assert_eq!(outcome.result.as_ref().unwrap().disposition, "skipped");
         assert_eq!(outcome.hold_checks[0].stage, hold_check::Stage::Completed);
         assert_eq!(records(&setup, provider).0, started);
@@ -1492,14 +1355,7 @@ fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mar
         // Later tool calls of the turn run no check, and the note stays,
         // with or without a check on their hook line.
         fs::write(&answer, "").unwrap();
-        let outcome = quiet_thinking(
-            &setup,
-            provider,
-            "PreToolUse",
-            tool("call_2"),
-            &check,
-            "00000000000000000315",
-        );
+        let outcome = checked("PreToolUse", tool("call_2"), "00000000000000000315");
         assert_eq!(outcome.result.as_ref().unwrap().disposition, "skipped");
         assert_eq!(
             outcome.hold_checks[0].stage,
@@ -1509,8 +1365,11 @@ fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mar
             outcome.hold_checks[0].reason,
             Some(hold_check::Bypass::NotApplicable)
         );
-        setup.apply(
-            &event(provider, "PreToolUse", "hold-session", tool("call_2b")),
+        apply_event(
+            &setup,
+            provider,
+            "PreToolUse",
+            tool("call_2b"),
             "00000000000000000320",
         );
         assert_eq!(records(&setup, provider).0, started);
@@ -1518,12 +1377,9 @@ fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mar
 
         // A later prompt is asked about again, and an empty answer takes the
         // note away.
-        let outcome = quiet_thinking(
-            &setup,
-            provider,
+        let outcome = checked(
             "UserPromptSubmit",
             json!({"turn_id":"agent-turn","prompt":"SYNTHETIC-TYPED-PROMPT"}),
-            &check,
             "00000000000000000330",
         );
         assert_eq!(outcome.result.as_ref().unwrap().disposition, "applied");
@@ -1541,24 +1397,15 @@ fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mar
 
         // After the turn ends, the tool call that starts the next turn's work
         // without a prompt is asked about.
-        setup.apply(
-            &event(
-                provider,
-                "Stop",
-                "hold-session",
-                json!({"turn_id":"agent-turn"}),
-            ),
+        apply_event(
+            &setup,
+            provider,
+            "Stop",
+            json!({"turn_id":"agent-turn"}),
             "00000000000000000340",
         );
         fs::write(&answer, QUIET_LINE).unwrap();
-        let outcome = quiet_thinking(
-            &setup,
-            provider,
-            "PreToolUse",
-            tool("call_3"),
-            &check,
-            "00000000000000000350",
-        );
+        let outcome = checked("PreToolUse", tool("call_3"), "00000000000000000350");
         assert_eq!(outcome.result.as_ref().unwrap().disposition, "applied");
         let (continued, _) = records(&setup, provider);
         assert_eq!(continued["type"], "thinking");
@@ -1572,25 +1419,16 @@ fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mar
         // A Codex tool call that asks the user writes notify, not thinking,
         // and runs no check.
         if provider == "codex" {
-            setup.apply(
-                &event(
-                    provider,
-                    "Stop",
-                    "hold-session",
-                    json!({"turn_id":"agent-turn"}),
-                ),
+            apply_event(
+                &setup,
+                provider,
+                "Stop",
+                json!({"turn_id":"agent-turn"}),
                 "00000000000000000360",
             );
             let mut ask = tool("call_4");
             ask["tool_name"] = json!("request_user_input");
-            quiet_thinking(
-                &setup,
-                provider,
-                "PreToolUse",
-                ask,
-                &check,
-                "00000000000000000370",
-            );
+            checked("PreToolUse", ask, "00000000000000000370");
             assert_eq!(records(&setup, provider).0["type"], "notify");
             assert_eq!(logged_inputs(&log).len(), 4);
         }
@@ -1600,12 +1438,11 @@ fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mar
 #[test]
 fn a_turns_first_tool_call_answer_replaces_the_prompts_note() {
     for provider in ["claude", "codex"] {
-        let setup = Setup::new();
-        bind(&setup, provider);
+        let setup = bound(provider);
         let (check, log, answer) = logging_check(&setup);
         let tool = |id: &str| json!({"tool_name":"Bash","tool_use_id":id,"turn_id":"turn"});
         let prompt = |order: &str| {
-            quiet_thinking(
+            quiet_hook(
                 &setup,
                 provider,
                 "UserPromptSubmit",
@@ -1615,7 +1452,7 @@ fn a_turns_first_tool_call_answer_replaces_the_prompts_note() {
             )
         };
         let call = |id: &str, order: &str| {
-            quiet_thinking(&setup, provider, "PreToolUse", tool(id), &check, order)
+            quiet_hook(&setup, provider, "PreToolUse", tool(id), &check, order)
         };
 
         // A note the prompt was given goes when the first tool call's
@@ -1684,78 +1521,53 @@ fn a_turns_first_tool_call_answer_replaces_the_prompts_note() {
 
 #[test]
 fn a_tool_call_recorded_during_a_first_prompts_check_discards_its_note() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
-    let ready = setup._scratch.0.join("ready");
-    let released = setup._scratch.0.join("released");
-    let check = executable(
-        &setup,
-        &format!(
-            "/bin/cat >/dev/null\n: > '{}'\nwhile [ ! -f '{}' ]; do :; done\nprintf '%s' '{}'",
-            ready.display(),
-            released.display(),
-            QUIET_LINE
-        ),
-    );
-    thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            wait_for_check_start(&ready);
-            setup.apply(
-                &event(
-                    "claude",
-                    "PreToolUse",
-                    "hold-session",
-                    json!({"tool_name":"Bash","tool_use_id":"call_1"}),
-                ),
+    let setup = bound("claude");
+    let check = PausedCheck::new(&setup, QUIET_LINE);
+    let outcome = check.run_while(
+        || {
+            apply_event(
+                &setup,
+                "claude",
+                "PreToolUse",
+                json!({"tool_name":"Bash","tool_use_id":"call_1"}),
                 "00000000000000000290",
             );
-            fs::write(&released, "").unwrap();
-        });
-        let outcome = quiet_thinking(
-            &setup,
-            "claude",
-            "UserPromptSubmit",
-            json!({"prompt":"SYNTHETIC-AGENT-PROMPT"}),
-            &check,
-            "00000000000000000300",
-        );
-        writer.join().unwrap();
-        assert_eq!(
-            outcome.hold_checks[0].stage,
-            hold_check::Stage::EvidenceChanged
-        );
-        assert!(outcome.hold_checks[0].note.is_none());
-        let (activity, _) = records(&setup, "claude");
-        assert_eq!(activity["type"], "thinking");
-        assert!(activity.get("hold_notes").is_none());
-    });
+        },
+        || {
+            quiet_hook(
+                &setup,
+                "claude",
+                "UserPromptSubmit",
+                json!({"prompt":"SYNTHETIC-AGENT-PROMPT"}),
+                &check.path,
+                "00000000000000000300",
+            )
+        },
+    );
+    assert_eq!(
+        outcome.hold_checks[0].stage,
+        hold_check::Stage::EvidenceChanged
+    );
+    assert!(outcome.hold_checks[0].note.is_none());
+    let (activity, _) = records(&setup, "claude");
+    assert_eq!(activity["type"], "thinking");
+    assert!(activity.get("hold_notes").is_none());
 }
 
 #[test]
 fn a_quiet_check_on_a_prompt_hook_line_reads_the_prompt_without_include_prompt() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     let (check, log, _) = logging_check(&setup);
     let quiet = format!("wezpup={}", check.display());
-    let output = run_hook(
+    let output = event_hook(
         &setup,
-        &[
-            "hooks",
-            "event",
-            "claude",
-            "UserPromptSubmit",
-            "--strict",
-            "--quiet-check",
-            &quiet,
-        ],
-        &json!({"hook_event_name":"UserPromptSubmit", "session_id":"hold-session",
+        "claude",
+        "UserPromptSubmit",
+        &["--strict", "--quiet-check", &quiet],
+        &json!({"hook_event_name":"UserPromptSubmit", "session_id":SESSION,
             "prompt":"SYNTHETIC-AGENT-PROMPT"}),
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_hook_success(&output);
     assert!(output.stdout.is_empty());
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
     let inputs = logged_inputs(&log);
@@ -1769,33 +1581,31 @@ fn a_quiet_check_on_a_prompt_hook_line_reads_the_prompt_without_include_prompt()
 
 #[test]
 fn a_lead_tool_call_held_by_a_waiting_child_runs_no_quiet_check() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     let (check, log, _) = logging_check(&setup);
-    setup.apply(
-        &event("claude", "UserPromptSubmit", "hold-session", json!({})),
+    apply_event(
+        &setup,
+        "claude",
+        "UserPromptSubmit",
+        json!({}),
         "00000000000000000300",
     );
-    setup.apply(
-        &event(
-            "claude",
-            "SubagentStart",
-            "hold-session",
-            json!({"agent_id":"child-a"}),
-        ),
+    apply_event(
+        &setup,
+        "claude",
+        "SubagentStart",
+        json!({"agent_id":"child-a"}),
         "00000000000000000310",
     );
-    setup.apply(
-        &event(
-            "claude",
-            "PermissionRequest",
-            "hold-session",
-            json!({"agent_id":"child-a","tool_name":"Bash","tool_use_id":"child_call"}),
-        ),
+    apply_event(
+        &setup,
+        "claude",
+        "PermissionRequest",
+        json!({"agent_id":"child-a","tool_name":"Bash","tool_use_id":"child_call"}),
         "00000000000000000320",
     );
     assert_eq!(records(&setup, "claude").0["type"], "notify");
-    let outcome = quiet_thinking(
+    let outcome = quiet_hook(
         &setup,
         "claude",
         "PreToolUse",
@@ -1836,25 +1646,21 @@ fn acknowledge(setup: &Setup, event_id: &Value) -> String {
 #[test]
 fn a_stop_the_user_has_not_seen_stays_under_an_applications_turn() {
     for provider in ["claude", "codex"] {
-        let setup = Setup::new();
-        bind(&setup, provider);
+        let setup = bound(provider);
         let (check, _log, _answer) = logging_check(&setup);
-        setup.apply(
-            &event(
-                provider,
-                "UserPromptSubmit",
-                "hold-session",
-                json!({"turn_id":"typed-turn"}),
-            ),
+        let checked = |name, patch, order| quiet_hook(&setup, provider, name, patch, &check, order);
+        apply_event(
+            &setup,
+            provider,
+            "UserPromptSubmit",
+            json!({"turn_id":"typed-turn"}),
             "00000000000000000300",
         );
-        setup.apply(
-            &event(
-                provider,
-                "Stop",
-                "hold-session",
-                json!({"turn_id":"typed-turn"}),
-            ),
+        apply_event(
+            &setup,
+            provider,
+            "Stop",
+            json!({"turn_id":"typed-turn"}),
             "00000000000000000310",
         );
         let (typed, _) = records(&setup, provider);
@@ -1862,12 +1668,9 @@ fn a_stop_the_user_has_not_seen_stays_under_an_applications_turn() {
         assert!(typed.get("unseen_stop").is_none());
         let typed_render = super::mark_clear::plugin_reader_answer(&setup, "quiet_render");
 
-        quiet_thinking(
-            &setup,
-            provider,
+        checked(
             "UserPromptSubmit",
             json!({"turn_id":"agent-turn","prompt":"SYNTHETIC-AGENT-PROMPT"}),
-            &check,
             "00000000000000000320",
         );
         let (thinking, _) = records(&setup, provider);
@@ -1883,22 +1686,16 @@ fn a_stop_the_user_has_not_seen_stays_under_an_applications_turn() {
         );
 
         // The turn's tool calls leave the record as it was.
-        quiet_thinking(
-            &setup,
-            provider,
+        checked(
             "PreToolUse",
             json!({"tool_name":"Bash","tool_use_id":"call_1","turn_id":"agent-turn"}),
-            &check,
             "00000000000000000330",
         );
         assert_eq!(records(&setup, provider).0, thinking);
 
-        quiet_thinking(
-            &setup,
-            provider,
+        checked(
             "Stop",
             json!({"turn_id":"agent-turn"}),
-            &check,
             "00000000000000000340",
         );
         let (ended, _) = records(&setup, provider);
@@ -1924,12 +1721,9 @@ fn a_stop_the_user_has_not_seen_stays_under_an_applications_turn() {
             "activity=none source=none"
         );
 
-        quiet_thinking(
-            &setup,
-            provider,
+        checked(
             "UserPromptSubmit",
             json!({"turn_id":"next-agent-turn","prompt":"SYNTHETIC-AGENT-PROMPT"}),
-            &check,
             "00000000000000000350",
         );
         let (next, _) = records(&setup, provider);
@@ -1946,22 +1740,22 @@ fn a_stop_the_user_has_not_seen_stays_under_an_applications_turn() {
 /// publisher's stop.
 #[test]
 fn only_an_applications_turn_keeps_the_unseen_stop() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     let (check, _log, answer) = logging_check(&setup);
+    let checked = |name, patch, order| quiet_hook(&setup, "claude", name, patch, &check, order);
     let tool = |id: &str, turn: &str| json!({"tool_name":"Bash","tool_use_id":id,"turn_id":turn});
-    setup.apply(
-        &event("claude", "Stop", "hold-session", json!({"turn_id":"t1"})),
+    apply_event(
+        &setup,
+        "claude",
+        "Stop",
+        json!({"turn_id":"t1"}),
         "00000000000000000300",
     );
     let (first, _) = records(&setup, "claude");
     fs::write(&answer, "").unwrap();
-    quiet_thinking(
-        &setup,
-        "claude",
+    checked(
         "UserPromptSubmit",
         json!({"turn_id":"t2","prompt":"SYNTHETIC-PEER-PROMPT"}),
-        &check,
         "00000000000000000310",
     );
     let (unclaimed, _) = records(&setup, "claude");
@@ -1973,14 +1767,7 @@ fn only_an_applications_turn_keeps_the_unseen_stop() {
         super::mark_clear::plugin_reader_answer(&setup, "quiet_render")
             .starts_with("raw=stop shown=stop ")
     );
-    quiet_thinking(
-        &setup,
-        "claude",
-        "PreToolUse",
-        tool("call_1", "t2"),
-        &check,
-        "00000000000000000315",
-    );
+    checked("PreToolUse", tool("call_1", "t2"), "00000000000000000315");
     let (person, _) = records(&setup, "claude");
     assert!(person.get("unseen_stop").is_none(), "{person}");
     assert_eq!(person["event_id"], unclaimed["event_id"]);
@@ -1991,17 +1778,18 @@ fn only_an_applications_turn_keeps_the_unseen_stop() {
     assert_eq!(acknowledge(&setup, &first["event_id"]), "ignored");
 
     // A prompt that no quiet check was asked about keeps nothing.
-    setup.apply(
-        &event("claude", "Stop", "hold-session", json!({"turn_id":"t2"})),
+    apply_event(
+        &setup,
+        "claude",
+        "Stop",
+        json!({"turn_id":"t2"}),
         "00000000000000000320",
     );
-    setup.apply(
-        &event(
-            "claude",
-            "UserPromptSubmit",
-            "hold-session",
-            json!({"turn_id":"t3"}),
-        ),
+    apply_event(
+        &setup,
+        "claude",
+        "UserPromptSubmit",
+        json!({"turn_id":"t3"}),
         "00000000000000000330",
     );
     let (unasked, _) = records(&setup, "claude");
@@ -2013,17 +1801,14 @@ fn only_an_applications_turn_keeps_the_unseen_stop() {
         &setup,
         &format!("/bin/cat > /dev/null\nprintf '%s' '{HOLD_LINE}'"),
     );
-    let output = hook(&setup, &payload(), &hold, &[]);
+    let output = hold_hook(&setup, &payload(), &hold, &[]);
     assert!(output.status.success(), "{output:?}");
     let (held, _) = records(&setup, "claude");
     assert_eq!(held["hold_notes"]["jev"]["hold"], true, "{held}");
     fs::write(&answer, QUIET_LINE).unwrap();
-    quiet_thinking(
-        &setup,
-        "claude",
+    checked(
         "UserPromptSubmit",
         json!({"turn_id":"t4","prompt":"SYNTHETIC-AGENT-PROMPT"}),
-        &check,
         "99999999999999999990",
     );
     let (after_hold, _) = records(&setup, "claude");
@@ -2043,12 +1828,9 @@ fn only_an_applications_turn_keeps_the_unseen_stop() {
         "00000000012345678900",
     )
     .expect("mark applies");
-    quiet_thinking(
-        &setup,
-        "claude",
+    checked(
         "UserPromptSubmit",
         json!({"turn_id":"t5","prompt":"SYNTHETIC-AGENT-PROMPT"}),
-        &check,
         "99999999999999999992",
     );
     let (after_mark, _) = records(&setup, "claude");
@@ -2061,16 +1843,18 @@ fn only_an_applications_turn_keeps_the_unseen_stop() {
 /// the turn an application's keeps it on.
 #[test]
 fn a_prompt_whose_check_failed_keeps_the_unseen_stop_for_its_first_tool_call() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
+    let setup = bound("claude");
     let (check, _log, _answer) = logging_check(&setup);
     let failing = executable(&setup, "/bin/cat > /dev/null\nexit 3");
-    setup.apply(
-        &event("claude", "Stop", "hold-session", json!({"turn_id":"t1"})),
+    apply_event(
+        &setup,
+        "claude",
+        "Stop",
+        json!({"turn_id":"t1"}),
         "00000000000000000300",
     );
     let (first, _) = records(&setup, "claude");
-    let outcome = quiet_thinking(
+    let outcome = quiet_hook(
         &setup,
         "claude",
         "UserPromptSubmit",
@@ -2082,7 +1866,7 @@ fn a_prompt_whose_check_failed_keeps_the_unseen_stop_for_its_first_tool_call() {
     let (prompted, _) = records(&setup, "claude");
     assert!(prompted.get("hold_notes").is_none());
     assert_eq!(prompted["unseen_stop"]["event_id"], first["event_id"]);
-    quiet_thinking(
+    quiet_hook(
         &setup,
         "claude",
         "PreToolUse",
@@ -2101,13 +1885,13 @@ fn write_check_file(setup: &Setup, checks: &Value) -> PathBuf {
     let root = state_root(&setup.env).unwrap();
     fs::create_dir_all(&root).unwrap();
     let path = root.join("checks.json");
-    fs::write(
-        &path,
-        serde_json::to_vec(&json!({"schema":1, "checks":checks})).unwrap(),
-    )
-    .unwrap();
+    overwrite_check_file(&path, checks);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     path
+}
+
+fn overwrite_check_file(path: &Path, checks: &Value) {
+    fs::write(path, json!({"schema":1, "checks":checks}).to_string()).unwrap();
 }
 
 fn quiet_entry(provider: &str, event: &str, name: &str, check: &Path) -> Value {
@@ -2119,23 +1903,17 @@ fn quiet_entry(provider: &str, event: &str, name: &str, check: &Path) -> Value {
 /// and `CHECK_BUDGET` as the line's budget.
 fn prompt_hook(setup: &Setup, provider: &str, flags: &[&str]) -> std::process::Output {
     let budget = CHECK_BUDGET.as_millis().to_string();
-    let mut arguments = vec![
-        "hooks",
-        "event",
+    let mut args = vec!["--strict", "--check-budget-ms", &budget];
+    args.extend_from_slice(flags);
+    event_hook(
+        setup,
         provider,
         "UserPromptSubmit",
-        "--strict",
-        "--check-budget-ms",
-        &budget,
-    ];
-    arguments.extend_from_slice(flags);
-    run_hook(
-        setup,
-        &arguments,
+        &args,
         &super::payload(
             provider,
             "UserPromptSubmit",
-            "hold-session",
+            SESSION,
             json!({"turn_id":"agent-turn", "prompt":"SYNTHETIC-AGENT-PROMPT"}),
         ),
     )
@@ -2155,8 +1933,7 @@ fn ordered_check(setup: &Setup, order: &Path, name: &str) -> PathBuf {
 #[test]
 fn a_check_in_checks_json_runs_on_a_hook_line_that_does_not_name_it() {
     for (provider, other) in [("claude", "codex"), ("codex", "claude")] {
-        let setup = Setup::new();
-        bind(&setup, provider);
+        let setup = bound(provider);
         let (check, log, _) = logging_check(&setup);
         let order = setup._scratch.0.join("order");
         let elsewhere = ordered_check(&setup, &order, "elsewhere");
@@ -2193,8 +1970,7 @@ fn a_check_in_checks_json_runs_on_a_hook_line_that_does_not_name_it() {
 
 #[test]
 fn the_lines_checks_run_before_those_of_checks_json() {
-    let setup = Setup::new();
-    bind(&setup, "codex");
+    let setup = bound("codex");
     let order = setup._scratch.0.join("order");
     let first = ordered_check(&setup, &order, "line");
     let later = ordered_check(&setup, &order, "file");
@@ -2204,11 +1980,7 @@ fn the_lines_checks_run_before_those_of_checks_json() {
     );
     let quiet = format!("first={}", first.display());
     let output = prompt_hook(&setup, "codex", &["--quiet-check", &quiet]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_hook_success(&output);
     assert_eq!(fs::read_to_string(&order).unwrap(), "line\nfile\n");
     let notes = records(&setup, "codex").0["hold_notes"].clone();
     assert_eq!(notes["first"]["quiet"], true);
@@ -2220,25 +1992,21 @@ fn the_lines_checks_run_before_those_of_checks_json() {
 /// they would alone.
 #[test]
 fn checks_json_that_does_not_fit_beside_the_line_is_left_out_of_the_event() {
-    for case in ["same name", "budget"] {
-        let setup = Setup::new();
-        bind(&setup, "codex");
+    for (case, named, line_time, file_time) in [
+        ("same name", "wezpup", "", None),
+        // 20 s on the hook line plus two 10 s checks exceeds the 30 s budget.
+        ("budget", "other", ":20000ms", Some(10000)),
+    ] {
+        let setup = bound("codex");
         let order = setup._scratch.0.join("order");
         let line = ordered_check(&setup, &order, "line");
         let file = ordered_check(&setup, &order, "file");
-        let (named, line_time, file_time) = if case == "same name" {
-            ("wezpup", "", json!(null))
-        } else {
-            // 20 s for the line's check and 10 s for each of the file's
-            // leave the line's first check short of its time in 30 s.
-            ("other", ":20000ms", json!(10000))
-        };
         let entries: Vec<Value> = [named, "later"]
             .into_iter()
             .map(|name| {
                 let mut entry = quiet_entry("codex", "UserPromptSubmit", name, &file);
-                if !file_time.is_null() {
-                    entry["time_ms"] = file_time.clone();
+                if let Some(ms) = file_time {
+                    entry["time_ms"] = json!(ms);
                 }
                 entry
             })
@@ -2283,7 +2051,7 @@ fn a_checks_json_that_is_not_used_leaves_the_event_recorded_without_its_checks()
             &|path, check| {
                 let mut entry = quiet_entry("codex", "UserPromptSubmit", "wezpup", check);
                 entry["env"] = json!({});
-                fs::write(path, json!({"schema":1, "checks":[entry]}).to_string()).unwrap();
+                overwrite_check_file(path, &json!([entry]));
             },
             "record_invalid: checks.json is invalid: unknown field `env`",
         ),
@@ -2302,7 +2070,7 @@ fn a_checks_json_that_is_not_used_leaves_the_event_recorded_without_its_checks()
             "name with a colon",
             &|path, check| {
                 let entry = quiet_entry("codex", "UserPromptSubmit", "wezpup:100ms", check);
-                fs::write(path, json!({"schema":1, "checks":[entry]}).to_string()).unwrap();
+                overwrite_check_file(path, &json!([entry]));
             },
             "record_invalid: checks.json names a check \"wezpup:100ms\"",
         ),
@@ -2311,7 +2079,7 @@ fn a_checks_json_that_is_not_used_leaves_the_event_recorded_without_its_checks()
             "name with an equals sign",
             &|path, _| {
                 let entry = quiet_entry("codex", "UserPromptSubmit", "a=/x", Path::new("/y"));
-                fs::write(path, json!({"schema":1, "checks":[entry]}).to_string()).unwrap();
+                overwrite_check_file(path, &json!([entry]));
             },
             "record_invalid: checks.json names a check \"a=/x\"",
         ),
@@ -2329,7 +2097,7 @@ fn a_checks_json_that_is_not_used_leaves_the_event_recorded_without_its_checks()
             "unregistered hook",
             &|path, check| {
                 let entry = quiet_entry("codex", "Notification", "wezpup", check);
-                fs::write(path, json!({"schema":1, "checks":[entry]}).to_string()).unwrap();
+                overwrite_check_file(path, &json!([entry]));
             },
             "record_invalid: checks.json names codex Notification, which is not a hook Attention registers",
         ),
@@ -2342,7 +2110,7 @@ fn a_checks_json_that_is_not_used_leaves_the_event_recorded_without_its_checks()
                     "wezpup",
                     Path::new("bin/check"),
                 );
-                fs::write(path, json!({"schema":1, "checks":[entry]}).to_string()).unwrap();
+                overwrite_check_file(path, &json!([entry]));
             },
             "record_invalid: checks.json registers checks for codex UserPromptSubmit that a hook line could not: --quiet-check requires a unique lowercase name and absolute executable path",
         ),
@@ -2353,8 +2121,7 @@ fn a_checks_json_that_is_not_used_leaves_the_event_recorded_without_its_checks()
         ),
     ];
     for (case, spoil, expected) in cases {
-        let setup = Setup::new();
-        bind(&setup, "codex");
+        let setup = bound("codex");
         let (check, log, _) = logging_check(&setup);
         let path = write_check_file(
             &setup,
@@ -2381,34 +2148,20 @@ fn a_checks_json_that_is_not_used_leaves_the_event_recorded_without_its_checks()
 
 #[test]
 fn a_hold_check_in_checks_json_holds_a_claude_stop() {
-    let setup = Setup::new();
-    bind(&setup, "claude");
-    let check = executable(
-        &setup,
-        &format!("/bin/cat >/dev/null\nprintf '%s' '{HOLD_LINE}'"),
-    );
+    let setup = bound("claude");
+    let check = answering_check(&setup, HOLD_LINE);
     let mut entry = quiet_entry("claude", "Stop", "jev", &check);
     entry["kind"] = json!("hold");
     write_check_file(&setup, &json!([entry]));
     let budget = CHECK_BUDGET.as_millis().to_string();
-    let output = run_hook(
+    let output = event_hook(
         &setup,
-        &[
-            "hooks",
-            "event",
-            "claude",
-            "Stop",
-            "--strict",
-            "--check-budget-ms",
-            &budget,
-        ],
+        "claude",
+        "Stop",
+        &["--strict", "--check-budget-ms", &budget],
         &payload(),
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_hook_success(&output);
     let (activity, snapshot) = records(&setup, "claude");
     assert_eq!(activity["hold_notes"]["jev"]["hold"], true);
     assert_eq!(last_end(&snapshot)["turn_end"]["held"], true);

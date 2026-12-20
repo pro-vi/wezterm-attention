@@ -2,12 +2,10 @@
 //! `thinking` activity, is applied. Input and raw output remain transient; only
 //! validated notes and execution facts escape.
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
-use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
+use std::io::{ErrorKind, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +13,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::hook_content::HookContent;
+use crate::hook_process;
 use crate::lifecycle::outcome::HookScope;
 use crate::observations::Actor;
 use crate::protocol::{
@@ -490,13 +489,6 @@ fn run_from(
         .collect()
 }
 
-fn nonblocking(fd: std::os::fd::RawFd) -> bool {
-    // SAFETY: fcntl's flag commands take no pointers; the caller keeps fd open.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    // SAFETY: as above.
-    flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0
-}
-
 fn terminate(child: &mut Child) {
     if let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: this invocation created the process group; killpg takes no pointers.
@@ -511,7 +503,7 @@ fn terminate(child: &mut Child) {
 fn dispatch(
     registration: &Registration,
     id: &str,
-    bytes: &[u8],
+    mut bytes: &[u8],
     deadline: Instant,
 ) -> HoldCheckOutcome {
     let began = Instant::now();
@@ -521,24 +513,11 @@ fn dispatch(
         ..initial(registration)
     };
     (|| {
-        let Ok(program) = CString::new(registration.executable.as_str()) else {
+        let Some(mut command) = hook_process::command(&registration.executable, Stdio::piped())
+        else {
             return;
         };
-        let mut command = Command::new(&registration.executable);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0);
-        // SAFETY: after fork this calls only execv and errno access. program is
-        // owned by the closure, argv is on the stack and ends in a null pointer.
-        unsafe {
-            command.pre_exec(move || {
-                let argv = [program.as_ptr(), std::ptr::null()];
-                libc::execv(program.as_ptr(), argv.as_ptr());
-                Err(std::io::Error::last_os_error())
-            });
-        }
+        command.process_group(0);
         let Ok(mut child) = command.spawn() else {
             return;
         };
@@ -552,7 +531,7 @@ fn dispatch(
             terminate(&mut child);
             return;
         };
-        if !nonblocking(stdin.as_raw_fd()) || !nonblocking(output.as_raw_fd()) {
+        if !hook_process::nonblocking(&stdin) || !hook_process::nonblocking(&output) {
             result.stage = Stage::Failed;
             terminate(&mut child);
             return;
@@ -567,7 +546,6 @@ fn dispatch(
         let maximum =
             m.limits.safe_label_max_bytes + b"{\"quiet\": true, \"answer\": \"\"}\n".len();
         let mut input = Some(stdin);
-        let mut offset = 0;
         let mut captured = Vec::new();
         let mut eof = false;
         let mut exit = None;
@@ -577,33 +555,17 @@ fn dispatch(
                 terminate(&mut child);
                 return;
             }
-            if let Some(writer) = &mut input {
-                match writer.write(&bytes[offset..]) {
-                    Ok(0) => {
-                        result.stage = Stage::StdinFailed;
-                        terminate(&mut child);
-                        return;
-                    }
-                    Ok(count) => {
-                        offset += count;
-                        if offset == bytes.len() {
-                            input = None;
-                        }
-                    }
-                    Err(e)
-                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                    Err(_) => {
-                        result.stage = Stage::StdinFailed;
-                        terminate(&mut child);
-                        return;
-                    }
-                }
-            }
+            let Ok(mut progress) = hook_process::write_input(&mut input, &mut bytes) else {
+                result.stage = Stage::StdinFailed;
+                terminate(&mut child);
+                return;
+            };
             if !eof {
                 let mut buffer = [0_u8; 512];
                 match output.read(&mut buffer) {
                     Ok(0) => eof = true,
                     Ok(count) => {
+                        progress = true;
                         captured.extend_from_slice(&buffer[..count]);
                         if captured.len() > maximum {
                             result.stage = Stage::OutputTooLarge;
@@ -660,7 +622,9 @@ fn dispatch(
                     return;
                 }
             }
-            std::thread::sleep(Duration::from_millis(2));
+            if !progress {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
     })();
     result.elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -672,6 +636,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
 
     /// The chain budget for tests whose checks outlast it on purpose. It is
     /// shorter than `DEFAULT_BUDGET`, so those tests do not wait out the

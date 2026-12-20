@@ -1,17 +1,26 @@
 use super::*;
 
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wezterm_attention::lifecycle::outcome::Persistence;
 use wezterm_attention::lifecycle::{
-    apply_provider_event_with_outcome, prompt_return_after_agent_exit,
+    LifecycleResult, apply_provider_event_with_outcome, prompt_return_after_agent_exit,
 };
 
 pub(super) const AGENT_LAUNCH: &str = "00000000-0000-4000-8000-0000000005a1";
 
 /// What one case changes about the fake machine before the event runs.
-type Arrangement = Box<dyn Fn(&Setup)>;
-type EnvArrangement = Box<dyn Fn(&Setup, &mut BTreeMap<String, String>)>;
+type Arrangement = fn(&Setup);
+type EnvArrangement = fn(&Setup, &mut BTreeMap<String, String>);
 /// How one case gets the pane claimed, giving the environment its hooks run in.
-type ClaimedEnv = Box<dyn Fn(&Setup) -> BTreeMap<String, String>>;
+type ClaimedEnv = fn(&Setup) -> BTreeMap<String, String>;
+
+impl FakeProcesses {
+    pub(super) fn set_terminal(&self, pid: i32, terminal: ControllingTerminal) {
+        self.change(pid, |facts| facts.terminal = terminal);
+    }
+}
 
 pub(super) fn claim_path(setup: &Setup) -> PathBuf {
     let root = state_root(&setup.env).expect("state root");
@@ -48,10 +57,31 @@ pub(super) fn install(setup: &Setup, claim: &Value) {
     atomic_replace(&claim_path(setup), claim).expect("write claim");
 }
 
+/// A pane already claimed by its agent, without having sent any events.
+pub(super) fn seeded_agent_claim() -> Setup {
+    let setup = Setup::new();
+    install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
+    setup
+}
+
+/// The shell has claimed the pane and both sessions "s" have started.
+pub(super) fn shell_claim_with_sessions() -> Setup {
+    let setup = Setup::claimed();
+    setup.apply(&start("codex", "s"), "00000000000000000200");
+    setup.apply(&start("pi", "s"), "00000000000000000210");
+    setup
+}
+
 pub(super) fn setup_launch_dir(setup: &Setup, launch_id: &str) -> PathBuf {
     let root = state_root(&setup.env).expect("state root");
     let (address, _) = pane_address(&setup.env).expect("address");
     launch_dir(&root, &address, launch_id)
+}
+
+pub(super) fn binding_dir(setup: &Setup, provider: &str, session: &str, launch: &str) -> PathBuf {
+    setup_launch_dir(setup, launch)
+        .join("bindings")
+        .join(binding_id(provider, session, launch))
 }
 
 /// Every record file under the state root and its bytes, lock files aside,
@@ -121,21 +151,47 @@ pub(super) fn every_action() -> Vec<ProviderEvent> {
     events
 }
 
-fn refused(
+type MarkWriter =
+    fn(&BTreeMap<String, String>, &str) -> wezterm_attention::protocol::Result<LifecycleResult>;
+
+pub(super) const MARK_WRITERS: [(&str, MarkWriter); 3] = [
+    ("mark activity", |env, observation| {
+        apply_mark_activity(
+            env,
+            "notify",
+            "tester",
+            None,
+            None,
+            None,
+            observation,
+            "00000000012345678900",
+        )
+    }),
+    ("mark review", |env, _| apply_mark_review(env, "tester")),
+    ("mark clear", |env, observation| {
+        apply_mark_clear(env, "tester", observation)
+    }),
+];
+
+#[track_caller]
+pub(super) fn refused(
     setup: &Setup,
     env: &BTreeMap<String, String>,
     event: &ProviderEvent,
 ) -> wezterm_attention::protocol::Diagnostic {
     let result = apply_provider_event(event, env, "00000000000000000900", &setup.ports())
         .expect("a refusal is a result, not an error");
-    assert_eq!(result.disposition, "ignored", "{}", event.source_event);
+    assert_eq!(
+        result.disposition, "ignored",
+        "{}: {result:?}",
+        event.source_event
+    );
     result.diagnostic.expect("a refusal says why")
 }
 
 #[test]
 fn an_inherited_launch_id_needs_no_host_assertion_or_process_probe() {
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     // Nothing about processes can be read, and the platform claims nothing
     // itself: the inherited path must not care.
     *setup.processes.supported.lock().unwrap() = false;
@@ -143,9 +199,7 @@ fn an_inherited_launch_id_needs_no_host_assertion_or_process_probe() {
     setup.processes.table.lock().unwrap().clear();
     let mut env = setup.env.clone();
     env.insert("WEZTERM_ATTENTION_ENABLE_SELF_CLAIM".into(), "0".into());
-    let start = event("codex", "SessionStart", "s", json!({"source":"startup"}));
-    let result = apply_provider_event(&start, &env, "00000000000000000200", &setup.ports())
-        .expect("event applies");
+    let result = apply_as(&setup, &env, &start("codex", "s"), "00000000000000000200");
     assert_eq!(result.disposition, "applied");
     let tool = event(
         "codex",
@@ -167,47 +221,32 @@ fn an_inherited_launch_id_needs_no_host_assertion_or_process_probe() {
 
 #[test]
 fn a_stale_inherited_launch_id_never_falls_through_to_the_agent_s_own_claim() {
-    let setup = Setup::new();
-    install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
+    let setup = seeded_agent_claim();
     let mut env = setup.agent_env();
-    env.insert(
-        "WEZTERM_ATTENTION_LAUNCH_ID".into(),
-        "00000000-0000-4000-8000-0000000005ff".into(),
-    );
     let before = records(&setup);
-    for event in every_action() {
-        assert_eq!(
-            refused(&setup, &env, &event).code,
-            DiagnosticCode::ClaimStale
-        );
-    }
-    env.insert("WEZTERM_ATTENTION_LAUNCH_ID".into(), "not-a-uuid".into());
-    for event in every_action() {
-        assert_eq!(
-            refused(&setup, &env, &event).code,
-            DiagnosticCode::RecordInvalid
-        );
+    for (launch, expected) in [
+        (
+            "00000000-0000-4000-8000-0000000005ff",
+            DiagnosticCode::ClaimStale,
+        ),
+        ("not-a-uuid", DiagnosticCode::RecordInvalid),
+    ] {
+        env.insert("WEZTERM_ATTENTION_LAUNCH_ID".into(), launch.into());
+        for event in every_action() {
+            let diagnostic = refused(&setup, &env, &event);
+            assert_eq!(
+                diagnostic.code, expected,
+                "{launch}: {}: {diagnostic:?}",
+                event.source_event
+            );
+        }
     }
     assert_eq!(records(&setup), before);
 }
 
 #[test]
 fn a_shell_claim_refuses_every_event_that_lacks_its_launch_id() {
-    let setup = Setup::new();
-    setup.claim();
-    setup.apply(
-        &event("codex", "SessionStart", "s", json!({"source":"startup"})),
-        "00000000000000000200",
-    );
-    setup.apply(
-        &event(
-            "pi",
-            "session_start",
-            "s",
-            json!({"start_source":"startup"}),
-        ),
-        "00000000000000000210",
-    );
+    let setup = shell_claim_with_sessions();
     let before = records(&setup);
     for event in every_action() {
         let diagnostic = refused(&setup, &setup.agent_env(), &event);
@@ -235,17 +274,12 @@ pub(super) fn delivered(outcome: &wezterm_attention::lifecycle::HookOutcome) -> 
 
 #[test]
 fn an_agent_s_own_claim_keeps_lifecycle_facts_and_delivers_its_events() {
-    let setup = Setup::new();
-    install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
+    let setup = seeded_agent_claim();
     let env = setup.agent_env();
-    let start = event("codex", "SessionStart", "s", json!({"source":"startup"}));
-    let result = apply_provider_event(&start, &env, "00000000000000000200", &setup.ports())
-        .expect("start applies");
+    let result = apply_as(&setup, &env, &start("codex", "s"), "00000000000000000200");
     assert_eq!(result.disposition, "applied");
     let bound = binding_id("codex", "s", AGENT_LAUNCH);
-    let binding = setup_launch_dir(&setup, AGENT_LAUNCH)
-        .join("bindings")
-        .join(&bound);
+    let binding = binding_dir(&setup, "codex", "s", AGENT_LAUNCH);
     for (at, name, patch) in [
         (
             "00000000000000000300",
@@ -294,15 +328,10 @@ fn an_agent_s_own_claim_keeps_lifecycle_facts_and_delivers_its_events() {
 
 #[test]
 fn a_session_its_agent_switched_away_from_keeps_no_lifecycle_fact_and_reaches_no_consumer() {
-    let setup = Setup::new();
-    install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
+    let setup = seeded_agent_claim();
     let env = setup.agent_env();
-    let lifecycle = |session: &str| {
-        setup_launch_dir(&setup, AGENT_LAUNCH)
-            .join("bindings")
-            .join(binding_id("claude", session, AGENT_LAUNCH))
-            .join("lifecycle.json")
-    };
+    let lifecycle =
+        |session: &str| binding_dir(&setup, "claude", session, AGENT_LAUNCH).join("lifecycle.json");
     assert_eq!(
         apply_as(&setup, &env, &start("claude", "s1"), "00000000000000000200").disposition,
         "applied"
@@ -361,8 +390,7 @@ fn a_session_its_agent_switched_away_from_keeps_no_lifecycle_fact_and_reaches_no
 
 #[test]
 fn switched_off_or_unsupported_self_claim_never_takes_a_weaker_path() {
-    let setup = Setup::new();
-    install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
+    let setup = seeded_agent_claim();
     let tool = event("codex", "PreToolUse", "s", json!({"tool_name":"shell"}));
     let before = records(&setup);
     for value in ["0", "", "no", "true"] {
@@ -386,208 +414,126 @@ fn switched_off_or_unsupported_self_claim_never_takes_a_weaker_path() {
     *setup.processes.supported.lock().unwrap() = true;
     let mut env = setup.agent_env();
     env.insert("WEZTERM_ATTENTION_ENABLE_SELF_CLAIM".into(), "1".into());
-    apply_provider_event(
-        &event("codex", "SessionStart", "s", json!({"source":"startup"})),
-        &env,
-        "00000000000000000200",
-        &setup.ports(),
-    )
-    .expect("start applies");
-    let result =
-        apply_provider_event(&tool, &env, "00000000000000000300", &setup.ports()).expect("tool");
+    apply_as(&setup, &env, &start("codex", "s"), "00000000000000000200");
+    let result = apply_as(&setup, &env, &tool, "00000000000000000300");
     assert_eq!(result.disposition, "applied", "1 leaves it on");
 }
 
 #[test]
 fn a_hook_whose_origin_is_not_proven_changes_nothing() {
-    let cases: Vec<(&str, EnvArrangement)> = vec![
-        (
-            "missing assertion, as a relay that drops it leaves",
-            Box::new(|_, env| {
+    for (label, pid) in [
+        ("missing assertion, as a relay that drops it leaves", None),
+        ("empty assertion", Some("")),
+        ("zero", Some("0")),
+        ("leading zero", Some("04000")),
+        ("signed", Some("+4000")),
+        ("negative", Some("-4000")),
+        ("spaced", Some(" 4000")),
+        ("not a number", Some("$PPID")),
+        ("overflowing", Some("2147483648")),
+        ("far overflowing", Some("99999999999999999999999")),
+    ] {
+        assert_origin_refused(label, |_, env| match pid {
+            Some(pid) => {
+                env.insert("WEZTERM_ATTENTION_HOST_PID".into(), pid.into());
+            }
+            None => {
                 env.remove("WEZTERM_ATTENTION_HOST_PID");
-            }),
-        ),
-        (
-            "empty assertion",
-            Box::new(|_, env| {
-                env.insert("WEZTERM_ATTENTION_HOST_PID".into(), String::new());
-            }),
-        ),
-        (
-            "zero",
-            Box::new(|_, env| {
-                env.insert("WEZTERM_ATTENTION_HOST_PID".into(), "0".into());
-            }),
-        ),
-        (
-            "leading zero",
-            Box::new(|_, env| {
-                env.insert("WEZTERM_ATTENTION_HOST_PID".into(), "04000".into());
-            }),
-        ),
-        (
-            "signed",
-            Box::new(|_, env| {
-                env.insert("WEZTERM_ATTENTION_HOST_PID".into(), "+4000".into());
-            }),
-        ),
-        (
-            "negative",
-            Box::new(|_, env| {
-                env.insert("WEZTERM_ATTENTION_HOST_PID".into(), "-4000".into());
-            }),
-        ),
-        (
-            "spaced",
-            Box::new(|_, env| {
-                env.insert("WEZTERM_ATTENTION_HOST_PID".into(), " 4000".into());
-            }),
-        ),
-        (
-            "not a number",
-            Box::new(|_, env| {
-                env.insert("WEZTERM_ATTENTION_HOST_PID".into(), "$PPID".into());
-            }),
-        ),
-        (
-            "overflowing",
-            Box::new(|_, env| {
-                env.insert("WEZTERM_ATTENTION_HOST_PID".into(), "2147483648".into());
-            }),
-        ),
-        (
-            "far overflowing",
-            Box::new(|_, env| {
-                env.insert(
-                    "WEZTERM_ATTENTION_HOST_PID".into(),
-                    "99999999999999999999999".into(),
-                );
-            }),
-        ),
-        (
-            "a relay forwarding the agent's assertion",
-            Box::new(|setup, _| {
-                setup.processes.set(
+            }
+        });
+    }
+    let cases: [(&str, EnvArrangement); _] = [
+        ("a relay forwarding the agent's assertion", |setup, _| {
+            setup.processes.set(
+                6000,
+                ProcessRead::Found(process_facts(
                     6000,
-                    ProcessRead::Found(process_facts(
-                        6000,
-                        SHELL_PID,
-                        ControllingTerminal::Device(PANE_TTY_DEVICE),
-                    )),
-                );
-                setup
-                    .processes
-                    .change(HOOK_PID, |hook| hook.parent_pid = 6000);
-            }),
-        ),
+                    SHELL_PID,
+                    ControllingTerminal::Device(PANE_TTY_DEVICE),
+                )),
+            );
+            setup
+                .processes
+                .change(HOOK_PID, |hook| hook.parent_pid = 6000);
+        }),
         (
             "a retained helper shell between agent and hook",
-            Box::new(|setup, _| {
-                setup.processes.set(
-                    4500,
-                    ProcessRead::Found(process_facts(4500, AGENT_PID, ControllingTerminal::Absent)),
-                );
-                setup
-                    .processes
-                    .change(HOOK_PID, |hook| hook.parent_pid = 4500);
-            }),
+            |setup, _| interpose_helper_shell(setup),
         ),
-        (
-            "a traced hook",
-            Box::new(|setup, _| setup.processes.change(HOOK_PID, |hook| hook.traced = true)),
-        ),
-        (
-            "an orphaned hook",
-            Box::new(|setup, env| {
-                setup.processes.change(HOOK_PID, |hook| hook.parent_pid = 1);
-                env.insert("WEZTERM_ATTENTION_HOST_PID".into(), "1".into());
-            }),
-        ),
-        (
-            "a parent of another user",
-            Box::new(|setup, _| setup.processes.change(AGENT_PID, |agent| agent.uid = 0)),
-        ),
-        (
-            "a parent that has exited",
-            Box::new(|setup, _| {
-                setup
-                    .processes
-                    .change(AGENT_PID, |agent| agent.zombie = true)
-            }),
-        ),
-        (
-            "a parent that cannot be read",
-            Box::new(|setup, _| setup.processes.set(AGENT_PID, ProcessRead::Unknown)),
-        ),
-        (
-            "a hook that cannot be read",
-            Box::new(|setup, _| setup.processes.set(HOOK_PID, ProcessRead::Unknown)),
-        ),
+        ("a traced hook", |setup, _| {
+            setup.processes.change(HOOK_PID, |hook| hook.traced = true)
+        }),
+        ("an orphaned hook", |setup, env| {
+            setup.processes.change(HOOK_PID, |hook| hook.parent_pid = 1);
+            env.insert("WEZTERM_ATTENTION_HOST_PID".into(), "1".into());
+        }),
+        ("a parent of another user", |setup, _| {
+            setup.processes.change(AGENT_PID, |agent| agent.uid = 0)
+        }),
+        ("a parent that has exited", |setup, _| {
+            setup
+                .processes
+                .change(AGENT_PID, |agent| agent.zombie = true)
+        }),
+        ("a parent that cannot be read", |setup, _| {
+            setup.processes.set(AGENT_PID, ProcessRead::Unknown)
+        }),
+        ("a hook that cannot be read", |setup, _| {
+            setup.processes.set(HOOK_PID, ProcessRead::Unknown)
+        }),
         (
             "a parent pid given to another process while it is checked",
-            Box::new(|setup, _| {
-                let mut changed = setup.processes.facts(AGENT_PID);
-                changed.start.seconds += 1;
-                // Each event reads the parent twice: once to prove it, and
-                // once more at the end of the proof. The second reading differs.
-                let reads = std::sync::atomic::AtomicUsize::new(0);
-                *setup.processes.on_read.lock().unwrap() = Some(std::sync::Arc::new(move |pid| {
-                    if pid != AGENT_PID {
-                        return None;
-                    }
-                    let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    read.is_multiple_of(2)
-                        .then(|| ProcessRead::Found(changed.clone()))
-                }));
-            }),
+            |setup, _| {
+                change_second_process_read(setup, AGENT_PID, |facts| facts.start.seconds += 1);
+            },
         ),
-        (
-            "a hook reparented while it is checked",
-            Box::new(|setup, _| {
-                let mut orphaned = setup.processes.facts(HOOK_PID);
-                orphaned.parent_pid = 1;
-                let reads = std::sync::atomic::AtomicUsize::new(0);
-                *setup.processes.on_read.lock().unwrap() = Some(std::sync::Arc::new(move |pid| {
-                    if pid != HOOK_PID {
-                        return None;
-                    }
-                    let read = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    read.is_multiple_of(2)
-                        .then(|| ProcessRead::Found(orphaned.clone()))
-                }));
-            }),
-        ),
+        ("a hook reparented while it is checked", |setup, _| {
+            change_second_process_read(setup, HOOK_PID, |facts| facts.parent_pid = 1);
+        }),
     ];
     for (label, arrange) in cases {
-        let setup = Setup::new();
-        let claim = self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID);
-        install(&setup, &claim);
-        let mut env = setup.agent_env();
-        apply_provider_event(
-            &event("codex", "SessionStart", "s", json!({"source":"startup"})),
-            &env,
-            "00000000000000000200",
-            &setup.ports(),
-        )
-        .expect("start applies");
-        arrange(&setup, &mut env);
-        let before = records(&setup);
-        for event in every_action() {
-            let diagnostic = refused(&setup, &env, &event);
-            assert_eq!(
-                diagnostic.code,
-                DiagnosticCode::SelfClaimParentUnverified,
-                "{label}: {diagnostic:?}"
-            );
-        }
-        assert_eq!(records(&setup), before, "{label}");
-        assert_eq!(stored_claim(&setup).as_ref(), Some(&claim), "{label}");
+        assert_origin_refused(label, arrange);
     }
 }
 
-#[test]
-fn a_hook_under_another_parent_is_told_the_registration_that_works() {
+/// Show the changed facts on the second read of each two-read proof.
+fn change_second_process_read(setup: &Setup, pid: i32, change: impl FnOnce(&mut ProcessFacts)) {
+    let mut changed = setup.processes.facts(pid);
+    change(&mut changed);
+    let reads = AtomicUsize::new(0);
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |requested| {
+        if requested != pid {
+            return None;
+        }
+        let read = reads.fetch_add(1, Ordering::SeqCst) + 1;
+        read.is_multiple_of(2)
+            .then(|| ProcessRead::Found(changed.clone()))
+    }));
+}
+
+fn assert_origin_refused(label: &str, arrange: impl FnOnce(&Setup, &mut BTreeMap<String, String>)) {
     let setup = Setup::new();
+    let claim = self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID);
+    install(&setup, &claim);
+    let mut env = setup.agent_env();
+    apply_as(&setup, &env, &start("codex", "s"), "00000000000000000200");
+    arrange(&setup, &mut env);
+    let before = records(&setup);
+    for event in every_action() {
+        let diagnostic = refused(&setup, &env, &event);
+        assert_eq!(
+            diagnostic.code,
+            DiagnosticCode::SelfClaimParentUnverified,
+            "{label}: {}: {diagnostic:?}",
+            event.source_event
+        );
+    }
+    assert_eq!(records(&setup), before, "{label}");
+    assert_eq!(stored_claim(&setup).as_ref(), Some(&claim), "{label}");
+}
+
+/// Leave a helper shell between the agent and the hook that names it.
+pub(super) fn interpose_helper_shell(setup: &Setup) {
     setup.processes.set(
         4500,
         ProcessRead::Found(process_facts(4500, AGENT_PID, ControllingTerminal::Absent)),
@@ -595,6 +541,12 @@ fn a_hook_under_another_parent_is_told_the_registration_that_works() {
     setup
         .processes
         .change(HOOK_PID, |hook| hook.parent_pid = 4500);
+}
+
+#[test]
+fn a_hook_under_another_parent_is_told_the_registration_that_works() {
+    let setup = Setup::new();
+    interpose_helper_shell(&setup);
     let diagnostic = refused(&setup, &setup.agent_env(), &start("claude", "s"));
     assert_eq!(diagnostic.code, DiagnosticCode::SelfClaimParentUnverified);
     for part in [
@@ -617,166 +569,131 @@ fn a_detached_hook_and_one_that_holds_the_terminal_both_prove_their_agent() {
             ControllingTerminal::Device(PANE_TTY_DEVICE),
         ),
     ] {
-        let setup = Setup::new();
-        setup
-            .processes
-            .change(HOOK_PID, |hook| hook.terminal = hook_terminal);
-        install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
+        let setup = seeded_agent_claim();
+        setup.processes.set_terminal(HOOK_PID, hook_terminal);
         let env = setup.agent_env();
-        for (name, patch, disposition, observation) in [
+        for (name, patch, observation) in [
             (
                 "SessionStart",
                 json!({"source":"startup"}),
-                "applied",
                 "00000000000000000300",
             ),
             (
                 "UserPromptSubmit",
                 json!({"prompt":"go"}),
-                "applied",
                 "00000000000000000400",
             ),
             (
                 "Stop",
                 json!({"stop_hook_active":false}),
-                "applied",
                 "00000000000000000500",
             ),
         ] {
-            let result = apply_provider_event(
-                &event("claude", name, "s", patch),
+            let result = apply_as(
+                &setup,
                 &env,
+                &event("claude", name, "s", patch),
                 observation,
-                &setup.ports(),
-            )
-            .expect("event applies");
-            assert_eq!(result.disposition, disposition, "{label}: {name}");
+            );
+            assert_eq!(result.disposition, "applied", "{label}: {name}: {result:?}");
         }
     }
 }
 
 #[test]
 fn only_a_known_absent_terminal_lets_the_parent_s_terminal_decide() {
-    let setup = Setup::new();
-    install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
     let tool = event("codex", "PreToolUse", "s", json!({"tool_name":"shell"}));
-    let cases: Vec<(&str, &str, Arrangement)> = vec![
+    let cases: [(&str, &str, Arrangement); _] = [
         (
             "a hook whose terminal cannot be read",
             "probe_unavailable",
-            Box::new(|setup| {
-                setup.processes.change(HOOK_PID, |hook| {
-                    hook.terminal = ControllingTerminal::Unknown
-                })
-            }),
+            |setup| {
+                setup
+                    .processes
+                    .set_terminal(HOOK_PID, ControllingTerminal::Unknown)
+            },
         ),
         (
             "a hook on another terminal, with its agent on the pane's",
             "unsafe_tty",
-            Box::new(|setup| {
-                setup.processes.change(HOOK_PID, |hook| {
-                    hook.terminal = ControllingTerminal::Device(PANE_TTY_DEVICE + 1)
-                })
-            }),
+            |setup| {
+                setup
+                    .processes
+                    .set_terminal(HOOK_PID, ControllingTerminal::Device(PANE_TTY_DEVICE + 1))
+            },
         ),
         (
             "an agent whose terminal cannot be read",
             "probe_unavailable",
-            Box::new(|setup| {
-                setup.processes.change(AGENT_PID, |agent| {
-                    agent.terminal = ControllingTerminal::Unknown
-                })
-            }),
+            |setup| {
+                setup
+                    .processes
+                    .set_terminal(AGENT_PID, ControllingTerminal::Unknown)
+            },
         ),
         (
             "an agent with no terminal either",
             "session_detached",
-            Box::new(|setup| {
-                setup.processes.change(AGENT_PID, |agent| {
-                    agent.terminal = ControllingTerminal::Absent
-                })
-            }),
+            |setup| {
+                setup
+                    .processes
+                    .set_terminal(AGENT_PID, ControllingTerminal::Absent)
+            },
         ),
-        (
-            "an agent in tmux inside the pane",
-            "unsafe_tty",
-            Box::new(|setup| {
-                setup.processes.change(AGENT_PID, |agent| {
-                    agent.terminal = ControllingTerminal::Device(PANE_TTY_DEVICE + 7)
-                })
-            }),
-        ),
+        ("an agent in tmux inside the pane", "unsafe_tty", |setup| {
+            setup
+                .processes
+                .set_terminal(AGENT_PID, ControllingTerminal::Device(PANE_TTY_DEVICE + 7))
+        }),
         (
             "a pane terminal that is not a terminal device",
             "unsafe_tty",
-            Box::new(|setup| setup.processes.devices.lock().unwrap().clear()),
+            |setup| setup.processes.devices.lock().unwrap().clear(),
         ),
         (
             "a boot session id that cannot be read",
             "probe_unavailable",
-            Box::new(|setup| *setup.processes.boot.lock().unwrap() = None),
+            |setup| *setup.processes.boot.lock().unwrap() = None,
         ),
     ];
-    let before = records(&setup);
     for (label, code, arrange) in cases {
-        let setup_state = (
-            setup.processes.table.lock().unwrap().clone(),
-            setup.processes.devices.lock().unwrap().clone(),
-            setup.processes.boot.lock().unwrap().clone(),
-        );
+        let setup = seeded_agent_claim();
+        let before = records(&setup);
         arrange(&setup);
         let diagnostic = refused(&setup, &setup.agent_env(), &tool);
         assert_eq!(diagnostic.code.as_str(), code, "{label}: {diagnostic:?}");
-        *setup.processes.table.lock().unwrap() = setup_state.0;
-        *setup.processes.devices.lock().unwrap() = setup_state.1;
-        *setup.processes.boot.lock().unwrap() = setup_state.2;
+        assert_eq!(records(&setup), before, "{label}");
     }
-    assert_eq!(records(&setup), before);
 }
 
 #[test]
 fn a_session_start_needs_the_mux_to_list_the_pane_once_on_the_agent_s_terminal() {
-    let cases: Vec<(&str, &str, Arrangement)> = vec![
-        (
-            "a listing that fails",
-            "realm_unavailable",
-            Box::new(|setup| setup.panes.set(None)),
-        ),
-        (
-            "a listing without the pane",
-            "unsafe_tty",
-            Box::new(|setup| {
-                setup.panes.set(Some(vec![PaneRow {
-                    pane_id: "43".into(),
-                    tty_name: Some(setup.tty.path.clone()),
-                }]))
-            }),
-        ),
-        (
-            "a listing with the pane twice",
-            "unsafe_tty",
-            Box::new(|setup| {
-                let row = PaneRow {
-                    pane_id: "42".into(),
-                    tty_name: Some(setup.tty.path.clone()),
-                };
-                setup.panes.set(Some(vec![row.clone(), row]))
-            }),
-        ),
-        (
-            "a pane listed with no terminal",
-            "unsafe_tty",
-            Box::new(|setup| {
-                setup.panes.set(Some(vec![PaneRow {
-                    pane_id: "42".into(),
-                    tty_name: None,
-                }]))
-            }),
-        ),
+    let cases: [(&str, &str, Arrangement); _] = [
+        ("a listing that fails", "realm_unavailable", |setup| {
+            setup.panes.set(None)
+        }),
+        ("a listing without the pane", "unsafe_tty", |setup| {
+            setup.panes.set(Some(vec![PaneRow {
+                pane_id: "43".into(),
+                tty_name: Some(setup.tty.path.clone()),
+            }]))
+        }),
+        ("a listing with the pane twice", "unsafe_tty", |setup| {
+            let row = PaneRow {
+                pane_id: "42".into(),
+                tty_name: Some(setup.tty.path.clone()),
+            };
+            setup.panes.set(Some(vec![row.clone(), row]))
+        }),
+        ("a pane listed with no terminal", "unsafe_tty", |setup| {
+            setup.panes.set(Some(vec![PaneRow {
+                pane_id: "42".into(),
+                tty_name: None,
+            }]))
+        }),
     ];
     for (label, code, arrange) in cases {
-        let setup = Setup::new();
-        install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
+        let setup = seeded_agent_claim();
         arrange(&setup);
         let before = records(&setup);
         let diagnostic = refused(&setup, &setup.agent_env(), &start("codex", "s"));
@@ -787,15 +704,11 @@ fn a_session_start_needs_the_mux_to_list_the_pane_once_on_the_agent_s_terminal()
 
 #[test]
 fn a_socket_replaced_while_the_agent_is_checked_proves_nothing() {
-    let setup = Setup::new();
-    install(&setup, &self_owned_claim(&setup, AGENT_LAUNCH, AGENT_PID));
+    let setup = seeded_agent_claim();
     let socket = PathBuf::from(&setup.env["WEZTERM_UNIX_SOCKET"]);
-    let replacement = std::sync::Arc::new(Mutex::new(None::<UnixListener>));
-    let slot = replacement.clone();
-    *setup.panes.on_list.lock().unwrap() = Some(std::sync::Arc::new(move || {
-        let _ = fs::remove_file(&socket);
-        std::thread::sleep(Duration::from_millis(5));
-        *slot.lock().unwrap() = Some(UnixListener::bind(&socket).expect("rebind socket"));
+    let replacement = Mutex::new(None::<UnixListener>);
+    *setup.panes.on_list.lock().unwrap() = Some(Arc::new(move || {
+        *replacement.lock().unwrap() = Some(rebind_socket(&socket));
     }));
     let before = records(&setup);
     let diagnostic = refused(&setup, &setup.agent_env(), &start("codex", "s"));
@@ -805,6 +718,12 @@ fn a_socket_replaced_while_the_agent_is_checked_proves_nothing() {
         "{diagnostic:?}"
     );
     assert_eq!(records(&setup), before);
+}
+
+fn rebind_socket(path: &Path) -> UnixListener {
+    let _ = fs::remove_file(path);
+    thread::sleep(Duration::from_millis(5));
+    UnixListener::bind(path).expect("rebind socket")
 }
 
 pub(super) fn start(provider: &str, session: &str) -> ProviderEvent {
@@ -824,6 +743,7 @@ pub(super) fn start_from(provider: &str, session: &str, source: &str) -> Provide
     }
 }
 
+#[track_caller]
 pub(super) fn apply_as(
     setup: &Setup,
     env: &BTreeMap<String, String>,
@@ -888,9 +808,7 @@ fn an_agent_s_first_session_start_claims_the_pane_for_its_own_process() {
         Uuid::parse_str(&launch).expect("a fresh launch id");
         assert!(!env.contains_key("WEZTERM_ATTENTION_LAUNCH_ID"));
         assert!(
-            setup_launch_dir(&setup, &launch)
-                .join("bindings")
-                .join(binding_id(provider, "s", &launch))
+            binding_dir(&setup, provider, "s", &launch)
                 .join("binding.json")
                 .exists()
         );
@@ -909,12 +827,7 @@ fn an_agent_s_first_session_start_claims_the_pane_for_its_own_process() {
 fn a_claim_the_terminal_refused_is_kept_and_published_at_the_next_session_start() {
     let setup = Setup::new();
     let env = setup.agent_env();
-    let refuse = |yes| {
-        setup
-            .tty
-            .refuses_writes
-            .store(yes, std::sync::atomic::Ordering::SeqCst)
-    };
+    let refuse = |yes| setup.tty.refuses_writes.store(yes, Ordering::SeqCst);
     refuse(true);
     let result = apply_as(&setup, &env, &start("claude", "s"), "00000000000000000200");
     assert_eq!(result.disposition, "applied");
@@ -988,15 +901,15 @@ fn only_a_session_start_claims_a_pane() {
         );
     }
     assert!(stored_claim(&setup).is_none());
-    assert_eq!(listings.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(listings.load(Ordering::SeqCst), 0);
 }
 
 /// Count the mux listings `setup` answers from here on.
-fn count_listings(setup: &Setup) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
-    let listings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+fn count_listings(setup: &Setup) -> Arc<AtomicUsize> {
+    let listings = Arc::new(AtomicUsize::new(0));
     let counted = listings.clone();
-    *setup.panes.on_list.lock().unwrap() = Some(std::sync::Arc::new(move || {
-        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *setup.panes.on_list.lock().unwrap() = Some(Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
     }));
     listings
 }
@@ -1008,7 +921,7 @@ fn a_later_event_proves_its_agent_against_the_claim_without_asking_the_mux() {
     let listings = count_listings(&setup);
     apply_as(&setup, &env, &start("claude", "s"), "00000000000000000200");
     assert_eq!(
-        listings.load(std::sync::atomic::Ordering::SeqCst),
+        listings.load(Ordering::SeqCst),
         1,
         "making the claim lists the pane"
     );
@@ -1045,16 +958,16 @@ fn a_later_event_proves_its_agent_against_the_claim_without_asking_the_mux() {
         assert_ne!(result.disposition, "ignored", "{name}: {result:?}");
         assert!(result.diagnostic.is_none(), "{name}: {result:?}");
     }
-    assert_eq!(listings.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(listings.load(Ordering::SeqCst), 1);
 }
 
 #[test]
 fn a_later_event_is_refused_unless_its_agent_still_runs_on_the_claim_s_terminal() {
-    let cases: Vec<(&str, &str, EnvArrangement)> = vec![
+    let cases: [(&str, &str, EnvArrangement); _] = [
         (
             "a claim recorded at another terminal",
             "unsafe_tty",
-            Box::new(|setup, _| {
+            |setup, _| {
                 let mut claim = stored_claim(setup).expect("claim");
                 claim["tty_path"] = json!("/dev/ttys778");
                 setup
@@ -1064,57 +977,42 @@ fn a_later_event_is_refused_unless_its_agent_still_runs_on_the_claim_s_terminal(
                     .unwrap()
                     .insert("/dev/ttys778".into(), PANE_TTY_DEVICE + 1);
                 install(setup, &claim);
-            }),
+            },
         ),
         (
             "a claim whose terminal was replaced since",
             "unsafe_tty",
-            Box::new(|setup, _| {
+            |setup, _| {
                 let mut claim = stored_claim(setup).expect("claim");
                 claim["tty_fingerprint"] = json!("e".repeat(64));
                 install(setup, &claim);
-            }),
+            },
         ),
-        (
-            "another agent in the pane",
-            "claim_stale",
-            Box::new(|setup, env| *env = start_agent(setup, 4100, 5100)),
-        ),
+        ("another agent in the pane", "claim_stale", |setup, env| {
+            *env = start_agent(setup, 4100, 5100)
+        }),
         (
             "the same pid, started at another time",
             "claim_stale",
-            Box::new(|setup, _| {
-                setup
-                    .processes
-                    .change(AGENT_PID, |agent| agent.start.microseconds += 1)
-            }),
+            |setup, _| reuse_agent_pid(setup),
         ),
-        (
-            "another boot session",
-            "claim_stale",
-            Box::new(|setup, _| {
-                *setup.processes.boot.lock().unwrap() =
-                    Some("1f9a7c3e-51b2-4d6e-8a1b-2c3d4e5f6a7b".into());
-            }),
-        ),
+        ("another boot session", "claim_stale", |setup, _| {
+            change_boot_session(setup)
+        }),
         (
             "the socket replaced while the agent is checked",
             "incarnation_changed",
-            Box::new(|setup, _| {
+            |setup, _| {
                 let socket = PathBuf::from(&setup.env["WEZTERM_UNIX_SOCKET"]);
-                let replaced = std::sync::atomic::AtomicBool::new(false);
+                let replaced = AtomicBool::new(false);
                 let holder = Mutex::new(None::<UnixListener>);
-                *setup.processes.on_read.lock().unwrap() = Some(std::sync::Arc::new(move |pid| {
-                    if pid == AGENT_PID && !replaced.swap(true, std::sync::atomic::Ordering::SeqCst)
-                    {
-                        let _ = fs::remove_file(&socket);
-                        std::thread::sleep(Duration::from_millis(5));
-                        *holder.lock().unwrap() =
-                            Some(UnixListener::bind(&socket).expect("rebind socket"));
+                *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
+                    if pid == AGENT_PID && !replaced.swap(true, Ordering::SeqCst) {
+                        *holder.lock().unwrap() = Some(rebind_socket(&socket));
                     }
                     None
                 }));
-            }),
+            },
         ),
     ];
     for (label, code, arrange) in cases {
@@ -1128,11 +1026,7 @@ fn a_later_event_is_refused_unless_its_agent_still_runs_on_the_claim_s_terminal(
         let diagnostic = refused(&setup, &env, &tool);
         assert_eq!(diagnostic.code.as_str(), code, "{label}: {diagnostic:?}");
         assert_eq!(records(&setup), before, "{label}");
-        assert_eq!(
-            listings.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "{label}"
-        );
+        assert_eq!(listings.load(Ordering::SeqCst), 0, "{label}");
     }
 }
 
@@ -1247,48 +1141,50 @@ fn sequential_agents_in_one_pane_get_distinct_launch_ids() {
     assert_ne!(first, second);
     assert_eq!(claim["owner_pid"], json!("4100"));
     assert!(
-        setup_launch_dir(&setup, &first)
-            .join("bindings")
-            .join(binding_id("claude", "a", &first))
+        binding_dir(&setup, "claude", "a", &first)
             .join("end.json")
             .exists(),
         "the first agent's records stay where they were"
     );
 }
 
+const GONE_AGENT_CASES: [(&str, Arrangement); 3] = [
+    ("killed without a session end", |setup| {
+        setup.processes.set(AGENT_PID, ProcessRead::Gone)
+    }),
+    ("its pid now another process's", reuse_agent_pid),
+    ("started before the machine rebooted", change_boot_session),
+];
+
+pub(super) fn reuse_agent_pid(setup: &Setup) {
+    setup
+        .processes
+        .change(AGENT_PID, |agent| agent.start.microseconds += 1);
+}
+
+pub(super) fn change_boot_session(setup: &Setup) {
+    *setup.processes.boot.lock().unwrap() = Some("1f9a7c3e-51b2-4d6e-8a1b-2c3d4e5f6a7b".into());
+}
+
+/// The first agent claims the pane for session "a" before the next agent arrives.
+fn start_successor() -> (Setup, Value, BTreeMap<String, String>) {
+    let setup = Setup::new();
+    apply_as(
+        &setup,
+        &setup.agent_env(),
+        &start("claude", "a"),
+        "00000000000000000200",
+    );
+    let first = stored_claim(&setup).expect("first claim");
+    let successor = start_agent(&setup, 4100, 5100);
+    (setup, first, successor)
+}
+
 #[test]
 fn a_successor_binds_after_its_predecessor_is_proven_gone() {
-    let cases: Vec<(&str, Arrangement)> = vec![
-        (
-            "killed without a session end",
-            Box::new(|setup| setup.processes.set(AGENT_PID, ProcessRead::Gone)),
-        ),
-        (
-            "its pid now another process's",
-            Box::new(|setup| {
-                setup
-                    .processes
-                    .change(AGENT_PID, |agent| agent.start.microseconds += 1)
-            }),
-        ),
-        (
-            "started before the machine rebooted",
-            Box::new(|setup| {
-                *setup.processes.boot.lock().unwrap() =
-                    Some("1f9a7c3e-51b2-4d6e-8a1b-2c3d4e5f6a7b".into());
-            }),
-        ),
-    ];
-    for (label, retire) in cases {
-        let setup = Setup::new();
-        apply_as(
-            &setup,
-            &setup.agent_env(),
-            &start("claude", "a"),
-            "00000000000000000200",
-        );
-        let first = launch_of(&stored_claim(&setup).expect("first claim"));
-        let second_env = start_agent(&setup, 4100, 5100);
+    for (label, retire) in GONE_AGENT_CASES {
+        let (setup, first, second_env) = start_successor();
+        let first = launch_of(&first);
         retire(&setup);
         assert_eq!(
             apply_as(
@@ -1314,33 +1210,19 @@ fn a_successor_binds_after_its_predecessor_is_proven_gone() {
 
 #[test]
 fn a_running_or_unreadable_owner_keeps_the_pane() {
-    let cases: Vec<(&str, &str, Arrangement)> = vec![
-        ("still running", "claim_stale", Box::new(|_| {})),
-        (
-            "exited and not yet reaped",
-            "probe_unavailable",
-            Box::new(|setup| {
-                setup
-                    .processes
-                    .change(AGENT_PID, |agent| agent.zombie = true)
-            }),
-        ),
-        (
-            "unreadable",
-            "probe_unavailable",
-            Box::new(|setup| setup.processes.set(AGENT_PID, ProcessRead::Unknown)),
-        ),
+    let cases: [(&str, &str, Arrangement); _] = [
+        ("still running", "claim_stale", |_| {}),
+        ("exited and not yet reaped", "probe_unavailable", |setup| {
+            setup
+                .processes
+                .change(AGENT_PID, |agent| agent.zombie = true)
+        }),
+        ("unreadable", "probe_unavailable", |setup| {
+            setup.processes.set(AGENT_PID, ProcessRead::Unknown)
+        }),
     ];
     for (label, code, arrange) in cases {
-        let setup = Setup::new();
-        apply_as(
-            &setup,
-            &setup.agent_env(),
-            &start("claude", "a"),
-            "00000000000000000200",
-        );
-        let claim = stored_claim(&setup).expect("first claim");
-        let second_env = start_agent(&setup, 4100, 5100);
+        let (setup, claim, second_env) = start_successor();
         arrange(&setup);
         let before = records(&setup);
         let diagnostic = refused(&setup, &second_env, &start("claude", "b"));
@@ -1350,15 +1232,7 @@ fn a_running_or_unreadable_owner_keeps_the_pane() {
     }
     // A boot id this machine cannot read proves nothing about any owner, and
     // leaves the new agent unproven too.
-    let setup = Setup::new();
-    apply_as(
-        &setup,
-        &setup.agent_env(),
-        &start("claude", "a"),
-        "00000000000000000200",
-    );
-    let claim = stored_claim(&setup).expect("first claim");
-    let second_env = start_agent(&setup, 4100, 5100);
+    let (setup, claim, second_env) = start_successor();
     setup.processes.set(AGENT_PID, ProcessRead::Gone);
     *setup.processes.boot.lock().unwrap() = None;
     assert_eq!(
@@ -1377,15 +1251,8 @@ fn a_running_or_unreadable_owner_keeps_the_pane() {
 fn any_session_start_takes_the_pane_from_an_exited_agent_and_no_other_event_does() {
     let tool = event("claude", "PreToolUse", "b", json!({"tool_name":"Bash"}));
     for source in ["startup", "compact", "clear", "resume"] {
-        let setup = Setup::new();
-        apply_as(
-            &setup,
-            &setup.agent_env(),
-            &start("claude", "a"),
-            "00000000000000000200",
-        );
-        let first = launch_of(&stored_claim(&setup).expect("first claim"));
-        let second_env = start_agent(&setup, 4100, 5100);
+        let (setup, first, second_env) = start_successor();
+        let first = launch_of(&first);
         let before = records(&setup);
         assert_eq!(
             refused(&setup, &second_env, &start_from("claude", "b", source)).code,
@@ -1428,9 +1295,9 @@ fn two_racing_first_hooks_of_one_agent_end_with_one_claim_both_resolve_to() {
     let setup = Setup::new();
     let env = setup.agent_env();
     // Both hooks have proven their agent before either takes the claim lock.
-    let proven = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let proven = Arc::new(std::sync::Barrier::new(2));
     let gate = proven.clone();
-    *setup.panes.on_list.lock().unwrap() = Some(std::sync::Arc::new(move || {
+    *setup.panes.on_list.lock().unwrap() = Some(Arc::new(move || {
         gate.wait();
     }));
     let results: Vec<_> = thread::scope(|scope| {
@@ -1569,19 +1436,16 @@ fn the_registered_hook_command_hands_the_agent_s_own_pid_to_the_writer() {
 
 #[test]
 fn a_claim_removes_a_stale_absence_probe_only_inside_the_state_root() {
-    let claims: Vec<(&str, Arrangement)> = vec![
-        ("a shell claim", Box::new(|setup| setup.claim())),
-        (
-            "an agent's own claim",
-            Box::new(|setup| {
-                apply_as(
-                    setup,
-                    &setup.agent_env(),
-                    &start("claude", "s"),
-                    "00000000000000000200",
-                );
-            }),
-        ),
+    let claims: [(&str, Arrangement); _] = [
+        ("a shell claim", |setup| setup.claim()),
+        ("an agent's own claim", |setup| {
+            apply_as(
+                setup,
+                &setup.agent_env(),
+                &start("claude", "s"),
+                "00000000000000000200",
+            );
+        }),
     ];
     for (label, claim) in claims {
         // Inside the state root, a new claim makes the probe stale and
@@ -1595,16 +1459,11 @@ fn a_claim_removes_a_stale_absence_probe_only_inside_the_state_root() {
         assert!(!pane.join("absence-probe.json").exists(), "{label}");
 
         let setup = Setup::new();
-        let pane = claim_path(&setup).parent().unwrap().to_path_buf();
-        let outside = setup._scratch.0.join("outside");
-        fs::create_dir_all(outside.join("absence-probe.json")).unwrap();
-        fs::write(outside.join("absence-probe.json/kept.txt"), "kept\n").unwrap();
-        fs::create_dir_all(pane.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&outside, &pane).unwrap();
+        let kept = plant_outside_pane(&setup, Path::new("absence-probe.json"));
         claim(&setup);
         assert!(stored_claim(&setup).is_some(), "{label}: the claim is made");
         assert_eq!(
-            fs::read_to_string(outside.join("absence-probe.json/kept.txt")).ok(),
+            fs::read_to_string(kept).ok(),
             Some("kept\n".to_owned()),
             "{label}: removed something outside the state root"
         );
@@ -1616,8 +1475,7 @@ fn a_claim_kept_as_it_stands_still_removes_a_stale_absence_probe() {
     // A sweep takes the probe as a first sighting of the pane gone. Keeping
     // a claim has just seen the pane, so the probe must not stay to pair
     // with a later sighting.
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     let claim = stored_claim(&setup).expect("the claim is made");
     let probe = claim_path(&setup).with_file_name("absence-probe.json");
     fs::write(&probe, "{}").unwrap();
@@ -1649,26 +1507,20 @@ fn a_pi_clear_removes_its_review_only_inside_the_state_root() {
         "{}.json",
         wezterm_attention::protocol::sha256_hex(b"pi-bus")
     );
-    let pi_env: Vec<(&str, ClaimedEnv)> = vec![
-        (
-            "a shell claim",
-            Box::new(|setup| {
-                setup.claim();
-                setup.env.clone()
-            }),
-        ),
-        ("an agent's own claim", Box::new(|setup| setup.agent_env())),
+    let pi_env: [(&str, ClaimedEnv); _] = [
+        ("a shell claim", |setup| {
+            setup.claim();
+            setup.env.clone()
+        }),
+        ("an agent's own claim", |setup| setup.agent_env()),
     ];
     let clear = event("pi", "bus", "s", json!({"state":"clear"}));
+    let review_path = Path::new("reviews").join(review_name);
     for (label, env_for) in pi_env {
         // Inside the state root, the clear removes the review it ends.
         let setup = Setup::new();
         let env = env_for(&setup);
-        let review = claim_path(&setup)
-            .parent()
-            .unwrap()
-            .join("reviews")
-            .join(&review_name);
+        let review = claim_path(&setup).parent().unwrap().join(&review_path);
         apply_as(&setup, &env, &start("pi", "s"), "00000000000000000200");
         let marked = event("pi", "bus", "s", json!({"state":"review"}));
         apply_as(&setup, &env, &marked, "00000000000000000300");
@@ -1679,23 +1531,32 @@ fn a_pi_clear_removes_its_review_only_inside_the_state_root() {
         // Through a pane directory that links outside the root, whatever
         // stands at the review's name is kept and the clear still lands.
         let setup = Setup::new();
-        let pane = claim_path(&setup).parent().unwrap().to_path_buf();
-        let outside = setup._scratch.0.join("outside");
-        let planted = outside.join("reviews").join(&review_name);
-        fs::create_dir_all(&planted).unwrap();
-        fs::write(planted.join("kept.txt"), "kept\n").unwrap();
-        fs::create_dir_all(pane.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&outside, &pane).unwrap();
+        let kept = plant_outside_pane(&setup, &review_path);
         let env = env_for(&setup);
         apply_as(&setup, &env, &start("pi", "s"), "00000000000000000200");
         let cleared = apply_as(&setup, &env, &clear, "00000000000000000300");
         assert_ne!(cleared.disposition, "ignored", "{label}");
         assert_eq!(
-            fs::read_to_string(planted.join("kept.txt")).ok(),
+            fs::read_to_string(kept).ok(),
             Some("kept\n".to_owned()),
             "{label}: removed something outside the state root"
         );
     }
+}
+
+/// Point the pane directory outside the state root, with a sentinel under the
+/// path a writer would remove. Return the sentinel's actual path.
+fn plant_outside_pane(setup: &Setup, relative: &Path) -> PathBuf {
+    let claim = claim_path(setup);
+    let pane = claim.parent().expect("pane directory");
+    let outside = setup._scratch.0.join("outside");
+    let planted = outside.join(relative);
+    fs::create_dir_all(&planted).expect("prepare outside directory");
+    let kept = planted.join("kept.txt");
+    fs::write(&kept, "kept\n").expect("plant the sentinel");
+    fs::create_dir_all(pane.parent().unwrap()).expect("prepare pane directory parent");
+    std::os::unix::fs::symlink(&outside, pane).expect("link the pane outside the state root");
+    kept
 }
 
 /// An agent that claimed the pane for itself and is thinking in session "s".
@@ -1706,9 +1567,7 @@ fn thinking_agent(setup: &Setup) -> PathBuf {
     let prompt = event("claude", "UserPromptSubmit", "s", json!({"prompt":"go"}));
     apply_as(setup, &env, &prompt, "00000000000000000300");
     let launch = launch_of(&stored_claim(setup).expect("the agent's claim"));
-    let binding = setup_launch_dir(setup, &launch)
-        .join("bindings")
-        .join(binding_id("claude", "s", &launch));
+    let binding = binding_dir(setup, "claude", "s", &launch);
     let activity: Value =
         serde_json::from_slice(&fs::read(binding.join("activity.json")).expect("activity"))
             .expect("activity JSON");
@@ -1731,28 +1590,7 @@ fn return_to_prompt(setup: &Setup) -> Option<wezterm_attention::lifecycle::Lifec
 
 #[test]
 fn the_prompt_clears_the_activity_of_an_agent_proven_gone() {
-    let cases: Vec<(&str, Arrangement)> = vec![
-        (
-            "killed without a session end",
-            Box::new(|setup| setup.processes.set(AGENT_PID, ProcessRead::Gone)),
-        ),
-        (
-            "its pid now another process's",
-            Box::new(|setup| {
-                setup
-                    .processes
-                    .change(AGENT_PID, |agent| agent.start.microseconds += 1)
-            }),
-        ),
-        (
-            "started before the machine rebooted",
-            Box::new(|setup| {
-                *setup.processes.boot.lock().unwrap() =
-                    Some("1f9a7c3e-51b2-4d6e-8a1b-2c3d4e5f6a7b".into());
-            }),
-        ),
-    ];
-    for (label, retire) in cases {
+    for (label, retire) in GONE_AGENT_CASES {
         let setup = Setup::new();
         let binding = thinking_agent(&setup);
         let claim = stored_claim(&setup);
@@ -1770,27 +1608,20 @@ fn the_prompt_clears_the_activity_of_an_agent_proven_gone() {
 
 #[test]
 fn the_prompt_leaves_activity_whose_agent_is_not_proven_gone() {
-    let cases: Vec<(&str, Arrangement)> = vec![
-        ("still running, or suspended", Box::new(|_| {})),
-        (
-            "exited and not yet reaped",
-            Box::new(|setup| {
-                setup
-                    .processes
-                    .change(AGENT_PID, |agent| agent.zombie = true)
-            }),
-        ),
-        (
-            "unreadable",
-            Box::new(|setup| setup.processes.set(AGENT_PID, ProcessRead::Unknown)),
-        ),
-        (
-            "gone, on a machine whose boot id cannot be read",
-            Box::new(|setup| {
-                setup.processes.set(AGENT_PID, ProcessRead::Gone);
-                *setup.processes.boot.lock().unwrap() = None;
-            }),
-        ),
+    let cases: [(&str, Arrangement); _] = [
+        ("still running, or suspended", |_| {}),
+        ("exited and not yet reaped", |setup| {
+            setup
+                .processes
+                .change(AGENT_PID, |agent| agent.zombie = true)
+        }),
+        ("unreadable", |setup| {
+            setup.processes.set(AGENT_PID, ProcessRead::Unknown)
+        }),
+        ("gone, on a machine whose boot id cannot be read", |setup| {
+            setup.processes.set(AGENT_PID, ProcessRead::Gone);
+            *setup.processes.boot.lock().unwrap() = None;
+        }),
     ];
     for (label, arrange) in cases {
         let setup = Setup::new();
@@ -1803,8 +1634,7 @@ fn the_prompt_leaves_activity_whose_agent_is_not_proven_gone() {
 
     // A shell claim's activity ends at the prompt through the launch id its
     // commands inherit, never without it.
-    let setup = Setup::new();
-    setup.claim();
+    let setup = Setup::claimed();
     setup.apply(&start("claude", "s"), "00000000000000000200");
     setup.apply(
         &event("claude", "UserPromptSubmit", "s", json!({"prompt":"go"})),
@@ -1830,7 +1660,7 @@ fn a_claim_replaced_before_the_prompt_return_writes_keeps_its_activity() {
     // Another agent takes the pane while the old owner is being read: after
     // the claim was read, before the locks are taken.
     let (path, replacement) = (claim_path(&setup), successor.clone());
-    *setup.processes.on_read.lock().unwrap() = Some(std::sync::Arc::new(move |pid| {
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |pid| {
         if pid == AGENT_PID {
             atomic_replace(&path, &replacement).expect("replace the claim");
         }
@@ -1886,26 +1716,7 @@ fn a_launch_id_an_agent_s_own_claim_made_is_never_inherited() {
     }
     let prompt = prompt_return(&env, "00000000000000000600").expect("prompt return");
     assert_eq!(prompt.disposition, "ignored");
-    let marks: Vec<(&str, wezterm_attention::protocol::Result<_>)> = vec![
-        (
-            "mark activity",
-            apply_mark_activity(
-                &env,
-                "notify",
-                "tester",
-                None,
-                None,
-                None,
-                "00000000000000000600",
-                "00000000012345678900",
-            ),
-        ),
-        ("mark review", apply_mark_review(&env, "tester")),
-        (
-            "mark clear",
-            apply_mark_clear(&env, "tester", "00000000000000000600"),
-        ),
-    ];
+    let marks = MARK_WRITERS.map(|(label, write)| (label, write(&env, "00000000000000000600")));
     for (label, result) in marks {
         let error = result.expect_err(label);
         assert_eq!(error.diagnostic.code, DiagnosticCode::ClaimStale, "{label}");
@@ -1921,20 +1732,7 @@ fn hooks_publish_clears_the_activity_of_an_exited_agent_that_claimed_the_pane() 
     let binding = thinking_agent(&setup);
     // The fake agent started under another boot session than this machine's,
     // so the real process reader proves it gone.
-    let mut master = 0;
-    let mut slave = 0;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
+    let (master, slave) = crate::pty::open_pty();
     let stdin = unsafe { fs::File::from_raw_fd(libc::dup(slave)) };
     let output = rust_command(&setup)
         .env_remove("WEZTERM_ATTENTION_LAUNCH_ID")
