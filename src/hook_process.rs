@@ -4,7 +4,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) struct ChildSpec<'a> {
     pub(crate) command: Command,
@@ -42,8 +42,7 @@ pub(crate) fn direct_command(executable: &str) -> Option<Command> {
     let program = CString::new(executable).ok()?;
     let mut command = Command::new(executable);
     // The contract requires direct execution with no shell fallback on ENOEXEC.
-    // SAFETY: after fork we call only execv and read errno. The closure owns
-    // the program string and argv is a null-terminated array on the stack.
+    // SAFETY: after fork we call only execv and read errno; `program` is owned by the closure.
     unsafe {
         command.pre_exec(move || {
             let argv = [program.as_ptr(), std::ptr::null()];
@@ -56,7 +55,7 @@ pub(crate) fn direct_command(executable: &str) -> Option<Command> {
 
 fn nonblocking(pipe: &impl AsRawFd) -> bool {
     let fd = pipe.as_raw_fd();
-    // SAFETY: the pipe stays open for both calls. Neither command takes a pointer.
+    // SAFETY: `pipe` stays open across both fcntl calls; neither takes a pointer.
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
         flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
@@ -84,9 +83,7 @@ fn write_input(input: &mut Option<ChildStdin>, bytes: &mut &[u8]) -> io::Result<
 fn terminate(child: &mut Child, process_group: bool) -> Option<i32> {
     if process_group && let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: this invocation created the process group; killpg takes no pointers.
-        unsafe {
-            libc::killpg(group, libc::SIGKILL);
-        }
+        unsafe { libc::killpg(group, libc::SIGKILL) };
     }
     let _ = child.kill();
     child.wait().ok().and_then(|status| status.code())
@@ -101,18 +98,11 @@ fn wait_for_pipes(
     if remaining.is_zero() {
         return;
     }
-    let mut fds = [
-        libc::pollfd {
-            fd: -1,
-            events: 0,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: -1,
-            events: 0,
-            revents: 0,
-        },
-    ];
+    let mut fds = [libc::pollfd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    }; 2];
     let mut count = 0;
     if let Some(stdin) = input {
         fds[count] = libc::pollfd {
@@ -135,12 +125,10 @@ fn wait_for_pipes(
         .unwrap_or(1)
         .max(1);
     if count == 0 {
-        std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+        std::thread::sleep(Duration::from_millis(timeout_ms as u64));
     } else {
         // SAFETY: `fds` holds `count` valid initialized `pollfd` entries.
-        unsafe {
-            libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, timeout_ms);
-        }
+        unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, timeout_ms) };
     }
 }
 
@@ -163,48 +151,47 @@ pub(crate) fn run_child(mut spec: ChildSpec<'_>) -> ChildStop {
     let Ok(mut child) = spec.command.spawn() else {
         return ChildStop::NotStarted;
     };
+    let pg = spec.process_group;
     let mut bytes = spec.input.unwrap_or(&[]);
-    let mut input = if spec.input.is_some() {
-        let Some(stdin) = child.stdin.take() else {
+    let mut input = match (spec.input.is_some(), child.stdin.take()) {
+        (true, Some(stdin)) if nonblocking(&stdin) => (!bytes.is_empty()).then_some(stdin),
+        (true, None) => {
             return ChildStop::StdinFailed {
-                exit_code: terminate(&mut child, spec.process_group),
-            };
-        };
-        if !nonblocking(&stdin) {
-            return ChildStop::Failed {
-                exit_code: terminate(&mut child, spec.process_group),
+                exit_code: terminate(&mut child, pg),
             };
         }
-        (!bytes.is_empty()).then_some(stdin)
-    } else {
-        None
+        (true, Some(_)) => {
+            return ChildStop::Failed {
+                exit_code: terminate(&mut child, pg),
+            };
+        }
+        (false, _) => None,
     };
-    let mut output = if spec.stdout_limit.is_some() {
-        let Some(stdout) = child.stdout.take() else {
+    let mut output = match (spec.stdout_limit.is_some(), child.stdout.take()) {
+        (true, Some(stdout)) if nonblocking(&stdout) => Some(stdout),
+        (true, None) => {
             return ChildStop::StdoutFailed {
-                exit_code: terminate(&mut child, spec.process_group),
-            };
-        };
-        if !nonblocking(&stdout) {
-            return ChildStop::Failed {
-                exit_code: terminate(&mut child, spec.process_group),
+                exit_code: terminate(&mut child, pg),
             };
         }
-        Some(stdout)
-    } else {
-        None
+        (true, Some(_)) => {
+            return ChildStop::Failed {
+                exit_code: terminate(&mut child, pg),
+            };
+        }
+        (false, _) => None,
     };
     let mut captured = Vec::new();
     let mut exit = None;
     loop {
         if Instant::now() >= spec.deadline {
             return ChildStop::TimedOut {
-                exit_code: terminate(&mut child, spec.process_group),
+                exit_code: terminate(&mut child, pg),
             };
         }
         let Ok(mut progress) = write_input(&mut input, &mut bytes) else {
             return ChildStop::StdinFailed {
-                exit_code: terminate(&mut child, spec.process_group),
+                exit_code: terminate(&mut child, pg),
             };
         };
         if let (Some(limit), Some(reader)) = (spec.stdout_limit, output.as_mut()) {
@@ -219,14 +206,14 @@ pub(crate) fn run_child(mut spec: ChildSpec<'_>) -> ChildStop {
                     captured.extend_from_slice(&buffer[..count]);
                     if captured.len() > limit {
                         return ChildStop::OutputTooLarge {
-                            exit_code: terminate(&mut child, spec.process_group),
+                            exit_code: terminate(&mut child, pg),
                         };
                     }
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
                 Err(_) => {
                     return ChildStop::StdoutFailed {
-                        exit_code: terminate(&mut child, spec.process_group),
+                        exit_code: terminate(&mut child, pg),
                     };
                 }
             }
@@ -236,7 +223,7 @@ pub(crate) fn run_child(mut spec: ChildSpec<'_>) -> ChildStop {
                 Ok(status) => exit = status,
                 Err(_) => {
                     return ChildStop::Failed {
-                        exit_code: terminate(&mut child, spec.process_group),
+                        exit_code: terminate(&mut child, pg),
                     };
                 }
             }
@@ -244,7 +231,7 @@ pub(crate) fn run_child(mut spec: ChildSpec<'_>) -> ChildStop {
         if let Some(status) = exit {
             let stdin_incomplete = input.is_some();
             if !status.success() || stdin_incomplete {
-                if spec.process_group {
+                if pg {
                     terminate(&mut child, true);
                 }
                 return ChildStop::Exited {

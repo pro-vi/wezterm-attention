@@ -242,6 +242,42 @@ fn parse_jsonl_object(trimmed: &[u8]) -> Option<Value> {
     value.is_object().then_some(value)
 }
 
+enum TailStep<T> {
+    Continue,
+    Stop(T),
+}
+
+fn scan_tail_jsonl<T>(
+    tail: &TailBytes,
+    on_partial: impl FnOnce(bool) -> T,
+    mut on_step: impl FnMut(&Value, &str) -> TailStep<T>,
+    on_malformed: impl FnOnce() -> T,
+) -> Option<T> {
+    let mut lines = tail.bytes.rsplit(|&byte| byte == b'\n').peekable();
+    let mut saw_complete_line = false;
+    while let Some(raw) = lines.next() {
+        let is_first = lines.peek().is_none();
+        let trimmed = raw.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_first && tail.partial_first_line {
+            return Some(on_partial(saw_complete_line));
+        }
+        saw_complete_line = true;
+        let Some(step) = parse_jsonl_object(trimmed) else {
+            return Some(on_malformed());
+        };
+        let Some(step_type) = step.get("type").and_then(Value::as_str) else {
+            return Some(on_malformed());
+        };
+        if let TailStep::Stop(result) = on_step(&step, step_type) {
+            return Some(result);
+        }
+    }
+    None
+}
+
 /// Extract the latest assistant reply written for the current turn in
 /// `transcript_full.jsonl`. Scans backward line-by-line, stopping fail-closed
 /// at `USER_INPUT`, `ERROR_MESSAGE`, or any malformed non-blank row so a
@@ -253,44 +289,31 @@ pub fn last_reply_from_transcript(path: &Path, max_text_bytes: usize) -> ReplyRe
     let Some(tail) = read_tail_bytes(path, window) else {
         return ReplyRead::Absent;
     };
-    let mut lines = tail.bytes.rsplit(|&byte| byte == b'\n').peekable();
-    let mut saw_complete_line = false;
-    while let Some(raw) = lines.next() {
-        let is_first = lines.peek().is_none();
-        let trimmed = raw.trim_ascii();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if is_first && tail.partial_first_line {
-            return if !saw_complete_line {
-                ReplyRead::TooLarge
-            } else {
+    scan_tail_jsonl(
+        &tail,
+        |saw| {
+            if saw {
                 ReplyRead::Absent
-            };
-        }
-        saw_complete_line = true;
-        let Some(step) = parse_jsonl_object(trimmed) else {
-            return ReplyRead::Absent;
-        };
-        let Some(step_type) = step.get("type").and_then(Value::as_str) else {
-            return ReplyRead::Absent;
-        };
-        match step_type {
-            "USER_INPUT" | "ERROR_MESSAGE" => return ReplyRead::Absent,
-            "PLANNER_RESPONSE" => {
-                if let Some(content) = step.get("content").and_then(Value::as_str)
-                    && !content.is_empty()
-                {
-                    if content.len() > max_text_bytes {
-                        return ReplyRead::TooLarge;
-                    }
-                    return ReplyRead::Available(content.to_owned());
-                }
+            } else {
+                ReplyRead::TooLarge
             }
-            _ => {}
-        }
-    }
-    ReplyRead::Absent
+        },
+        |step, step_type| match step_type {
+            "USER_INPUT" | "ERROR_MESSAGE" => TailStep::Stop(ReplyRead::Absent),
+            "PLANNER_RESPONSE" => match step.get("content").and_then(Value::as_str) {
+                Some(content) if !content.is_empty() && content.len() > max_text_bytes => {
+                    TailStep::Stop(ReplyRead::TooLarge)
+                }
+                Some(content) if !content.is_empty() => {
+                    TailStep::Stop(ReplyRead::Available(content.to_owned()))
+                }
+                _ => TailStep::Continue,
+            },
+            _ => TailStep::Continue,
+        },
+        || ReplyRead::Absent,
+    )
+    .unwrap_or(ReplyRead::Absent)
 }
 
 /// Whether the last row of `transcript_full.jsonl` is an `ERROR_MESSAGE` step,
@@ -301,19 +324,13 @@ pub fn ends_on_error_message(path: &Path) -> bool {
     let Some(tail) = read_tail_bytes(path, TRANSCRIPT_PROMPT_WINDOW_BYTES) else {
         return false;
     };
-    let mut lines = tail.bytes.rsplit(|&byte| byte == b'\n').peekable();
-    while let Some(raw) = lines.next() {
-        let trimmed = raw.trim_ascii();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if lines.peek().is_none() && tail.partial_first_line {
-            return false;
-        }
-        return parse_jsonl_object(trimmed)
-            .is_some_and(|step| step.get("type").and_then(Value::as_str) == Some("ERROR_MESSAGE"));
-    }
-    false
+    scan_tail_jsonl(
+        &tail,
+        |_| false,
+        |_, step_type| TailStep::Stop(step_type == "ERROR_MESSAGE"),
+        || false,
+    )
+    .unwrap_or(false)
 }
 
 /// Determine whether `transcript_full.jsonl` at `PreInvocation(invocationNum: 0)`
@@ -328,35 +345,31 @@ pub fn is_user_prompt_invocation(path: &Path) -> Option<bool> {
         SystemTail,
         UserBeforeSystem,
     }
-
     let tail = read_tail_bytes(path, TRANSCRIPT_PROMPT_WINDOW_BYTES)?;
-    let mut lines = tail.bytes.rsplit(|&byte| byte == b'\n').peekable();
     let mut state = Scan::Tail;
-    while let Some(raw) = lines.next() {
-        let is_first = lines.peek().is_none();
-        let trimmed = raw.trim_ascii();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if is_first && tail.partial_first_line {
-            return None;
-        }
-        let step = parse_jsonl_object(trimmed)?;
-        let step_type = step.get("type").and_then(Value::as_str)?;
-        // After finding USER_INPUT before trailing SYSTEM_MESSAGE(s), confirm
-        // no earlier PLANNER_RESPONSE exists (SessionStart systemMessage runs
-        // before any planner response; background wakeups follow one).
-        match (&state, step_type) {
-            (Scan::Tail, "USER_INPUT") => return Some(true),
-            (Scan::Tail, "SYSTEM_MESSAGE") => state = Scan::SystemTail,
-            (Scan::SystemTail, "SYSTEM_MESSAGE") => {}
-            (Scan::SystemTail, "USER_INPUT") => state = Scan::UserBeforeSystem,
-            (Scan::Tail | Scan::SystemTail, _) => return Some(false),
-            (Scan::UserBeforeSystem, "PLANNER_RESPONSE") => return Some(false),
-            (Scan::UserBeforeSystem, _) => {}
-        }
-    }
-    (matches!(state, Scan::UserBeforeSystem) && !tail.omitted_prefix).then_some(true)
+    scan_tail_jsonl(
+        &tail,
+        |_| None,
+        |_, step_type| match (&state, step_type) {
+            (Scan::Tail, "USER_INPUT") => TailStep::Stop(Some(true)),
+            (Scan::Tail, "SYSTEM_MESSAGE") => {
+                state = Scan::SystemTail;
+                TailStep::Continue
+            }
+            (Scan::SystemTail, "SYSTEM_MESSAGE") => TailStep::Continue,
+            (Scan::SystemTail, "USER_INPUT") => {
+                state = Scan::UserBeforeSystem;
+                TailStep::Continue
+            }
+            (Scan::Tail | Scan::SystemTail, _) => TailStep::Stop(Some(false)),
+            (Scan::UserBeforeSystem, "PLANNER_RESPONSE") => TailStep::Stop(Some(false)),
+            (Scan::UserBeforeSystem, _) => TailStep::Continue,
+        },
+        || None,
+    )
+    .unwrap_or_else(|| {
+        (matches!(state, Scan::UserBeforeSystem) && !tail.omitted_prefix).then_some(true)
+    })
 }
 
 struct DirectParent {
@@ -757,6 +770,70 @@ mod platform {
         }
     }
 
+    impl StmtGuard {
+        fn bind_text(&self, idx: c_int, value: &str) -> Result<(), c_int> {
+            let len = c_int::try_from(value.len()).map_err(|_| SQLITE_ERROR)?;
+            // SAFETY: `self.0` is prepared; `value` stays valid across bind with SQLITE_TRANSIENT.
+            let rc = unsafe {
+                sqlite3_bind_text(
+                    self.0,
+                    idx,
+                    value.as_ptr().cast::<c_char>(),
+                    len,
+                    SQLITE_TRANSIENT as *const c_void,
+                )
+            };
+            if rc == SQLITE_OK { Ok(()) } else { Err(rc) }
+        }
+
+        fn bind_i64(&self, idx: c_int, value: i64) -> Result<(), c_int> {
+            // SAFETY: `self.0` is prepared.
+            let rc = unsafe { sqlite3_bind_int64(self.0, idx, value) };
+            if rc == SQLITE_OK { Ok(()) } else { Err(rc) }
+        }
+
+        fn step_row(&self) -> Result<bool, c_int> {
+            // SAFETY: `self.0` is a bound prepared statement.
+            match unsafe { sqlite3_step(self.0) } {
+                SQLITE_ROW => Ok(true),
+                SQLITE_DONE => Ok(false),
+                rc => Err(rc),
+            }
+        }
+
+        fn col_i64(&self, col: c_int) -> Option<i64> {
+            // SAFETY: called after `step_row()` returned `Ok(true)`; type checked before reading.
+            (unsafe { sqlite3_column_type(self.0, col) } == SQLITE_INTEGER)
+                .then(|| unsafe { sqlite3_column_int64(self.0, col) })
+        }
+
+        fn col_str(&self, col: c_int) -> Option<&str> {
+            // SAFETY: called after `step_row()` returned `Ok(true)`; verified SQLITE_TEXT and length.
+            unsafe {
+                if sqlite3_column_type(self.0, col) != SQLITE_TEXT {
+                    return None;
+                }
+                let ptr = sqlite3_column_text(self.0, col);
+                let len = usize::try_from(sqlite3_column_bytes(self.0, col)).ok()?;
+                (!ptr.is_null())
+                    .then(|| std::str::from_utf8(std::slice::from_raw_parts(ptr, len)).ok())
+                    .flatten()
+            }
+        }
+
+        fn col_blob(&self, col: c_int) -> Option<&[u8]> {
+            // SAFETY: called after `step_row()` returned `Ok(true)`; verified SQLITE_BLOB and non-empty length.
+            unsafe {
+                if sqlite3_column_type(self.0, col) != SQLITE_BLOB {
+                    return None;
+                }
+                let ptr = sqlite3_column_blob(self.0, col).cast::<u8>();
+                let len = usize::try_from(sqlite3_column_bytes(self.0, col)).ok()?;
+                (!ptr.is_null() && len > 0).then(|| std::slice::from_raw_parts(ptr, len))
+            }
+        }
+    }
+
     fn file_stamp(path: &Path) -> Option<(u64, u64, u64, i64, i64)> {
         let meta = fs::symlink_metadata(path).ok()?;
         if !meta.file_type().is_file() || meta.uid() != crate::identity::effective_uid() {
@@ -898,75 +975,26 @@ mod platform {
 
     fn read_summary(summaries_db: &Path, conversation_id: &str) -> Reading {
         let query = |db: *mut Sqlite3| -> Result<Reading, c_int> {
-            let Ok(cid_len) = c_int::try_from(conversation_id.len()) else {
+            if c_int::try_from(conversation_id.len()).is_err() {
                 return Ok(Reading::Unreadable(Unreadable::ReadFailed));
-            };
+            }
             let stmt = prepare_stmt(
                 db,
                 c"SELECT status, not_fully_idle FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
             )?;
-            // SAFETY: `stmt.0` is valid, `conversation_id` bytes stay valid across bind with SQLITE_TRANSIENT.
-            let bind_rc = unsafe {
-                sqlite3_bind_text(
-                    stmt.0,
-                    1,
-                    conversation_id.as_ptr().cast::<c_char>(),
-                    cid_len,
-                    SQLITE_TRANSIENT as *const c_void,
-                )
-            };
-            if bind_rc != SQLITE_OK {
-                return Err(bind_rc);
-            }
-            // SAFETY: `stmt.0` is a bound prepared statement.
-            let step_rc = unsafe { sqlite3_step(stmt.0) };
-            if step_rc == SQLITE_DONE {
+            stmt.bind_text(1, conversation_id)?;
+            if !stmt.step_row()? {
                 return Ok(Reading::Absent);
             }
-            if step_rc != SQLITE_ROW {
-                return Err(step_rc);
-            }
-            // SAFETY: `stmt.0` returned SQLITE_ROW; verify exact column storage
-            // classes before decoding so NULL/TEXT/REAL/BLOB cannot coerce to 0.
-            let (status_type, idle_type) = unsafe {
-                (
-                    sqlite3_column_type(stmt.0, 0),
-                    sqlite3_column_type(stmt.0, 1),
-                )
-            };
-            if status_type != SQLITE_TEXT || idle_type != SQLITE_INTEGER {
-                return Ok(Reading::Unreadable(Unreadable::UnknownStatus));
-            }
-            // SAFETY: column 0 was just confirmed to hold SQLITE_TEXT.
-            let status_ptr = unsafe { sqlite3_column_text(stmt.0, 0) };
-            // SAFETY: called after `sqlite3_column_text` on the same SQLITE_TEXT column.
-            let status_len = unsafe { sqlite3_column_bytes(stmt.0, 0) };
-            let Ok(status_len) = usize::try_from(status_len) else {
+            let (Some(status), Some(not_fully_idle)) = (stmt.col_str(0), stmt.col_i64(1)) else {
                 return Ok(Reading::Unreadable(Unreadable::UnknownStatus));
             };
-            if status_ptr.is_null() {
-                return Ok(Reading::Unreadable(Unreadable::UnknownStatus));
-            }
-            // SAFETY: SQLite guarantees `sqlite3_column_text` points to at least
-            // `sqlite3_column_bytes` UTF-8 bytes valid until the next step or finalize.
-            // Decoding the exact byte slice avoids truncating at embedded NUL bytes.
-            let status_bytes = unsafe { std::slice::from_raw_parts(status_ptr, status_len) };
-            let Ok(status) = std::str::from_utf8(status_bytes) else {
-                return Ok(Reading::Unreadable(Unreadable::UnknownStatus));
-            };
-            // SAFETY: column 1 was just confirmed to hold SQLITE_INTEGER.
-            let not_fully_idle = unsafe { sqlite3_column_int64(stmt.0, 1) };
             Ok(match status {
                 "CASCADE_RUN_STATUS_RUNNING"
                 | "CASCADE_RUN_STATUS_BUSY"
                 | "CASCADE_RUN_STATUS_CANCELING" => Reading::Working,
-                "CASCADE_RUN_STATUS_IDLE" => {
-                    if not_fully_idle != 0 {
-                        Reading::Working
-                    } else {
-                        Reading::Idle
-                    }
-                }
+                "CASCADE_RUN_STATUS_IDLE" if not_fully_idle != 0 => Reading::Working,
+                "CASCADE_RUN_STATUS_IDLE" => Reading::Idle,
                 _ => Reading::Unreadable(Unreadable::UnknownStatus),
             })
         };
@@ -979,9 +1007,8 @@ mod platform {
 
     /// The index of the first step at or after `initial_step_count` that is
     /// `WAITING` with a `requested_interaction` in its payload. Read apart from
-    /// the statuses, so a `steps` table without `step_payload` (a query
-    /// SQLite refuses with `SQLITE_ERROR`) still gives the statuses and names
-    /// no waiting step; any other failed read is an error.
+    /// the statuses, so a `steps` table without `step_payload` (`SQLITE_ERROR`)
+    /// still gives the statuses and names no waiting step.
     fn waiting_step(db: *mut Sqlite3, initial_step_count: i64) -> Result<Option<i64>, c_int> {
         let stmt = match prepare_stmt(
             db,
@@ -991,49 +1018,16 @@ mod platform {
             Err(SQLITE_ERROR) => return Ok(None),
             Err(rc) => return Err(rc),
         };
-        for (index, value) in [(1, initial_step_count), (2, STEP_STATUS_WAITING)] {
-            // SAFETY: `stmt.0` is valid.
-            let bind_rc = unsafe { sqlite3_bind_int64(stmt.0, index, value) };
-            if bind_rc != SQLITE_OK {
-                return Err(bind_rc);
+        stmt.bind_i64(1, initial_step_count)?;
+        stmt.bind_i64(2, STEP_STATUS_WAITING)?;
+        while stmt.step_row()? {
+            if let (Some(idx), Some(payload)) = (stmt.col_i64(0), stmt.col_blob(1))
+                && requests_interaction(payload)
+            {
+                return Ok(Some(idx));
             }
         }
-        loop {
-            // SAFETY: `stmt.0` is a bound prepared statement.
-            match unsafe { sqlite3_step(stmt.0) } {
-                SQLITE_ROW => {}
-                SQLITE_DONE => return Ok(None),
-                rc => return Err(rc),
-            }
-            // SAFETY: `stmt.0` returned SQLITE_ROW; column 0 is `idx` and
-            // column 1 is `step_payload`.
-            let (idx_type, payload_type) = unsafe {
-                (
-                    sqlite3_column_type(stmt.0, 0),
-                    sqlite3_column_type(stmt.0, 1),
-                )
-            };
-            if idx_type != SQLITE_INTEGER || payload_type != SQLITE_BLOB {
-                continue;
-            }
-            // SAFETY: column 1 was just confirmed to hold SQLITE_BLOB.
-            let data = unsafe { sqlite3_column_blob(stmt.0, 1) }.cast::<u8>();
-            // SAFETY: called after `sqlite3_column_blob` on the same column.
-            let len = unsafe { sqlite3_column_bytes(stmt.0, 1) };
-            let Ok(len) = usize::try_from(len) else {
-                continue;
-            };
-            if data.is_null() || len == 0 {
-                continue;
-            }
-            // SAFETY: SQLite guarantees `data` points to `len` bytes valid
-            // until the next step or finalize, and the slice ends before both.
-            let payload = unsafe { std::slice::from_raw_parts(data, len) };
-            if requests_interaction(payload) {
-                // SAFETY: column 0 was just confirmed to hold SQLITE_INTEGER.
-                return Ok(Some(unsafe { sqlite3_column_int64(stmt.0, 0) }));
-            }
-        }
+        Ok(None)
     }
 
     fn read_conv_steps(conv_db: &Path, initial_step_count: i64) -> Reading {
@@ -1042,58 +1036,33 @@ mod platform {
                 db,
                 c"SELECT status FROM steps WHERE idx >= ?1 ORDER BY idx ASC",
             )?;
-            // SAFETY: `stmt.0` is valid.
-            let bind_rc = unsafe { sqlite3_bind_int64(stmt.0, 1, initial_step_count) };
-            if bind_rc != SQLITE_OK {
-                return Err(bind_rc);
-            }
-            let mut saw_canceled = false;
-            let mut saw_active = false;
-            let mut saw_waiting = false;
-            loop {
-                // SAFETY: `stmt.0` is a bound prepared statement.
-                match unsafe { sqlite3_step(stmt.0) } {
-                    SQLITE_ROW => {
-                        // SAFETY: `stmt.0` returned SQLITE_ROW; column 0 is `status`.
-                        let integer = unsafe { sqlite3_column_type(stmt.0, 0) } == SQLITE_INTEGER;
-                        // SAFETY: read only when column 0 holds SQLITE_INTEGER.
-                        let st = integer.then(|| unsafe { sqlite3_column_int64(stmt.0, 0) });
-                        match st {
-                            Some(STEP_STATUS_WAITING) => {
-                                saw_active = true;
-                                saw_waiting = true;
-                            }
-                            Some(
-                                STEP_STATUS_PENDING
-                                | STEP_STATUS_RUNNING
-                                | STEP_STATUS_GENERATING
-                                | STEP_STATUS_QUEUED,
-                            ) => saw_active = true,
-                            Some(STEP_STATUS_CANCELED | STEP_STATUS_INTERRUPTED) => {
-                                saw_canceled = true;
-                            }
-                            Some(
-                                STEP_STATUS_UNSPECIFIED
-                                | STEP_STATUS_DONE
-                                | STEP_STATUS_INVALID
-                                | STEP_STATUS_CLEARED
-                                | STEP_STATUS_ERROR,
-                            ) => {}
-                            // After an active step the turn reads working, as
-                            // it did when the scan stopped at that step.
-                            _ if saw_active => {}
-                            _ => return Ok(Reading::Unreadable(Unreadable::UnknownStatus)),
-                        }
+            stmt.bind_i64(1, initial_step_count)?;
+            let (mut saw_canceled, mut saw_active, mut saw_waiting) = (false, false, false);
+            while stmt.step_row()? {
+                match stmt.col_i64(0) {
+                    Some(STEP_STATUS_WAITING) => {
+                        saw_active = true;
+                        saw_waiting = true;
                     }
-                    SQLITE_DONE => break,
-                    rc => return Err(rc),
+                    Some(
+                        STEP_STATUS_PENDING
+                        | STEP_STATUS_RUNNING
+                        | STEP_STATUS_GENERATING
+                        | STEP_STATUS_QUEUED,
+                    ) => saw_active = true,
+                    Some(STEP_STATUS_CANCELED | STEP_STATUS_INTERRUPTED) => saw_canceled = true,
+                    Some(
+                        STEP_STATUS_UNSPECIFIED
+                        | STEP_STATUS_DONE
+                        | STEP_STATUS_INVALID
+                        | STEP_STATUS_CLEARED
+                        | STEP_STATUS_ERROR,
+                    ) => {}
+                    _ if saw_active => {}
+                    _ => return Ok(Reading::Unreadable(Unreadable::UnknownStatus)),
                 }
             }
             drop(stmt);
-            // Another active step can sit on either side of the one held at
-            // its prompt (as of `agy` 1.5.25 a second command of the same
-            // response waits `PENDING` behind it), so every step is read
-            // before deciding.
             let waiting = if saw_waiting {
                 waiting_step(db, initial_step_count)?
             } else {
@@ -1203,10 +1172,10 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
-    use serde_json::json;
+    use serde_json::{Value, json};
     use uuid::Uuid;
 
     use super::{
@@ -1214,32 +1183,55 @@ mod tests {
         last_reply_from_transcript, read_status, resolve_subagent_lineage, status_db_paths,
     };
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("attention-agy-{name}-{}", Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("attention-agy-{name}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn join(&self, path: &str) -> PathBuf {
+            self.0.join(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn step_row(step_index: usize, kind: &str, content: Option<&str>) -> Value {
+        let mut row = json!({"step_index": step_index, "type": kind, "status": "DONE"});
+        if let Some(content) = content {
+            row["content"] = json!(content);
+        }
+        row
+    }
+
+    fn write_jsonl(path: &Path, rows: &[Value]) {
+        let body = rows
+            .iter()
+            .map(|value| serde_json::to_string(value).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(path, body).unwrap();
     }
 
     #[test]
     fn tail_reply_reads_normal_continuation_and_stops_at_error_message() {
-        let dir = scratch("reply");
+        let dir = Scratch::new("reply");
         let tx = dir.join("transcript_full.jsonl");
-        let lines = [
-            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "hi"}),
-            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": ""}),
-            json!({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "tool"}),
-            json!({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "FIRST_REPLY"}),
+        let mut lines = vec![
+            step_row(0, "USER_INPUT", Some("hi")),
+            step_row(1, "PLANNER_RESPONSE", Some("")),
+            step_row(2, "GENERIC", Some("tool")),
+            step_row(3, "PLANNER_RESPONSE", Some("FIRST_REPLY")),
         ];
-        fs::write(
-            &tx,
-            lines
-                .iter()
-                .map(|v| serde_json::to_string(v).unwrap())
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n",
-        )
-        .unwrap();
+        write_jsonl(&tx, &lines);
         assert_eq!(
             last_reply_from_transcript(&tx, 1024),
             ReplyRead::Available("FIRST_REPLY".into())
@@ -1247,33 +1239,26 @@ mod tests {
         assert_eq!(last_reply_from_transcript(&tx, 4), ReplyRead::TooLarge);
 
         // Appending a terminated turn with ERROR_MESSAGE must not leak FIRST_REPLY.
-        let with_err = format!(
-            "{}{}\n{}\n",
-            fs::read_to_string(&tx).unwrap(),
-            json!({"step_index": 4, "type": "USER_INPUT", "status": "DONE", "content": "next"}),
-            json!({"step_index": 5, "type": "ERROR_MESSAGE", "status": "DONE", "content": ""})
-        );
-        fs::write(&tx, with_err).unwrap();
+        lines.push(step_row(4, "USER_INPUT", Some("next")));
+        lines.push(step_row(5, "ERROR_MESSAGE", Some("")));
+        write_jsonl(&tx, &lines);
         assert_eq!(last_reply_from_transcript(&tx, 1024), ReplyRead::Absent);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn tail_reply_handles_large_replies_invalid_utf8_and_corrupt_turn_boundary() {
-        let dir = scratch("reply-edge");
+        let dir = Scratch::new("reply-edge");
         let tx = dir.join("transcript_full.jsonl");
 
         // >512 KiB valid reply succeeds when within max_bytes and reports TooLarge when over.
         let big = "a".repeat(600 * 1024);
-        fs::write(
+        write_jsonl(
             &tx,
-            format!(
-                "{}\n{}\n",
-                json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "hi"}),
-                json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": big})
-            ),
-        )
-        .unwrap();
+            &[
+                step_row(0, "USER_INPUT", Some("hi")),
+                step_row(1, "PLANNER_RESPONSE", Some(&big)),
+            ],
+        );
         assert_eq!(
             last_reply_from_transcript(&tx, 1_048_576),
             ReplyRead::Available(big.clone())
@@ -1289,9 +1274,9 @@ mod tests {
             &tx,
             format!(
                 "{}\n{}\n{{\"step_index\":2,\"type\":\"USER_INPUT\",BROKEN\n{}\n",
-                json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "turn1"}),
-                json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "PRIOR_TURN_REPLY"}),
-                json!({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": ""})
+                step_row(0, "USER_INPUT", Some("turn1")),
+                step_row(1, "PLANNER_RESPONSE", Some("PRIOR_TURN_REPLY")),
+                step_row(3, "PLANNER_RESPONSE", Some(""))
             ),
         )
         .unwrap();
@@ -1300,82 +1285,65 @@ mod tests {
         // Invalid UTF-8 in the tail fails closed for both reply and prompt checks.
         let mut raw = format!(
             "{}\n{}\n",
-            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "turn1"}),
-            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "PRIOR_TURN_REPLY"})
+            step_row(0, "USER_INPUT", Some("turn1")),
+            step_row(1, "PLANNER_RESPONSE", Some("PRIOR_TURN_REPLY"))
         )
         .into_bytes();
         raw.extend_from_slice(b"{\"type\":\"USER_INPUT\",\"content\":\"\xff\xfe\"}\n");
         fs::write(&tx, raw).unwrap();
         assert_eq!(last_reply_from_transcript(&tx, 1024), ReplyRead::Absent);
         assert_eq!(is_user_prompt_invocation(&tx), None);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn user_prompt_invocation_distinguishes_prompts_from_wakeups() {
-        let dir = scratch("preinv");
+        let dir = Scratch::new("preinv");
         let tx = dir.join("transcript_full.jsonl");
         assert_eq!(is_user_prompt_invocation(&tx), None);
 
-        // Turn 1: ends on USER_INPUT
-        fs::write(
-            &tx,
-            format!(
-                "{}\n",
-                json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE"})
+        // Turn 1: ends on USER_INPUT; SessionStart SYSTEM_MESSAGE before PLANNER_RESPONSE stays a prompt;
+        // background wakeup after PLANNER_RESPONSE is not; new USER_INPUT is a prompt again.
+        for (rows, expected) in [
+            (vec![step_row(0, "USER_INPUT", None)], Some(true)),
+            (
+                vec![
+                    step_row(0, "USER_INPUT", None),
+                    step_row(1, "SYSTEM_MESSAGE", None),
+                ],
+                Some(true),
             ),
-        )
-        .unwrap();
-        assert_eq!(is_user_prompt_invocation(&tx), Some(true));
-
-        // SessionStart injected SYSTEM_MESSAGE before any PLANNER_RESPONSE -> still user prompt
-        fs::write(
-            &tx,
-            format!(
-                "{}\n{}\n",
-                json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE"}),
-                json!({"step_index": 1, "type": "SYSTEM_MESSAGE", "status": "DONE"})
+            (
+                vec![
+                    step_row(0, "USER_INPUT", None),
+                    step_row(1, "PLANNER_RESPONSE", Some("LAUNCHED")),
+                    step_row(2, "SYSTEM_MESSAGE", None),
+                ],
+                Some(false),
             ),
-        )
-        .unwrap();
-        assert_eq!(is_user_prompt_invocation(&tx), Some(true));
-
-        // Background subagent wakeup: PLANNER_RESPONSE followed by SYSTEM_MESSAGE -> NOT a user prompt
-        fs::write(
-            &tx,
-            format!(
-                "{}\n{}\n{}\n",
-                json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE"}),
-                json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "LAUNCHED"}),
-                json!({"step_index": 2, "type": "SYSTEM_MESSAGE", "status": "DONE"})
+            (
+                vec![
+                    step_row(0, "USER_INPUT", None),
+                    step_row(1, "PLANNER_RESPONSE", Some("LAUNCHED")),
+                    step_row(2, "SYSTEM_MESSAGE", None),
+                    step_row(3, "USER_INPUT", None),
+                ],
+                Some(true),
             ),
-        )
-        .unwrap();
-        assert_eq!(is_user_prompt_invocation(&tx), Some(false));
-
-        // Turn 2: new USER_INPUT appended -> user prompt again
-        let next = format!(
-            "{}{}\n",
-            fs::read_to_string(&tx).unwrap(),
-            json!({"step_index": 3, "type": "USER_INPUT", "status": "DONE"})
-        );
-        fs::write(&tx, next).unwrap();
-        assert_eq!(is_user_prompt_invocation(&tx), Some(true));
-        let _ = fs::remove_dir_all(dir);
+        ] {
+            write_jsonl(&tx, &rows);
+            assert_eq!(is_user_prompt_invocation(&tx), expected);
+        }
     }
 
     fn write_spawn_msg(
-        brain: &std::path::Path,
+        brain: &Path,
         recipient: &str,
         filename: &str,
         sender: &str,
         role: &str,
         type_name: &str,
     ) -> PathBuf {
-        let mdir = brain
-            .join(recipient)
-            .join(".system_generated")
-            .join("messages");
+        let mdir = brain.join(recipient).join(".system_generated/messages");
         fs::create_dir_all(&mdir).unwrap();
         let args = json!({"Role": role, "TypeName": type_name}).to_string();
         let path = mdir.join(filename);
@@ -1402,10 +1370,10 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn run_sql_and_close_wal(db: &std::path::Path, sql: &str) {
+    fn run_sql(db: &Path, sql: &str) {
         let out = std::process::Command::new("/usr/bin/sqlite3")
             .arg(db)
-            .arg(format!("{sql}\nPRAGMA wal_checkpoint(TRUNCATE);"))
+            .arg(sql)
             .output()
             .expect("sqlite3 binary available on macOS");
         assert!(
@@ -1413,21 +1381,53 @@ mod tests {
             "sqlite3 failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_sql_and_close_wal(db: &Path, sql: &str) {
+        run_sql(db, &format!("{sql}\nPRAGMA wal_checkpoint(TRUNCATE);"));
         // Match non-persisted WAL clean-close state (as `agy` 1.5.16 leaves
         // on disk when its writer closes: WAL header, no -wal/-shm sidecars).
         for suffix in ["-wal", "-shm"] {
-            let sidecar = PathBuf::from(format!("{}{suffix}", db.display()));
-            let _ = fs::remove_file(sidecar);
+            let _ = fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn init_summary(db: &Path, wal: bool, id: &str, status: &str, nfi: i64) {
+        let pragma = if wal {
+            "PRAGMA journal_mode=WAL;\n"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "{pragma}CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER);
+             INSERT INTO conversation_summaries VALUES ('{id}', '{status}', {nfi});"
+        );
+        if wal {
+            run_sql_and_close_wal(db, &sql);
+        } else {
+            run_sql(db, &sql);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_summary(db: &Path, wal: bool, id: &str, status_expr: &str, nfi_expr: &str) {
+        let sql = format!(
+            "UPDATE conversation_summaries SET status={status_expr}, not_fully_idle={nfi_expr} WHERE conversation_id='{id}';"
+        );
+        if wal {
+            run_sql_and_close_wal(db, &sql);
+        } else {
+            run_sql(db, &sql);
         }
     }
 
     #[test]
     fn subagent_lineage_walks_grandchild_to_root_lead() {
-        let dir = scratch("lineage");
+        let dir = Scratch::new("lineage");
         let brain = dir.join("brain");
-        let lead = "lead-1111";
-        let child = "child-2222";
-        let grand = "grand-3333";
+        let (lead, child, grand) = ("lead-1111", "child-2222", "grand-3333");
 
         fs::create_dir_all(brain.join(lead)).unwrap();
         write_spawn_msg(&brain, child, "0001.json", lead, "Coordinator", "self");
@@ -1450,59 +1450,51 @@ mod tests {
                 type_name: Some("research".into()),
             })
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn subagent_lineage_rejects_traversal_cycles_and_excess_depth() {
-        let dir = scratch("lineage-guard");
+        let dir = Scratch::new("lineage-guard");
         let brain = dir.join("brain");
         let write_spawn = |recipient: &str, sender: &str| {
             write_spawn_msg(&brain, recipient, "spawn.json", sender, "Worker", "self");
         };
 
-        // Path traversal or absolute sender ids fail closed.
+        // Path traversal, absolute sender ids, cyclic ancestry, and depth > MAX_SUBAGENT_DEPTH (8) fail closed.
         write_spawn("child-rel", "../escape");
         write_spawn("child-abs", "/tmp/escape");
-        assert_eq!(
-            resolve_subagent_lineage("child-rel", &brain.join("child-rel")),
-            None
-        );
-        assert_eq!(
-            resolve_subagent_lineage("child-abs", &brain.join("child-abs")),
-            None
-        );
-
-        // Cyclic ancestry A -> B -> A fails closed.
         write_spawn("cyc-a", "cyc-b");
         write_spawn("cyc-b", "cyc-a");
-        assert_eq!(
-            resolve_subagent_lineage("cyc-a", &brain.join("cyc-a")),
-            None
-        );
-
-        // Depth > MAX_SUBAGENT_DEPTH (8) fails closed instead of returning an intermediate node.
         fs::create_dir_all(brain.join("deep-0")).unwrap();
         for idx in 1..=10 {
             write_spawn(&format!("deep-{idx}"), &format!("deep-{}", idx - 1));
         }
-        assert_eq!(
-            resolve_subagent_lineage("deep-10", &brain.join("deep-10")),
-            None
-        );
-        let _ = fs::remove_dir_all(dir);
+        for rejected in ["child-rel", "child-abs", "cyc-a", "deep-10"] {
+            assert_eq!(
+                resolve_subagent_lineage(rejected, &brain.join(rejected)),
+                None,
+                "{rejected}"
+            );
+        }
     }
 
     #[test]
     fn subagent_lineage_finds_earliest_spawn_message_past_32_uuid_files() {
-        let dir = scratch("lineage-many");
+        let dir = Scratch::new("lineage-many");
         let brain = dir.join("brain");
-        let lead = "lead-many";
-        let child = "child-many";
+        let (lead, child) = ("lead-many", "child-many");
         fs::create_dir_all(brain.join(lead)).unwrap();
-        let mdir = brain.join(child).join(".system_generated").join("messages");
+        let mdir = brain.join(child).join(".system_generated/messages");
 
         let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let set_mtime = |path: &Path, time: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
         // Lexicographically late filename, but earliest mtime holds invoke_subagent.
         let spawn_path = write_spawn_msg(
             &brain,
@@ -1512,12 +1504,7 @@ mod tests {
             "Scout",
             "research",
         );
-        fs::File::options()
-            .write(true)
-            .open(&spawn_path)
-            .unwrap()
-            .set_modified(base_time)
-            .unwrap();
+        set_mtime(&spawn_path, base_time);
 
         // Write 40 newer messages with lexicographically earlier filenames.
         for idx in 0..40u64 {
@@ -1531,82 +1518,45 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            fs::File::options()
-                .write(true)
-                .open(&p)
-                .unwrap()
-                .set_modified(base_time + Duration::from_secs(idx + 1))
-                .unwrap();
+            set_mtime(&p, base_time + Duration::from_secs(idx + 1));
         }
 
+        let expected = Some(SubagentLineage {
+            root_session_id: lead.into(),
+            role: Some("Scout".into()),
+            type_name: Some("research".into()),
+        });
         assert_eq!(
             resolve_subagent_lineage(child, &brain.join(child)),
-            Some(SubagentLineage {
-                root_session_id: lead.into(),
-                role: Some("Scout".into()),
-                type_name: Some("research".into()),
-            })
+            expected
         );
 
         // When the root lead has a transcript.jsonl starting with USER_INPUT,
-        // lineage resolution short-circuits without reading the lead's
-        // messages/ directory (verified by placing a decoy invoke_subagent
-        // message inside it).
-        let lead_logs = brain.join(lead).join(".system_generated").join("logs");
-        fs::create_dir_all(&lead_logs).unwrap();
-        fs::write(
-            lead_logs.join("transcript.jsonl"),
-            format!(
-                "{}\n",
-                json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi"})
-            ),
-        )
-        .unwrap();
-        let lead_msgs = brain.join(lead).join(".system_generated").join("messages");
-        fs::create_dir_all(&lead_msgs).unwrap();
-        fs::write(
-            lead_msgs.join("decoy.json"),
-            serde_json::to_string(&json!({
-                "sender": "decoy-parent",
-                "sourceMetadata": {
-                    "tool": {
-                        "conversationId": "decoy-parent",
-                        "toolCall": { "name": "invoke_subagent", "argumentsJson": "{}" }
-                    }
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        // lineage resolution short-circuits without reading the lead's messages/.
+        let write_first_log = |conv: &str, row: Value| {
+            let logs = brain.join(conv).join(".system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            write_jsonl(&logs.join("transcript.jsonl"), &[row]);
+        };
+        write_first_log(
+            lead,
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi"}),
+        );
+        write_spawn_msg(&brain, lead, "decoy.json", "decoy-parent", "Decoy", "self");
         assert_eq!(
             resolve_subagent_lineage(child, &brain.join(child)),
-            Some(SubagentLineage {
-                root_session_id: lead.into(),
-                role: Some("Scout".into()),
-                type_name: Some("research".into()),
-            })
+            expected
         );
-        // Subagents start transcript.jsonl with SYSTEM_MESSAGE, so they still
-        // scan their own messages/ directory to find their parent.
-        let child_logs = brain.join(child).join(".system_generated").join("logs");
-        fs::create_dir_all(&child_logs).unwrap();
-        fs::write(
-            child_logs.join("transcript.jsonl"),
-            format!(
-                "{}\n",
-                json!({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "prompt"})
-            ),
-        )
-        .unwrap();
+
+        // Subagents start transcript.jsonl with SYSTEM_MESSAGE, so they still scan messages/.
+        write_first_log(
+            child,
+            json!({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "prompt"}),
+        );
         assert_eq!(
             resolve_subagent_lineage(child, &brain.join(child)),
-            Some(SubagentLineage {
-                root_session_id: lead.into(),
-                role: Some("Scout".into()),
-                type_name: Some("research".into()),
-            })
+            expected
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1642,37 +1592,21 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn non_macos_read_status_reports_platform_unsupported() {
-        let dir = scratch("non-macos");
+        let dir = Scratch::new("non-macos");
         assert_eq!(
             read_status(&dir.join("summaries.db"), None, "conv-1", 0),
             Reading::Unreadable(Unreadable::PlatformUnsupported)
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn sqlite_status_tracks_running_nfi_idle_and_canceled_steps() {
-        use std::process::Command;
-
-        let dir = scratch("sqlite");
+        let dir = Scratch::new("sqlite");
         let summaries = dir.join("conversation_summaries.db");
         let conv = dir.join("conv-1.db");
 
-        let run_sql = |db: &PathBuf, sql: &str| {
-            let status = Command::new("/usr/bin/sqlite3")
-                .arg(db)
-                .arg(sql)
-                .status()
-                .expect("sqlite3 binary available on macOS");
-            assert!(status.success(), "sqlite3 failed on {sql}");
-        };
-
-        run_sql(
-            &summaries,
-            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT NOT NULL, not_fully_idle INTEGER NOT NULL);
-             INSERT INTO conversation_summaries VALUES ('conv-1', 'CASCADE_RUN_STATUS_RUNNING', 1);",
-        );
+        init_summary(&summaries, false, "conv-1", "CASCADE_RUN_STATUS_RUNNING", 1);
         run_sql(
             &conv,
             "CREATE TABLE steps (idx INTEGER PRIMARY KEY, status INTEGER NOT NULL);
@@ -1688,9 +1622,12 @@ mod tests {
         );
 
         // Background subagent wait: IDLE with not_fully_idle=1 stays Working.
-        run_sql(
+        set_summary(
             &summaries,
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=1 WHERE conversation_id='conv-1';",
+            false,
+            "conv-1",
+            "'CASCADE_RUN_STATUS_IDLE'",
+            "1",
         );
         run_sql(&conv, "UPDATE steps SET status=3 WHERE idx=1;");
         assert_eq!(
@@ -1698,17 +1635,18 @@ mod tests {
             Reading::Working
         );
 
-        // A canceled step (status=6, e.g. killed background command) while
-        // summaries still reports not_fully_idle=1 stays Working until the
-        // summary settles to IDLE with not_fully_idle=0, when it reads Canceled.
+        // Canceled step stays Working while not_fully_idle=1, then reads Canceled at IDLE+0.
         run_sql(&conv, "INSERT INTO steps VALUES (2, 6);");
         assert_eq!(
             read_status(&summaries, Some(&conv), "conv-1", 1),
             Reading::Working
         );
-        run_sql(
+        set_summary(
             &summaries,
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 WHERE conversation_id='conv-1';",
+            false,
+            "conv-1",
+            "'CASCADE_RUN_STATUS_IDLE'",
+            "0",
         );
         assert_eq!(
             read_status(&summaries, Some(&conv), "conv-1", 1),
@@ -1721,21 +1659,21 @@ mod tests {
             read_status(&summaries, Some(&conv), "conv-1", 3),
             Reading::Idle
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn sqlite_wal_cleanly_closed_db_reads_working_idle_and_canceled() {
-        let dir = scratch("sqlite-wal");
+        let dir = Scratch::new("sqlite-wal");
         let summaries = dir.join("conversation_summaries.db");
         let conv = dir.join("conv-wal.db");
 
-        run_sql_and_close_wal(
+        init_summary(
             &summaries,
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT NOT NULL, not_fully_idle INTEGER NOT NULL);
-             INSERT INTO conversation_summaries VALUES ('conv-wal', 'CASCADE_RUN_STATUS_RUNNING', 1);",
+            true,
+            "conv-wal",
+            "CASCADE_RUN_STATUS_RUNNING",
+            1,
         );
         run_sql_and_close_wal(
             &conv,
@@ -1750,21 +1688,22 @@ mod tests {
             Reading::Working
         );
 
-        run_sql_and_close_wal(
+        set_summary(
             &summaries,
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 WHERE conversation_id='conv-wal';",
+            true,
+            "conv-wal",
+            "'CASCADE_RUN_STATUS_IDLE'",
+            "0",
         );
         run_sql_and_close_wal(&conv, "UPDATE steps SET status=6 WHERE idx=1;");
         assert_eq!(
             read_status(&summaries, Some(&conv), "conv-wal", 1),
             Reading::Canceled
         );
-
         assert_eq!(
             read_status(&summaries, Some(&conv), "conv-wal", 2),
             Reading::Idle
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A `CortexStep` payload holding field 1, then `requested_interaction`
@@ -1784,33 +1723,35 @@ mod tests {
                 .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
                 .collect()
         };
-        assert!(requests_interaction(&bytes(WAITING_PAYLOAD)));
-        assert!(!requests_interaction(&bytes(ANSWERED_PAYLOAD)));
-        assert!(!requests_interaction(&[]));
-        // An empty field 56 names nothing.
-        assert!(!requests_interaction(&bytes("0801C20300")));
-        // A field 56 whose length runs past the payload, a varint that never
-        // ends, and a group wire type do not parse.
-        assert!(!requests_interaction(&bytes("0801C20305AA01")));
-        assert!(!requests_interaction(&bytes("08FFFFFFFFFFFFFFFFFFFF")));
-        assert!(!requests_interaction(&bytes("C20305AA010208010B")));
-        // Fixed-width fields are skipped by their width.
-        assert!(requests_interaction(&bytes("0D01020304C20301AA")));
-        assert!(!requests_interaction(&bytes("0D010203")));
+        for (hex, expected) in [
+            (WAITING_PAYLOAD, true),
+            (ANSWERED_PAYLOAD, false),
+            ("", false),
+            ("0801C20300", false),
+            ("0801C20305AA01", false),
+            ("08FFFFFFFFFFFFFFFFFFFF", false),
+            ("C20305AA010208010B", false),
+            ("0D01020304C20301AA", true),
+            ("0D010203", false),
+        ] {
+            assert_eq!(requests_interaction(&bytes(hex)), expected, "{hex}");
+        }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn sqlite_waiting_step_reads_waiting_only_with_a_requested_interaction() {
-        let dir = scratch("sqlite-waiting");
+        let dir = Scratch::new("sqlite-waiting");
         let summaries = dir.join("conversation_summaries.db");
         let conv = dir.join("conv-wait.db");
         let reading = || read_status(&summaries, Some(&conv), "conv-wait", 1);
 
-        run_sql_and_close_wal(
+        init_summary(
             &summaries,
-            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT NOT NULL, not_fully_idle INTEGER NOT NULL);
-             INSERT INTO conversation_summaries VALUES ('conv-wait', 'CASCADE_RUN_STATUS_RUNNING', 1);",
+            true,
+            "conv-wait",
+            "CASCADE_RUN_STATUS_RUNNING",
+            1,
         );
         run_sql_and_close_wal(
             &conv,
@@ -1824,91 +1765,76 @@ mod tests {
             read_status(&summaries, Some(&conv), "conv-wait", 2),
             Reading::Working
         );
-        // The waiting step wins over the pending step queued behind it.
         assert_eq!(reading(), Reading::Waiting { step: 1 });
 
         run_sql_and_close_wal(
             &conv,
-            "UPDATE steps SET idx = 3 WHERE idx = 1;
-             UPDATE steps SET idx = 1 WHERE idx = 2;",
+            "UPDATE steps SET idx = 3 WHERE idx = 1; UPDATE steps SET idx = 1 WHERE idx = 2;",
         );
-        // Also when the pending step comes first.
         assert_eq!(reading(), Reading::Waiting { step: 3 });
 
-        // Answered: running again, field 56 gone.
-        run_sql_and_close_wal(
-            &conv,
-            &format!(
-                "UPDATE steps SET status = 2, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 3;"
+        for (sql, expected) in [
+            (
+                format!(
+                    "UPDATE steps SET status = 2, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 3;"
+                ),
+                Reading::Working,
             ),
-        );
-        assert_eq!(reading(), Reading::Working);
-
-        // A status this reader does not know reads unreadable, unless an
-        // active step comes before it.
-        run_sql_and_close_wal(&conv, "INSERT INTO steps VALUES (4, 10, NULL);");
-        assert_eq!(reading(), Reading::Working);
-        run_sql_and_close_wal(&conv, "UPDATE steps SET status = 3 WHERE idx IN (1, 3);");
-        assert_eq!(reading(), Reading::Unreadable(Unreadable::UnknownStatus));
-        run_sql_and_close_wal(
-            &conv,
-            "DELETE FROM steps WHERE idx = 4; UPDATE steps SET status = 2 WHERE idx = 3;",
-        );
-
-        // Waiting with no interaction, or with no payload, is only working.
-        run_sql_and_close_wal(
-            &conv,
-            &format!(
-                "UPDATE steps SET status = 9, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 3;"
+            (
+                "INSERT INTO steps VALUES (4, 10, NULL);".into(),
+                Reading::Working,
             ),
-        );
-        assert_eq!(reading(), Reading::Working);
-        run_sql_and_close_wal(
-            &conv,
-            "UPDATE steps SET status = 9, step_payload = NULL WHERE idx = 3;",
-        );
-        assert_eq!(reading(), Reading::Working);
+            (
+                "UPDATE steps SET status = 3 WHERE idx IN (1, 3);".into(),
+                Reading::Unreadable(Unreadable::UnknownStatus),
+            ),
+            (
+                format!(
+                    "DELETE FROM steps WHERE idx = 4; UPDATE steps SET status = 9, step_payload = X'{ANSWERED_PAYLOAD}' WHERE idx = 3;"
+                ),
+                Reading::Working,
+            ),
+            (
+                "UPDATE steps SET status = 9, step_payload = NULL WHERE idx = 3;".into(),
+                Reading::Working,
+            ),
+        ] {
+            run_sql_and_close_wal(&conv, &sql);
+            assert_eq!(reading(), expected, "{sql}");
+        }
 
-        // Refused from the menu: the step ends in ERROR (7) and the summary
-        // settles, which reads idle.
+        // Refused from the menu: the step ends in ERROR (7) and the summary settles to idle.
         run_sql_and_close_wal(&conv, "UPDATE steps SET status = 7 WHERE idx >= 1;");
-        run_sql_and_close_wal(
+        set_summary(
             &summaries,
-            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0;",
+            true,
+            "conv-wait",
+            "'CASCADE_RUN_STATUS_IDLE'",
+            "0",
         );
         assert_eq!(reading(), Reading::Idle);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn sqlite_unreadable_or_symlinked_dbs_fail_closed() {
         use std::os::unix::fs::symlink;
-        use std::process::Command;
 
-        let dir = scratch("sqlite-guard");
+        let dir = Scratch::new("sqlite-guard");
         let summaries = dir.join("conversation_summaries.db");
         let conv_corrupt = dir.join("conv-corrupt.db");
         let conv_real = dir.join("conv-real.db");
         let conv_link = dir.join("conv-link.db");
         let summaries_link = dir.join("summaries-link.db");
 
-        let status = Command::new("/usr/bin/sqlite3")
-            .arg(&summaries)
-            .arg("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT NOT NULL, not_fully_idle INTEGER NOT NULL);
-                  INSERT INTO conversation_summaries VALUES ('conv-1', 'CASCADE_RUN_STATUS_IDLE', 0);")
-            .status()
-            .unwrap();
-        assert!(status.success());
+        init_summary(&summaries, false, "conv-1", "CASCADE_RUN_STATUS_IDLE", 0);
 
-        // Corrupt conv_db must fail closed instead of falling through to Idle.
         fs::write(&conv_corrupt, b"not a sqlite database").unwrap();
         assert!(matches!(
             read_status(&summaries, Some(&conv_corrupt), "conv-1", 0),
             Reading::Unreadable(_)
         ));
 
-        // Symlinked conv_db and summaries_db return Foreign.
         fs::write(&conv_real, b"").unwrap();
         symlink(&conv_real, &conv_link).unwrap();
         symlink(&summaries, &summaries_link).unwrap();
@@ -1920,32 +1846,28 @@ mod tests {
             read_status(&summaries_link, None, "conv-1", 0),
             Reading::Unreadable(Unreadable::Foreign)
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn transcript_readers_fail_closed_on_missing_type_and_newline_aligned_truncation() {
-        let dir = scratch("tx-fail-closed");
+        let dir = Scratch::new("tx-fail-closed");
         let tx = dir.join("transcript_full.jsonl");
 
-        // JSON object missing/non-string "type" stops reverse reply scan instead
-        // of falling through to PRIOR_REPLY.
+        // JSON object missing/non-string "type" stops reverse reply scan instead of leaking PRIOR_REPLY.
         for bad_row in [
             json!({"step_index": 2, "status": "DONE", "content": "missing type"}),
             json!({"step_index": 2, "type": null, "status": "DONE"}),
             json!({"step_index": 2, "type": 42, "status": "DONE"}),
         ] {
-            fs::write(
+            write_jsonl(
                 &tx,
-                format!(
-                    "{}\n{}\n{}\n{}\n",
-                    json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "t1"}),
-                    json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "PRIOR_REPLY"}),
+                &[
+                    step_row(0, "USER_INPUT", Some("t1")),
+                    step_row(1, "PLANNER_RESPONSE", Some("PRIOR_REPLY")),
                     bad_row,
-                    json!({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": ""})
-                ),
-            )
-            .unwrap();
+                    step_row(3, "PLANNER_RESPONSE", Some("")),
+                ],
+            );
             assert_eq!(last_reply_from_transcript(&tx, 1024), ReplyRead::Absent);
         }
 
@@ -1953,19 +1875,19 @@ mod tests {
         // after an earlier PLANNER_RESPONSE must return None (never Some(true)).
         let earlier = format!(
             "{}\n{}\n",
-            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "t1"}),
-            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "done"})
+            step_row(0, "USER_INPUT", Some("t1")),
+            step_row(1, "PLANNER_RESPONSE", Some("done"))
         );
         let tail_template = format!(
             "{}\n{}\n",
-            json!({"step_index": 2, "type": "USER_INPUT", "status": "DONE", "content": ""}),
-            json!({"step_index": 3, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": "msg"})
+            step_row(2, "USER_INPUT", Some("")),
+            step_row(3, "SYSTEM_MESSAGE", Some("msg"))
         );
         let pad_len = super::TRANSCRIPT_PROMPT_WINDOW_BYTES - tail_template.len();
         let tail = format!(
             "{}\n{}\n",
-            json!({"step_index": 2, "type": "USER_INPUT", "status": "DONE", "content": "x".repeat(pad_len)}),
-            json!({"step_index": 3, "type": "SYSTEM_MESSAGE", "status": "DONE", "content": "msg"})
+            step_row(2, "USER_INPUT", Some(&"x".repeat(pad_len))),
+            step_row(3, "SYSTEM_MESSAGE", Some("msg"))
         );
         assert_eq!(tail.len(), super::TRANSCRIPT_PROMPT_WINDOW_BYTES);
         let content = format!("{earlier}{tail}");
@@ -1978,43 +1900,33 @@ mod tests {
             .expect("newline-aligned tail should read");
         assert!(tail_read.omitted_prefix && !tail_read.partial_first_line);
         assert_eq!(is_user_prompt_invocation(&tx), None);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn sqlite_non_ascii_wal_paths_unknown_statuses_and_nonempty_wal_guard() {
-        let dir = scratch("sqlite-utf8-status");
+        let dir = Scratch::new("sqlite-utf8-status");
         let nested = dir.join("café 用户 %20#?");
         fs::create_dir_all(&nested).unwrap();
         let summaries = nested.join("conversation_summaries.db");
         let conv = nested.join("conv-utf8.db");
+        let read = || read_status(&summaries, Some(&conv), "conv-utf8", 1);
 
-        run_sql_and_close_wal(
-            &summaries,
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER);
-             INSERT INTO conversation_summaries VALUES ('conv-utf8', 'CASCADE_RUN_STATUS_IDLE', 0);",
-        );
+        init_summary(&summaries, true, "conv-utf8", "CASCADE_RUN_STATUS_IDLE", 0);
         run_sql_and_close_wal(
             &conv,
             "PRAGMA journal_mode=WAL;
              CREATE TABLE steps (idx INTEGER PRIMARY KEY, status);
              INSERT INTO steps VALUES (0, 3), (1, 9);",
         );
-        // Cleanly-closed WAL under non-ASCII UTF-8 + URI-special characters reads cleanly.
-        assert_eq!(
-            read_status(&summaries, Some(&conv), "conv-utf8", 1),
-            Reading::Working
-        );
+        assert_eq!(read(), Reading::Working);
 
-        // Non-empty -wal in a read-only directory forces SQLITE_CANTOPEN on the
-        // primary handle (cannot create -shm) and refuses the immutable=1 fallback.
+        // Non-empty -wal in a read-only directory refuses the immutable=1 fallback.
         use std::os::unix::fs::PermissionsExt;
         let conv_wal = PathBuf::from(format!("{}-wal", conv.display()));
         fs::write(&conv_wal, vec![0x37u8; 4096]).unwrap();
         fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
-        let wal_guard_reading = read_status(&summaries, Some(&conv), "conv-utf8", 1);
+        let wal_guard_reading = read();
         fs::set_permissions(&nested, fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_file(&conv_wal);
         assert_eq!(
@@ -2022,8 +1934,7 @@ mod tests {
             Reading::Unreadable(Unreadable::ReadFailed)
         );
 
-        // Unknown integer (99), TEXT, and NULL in steps.status fail closed as UnknownStatus
-        // (both alone and alongside a CANCELED=6 step).
+        // Unknown integer, TEXT, and NULL in steps.status fail closed as UnknownStatus.
         for bad_sql in [
             "DELETE FROM steps; INSERT INTO steps VALUES (1, 99);",
             "DELETE FROM steps; INSERT INTO steps VALUES (1, 6), (2, 99);",
@@ -2032,95 +1943,71 @@ mod tests {
         ] {
             run_sql_and_close_wal(&conv, bad_sql);
             assert_eq!(
-                read_status(&summaries, Some(&conv), "conv-utf8", 1),
+                read(),
                 Reading::Unreadable(Unreadable::UnknownStatus),
-                "expected UnknownStatus for {bad_sql}"
+                "{bad_sql}"
             );
         }
 
-        // NULL, BLOB, and unknown text in conversation_summaries.status, as
-        // well as NULL, TEXT, REAL, and BLOB in not_fully_idle, fail closed as
-        // UnknownStatus instead of coercing to `Idle`.
+        // NULL, BLOB, and unknown values in conversation_summaries fail closed as UnknownStatus.
         run_sql_and_close_wal(&conv, "DELETE FROM steps; INSERT INTO steps VALUES (1, 3);");
-        for bad_summary in [
-            "UPDATE conversation_summaries SET status=NULL, not_fully_idle=0 WHERE conversation_id='conv-utf8';",
-            "UPDATE conversation_summaries SET status=CAST('CASCADE_RUN_STATUS_IDLE' AS BLOB), not_fully_idle=0 WHERE conversation_id='conv-utf8';",
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_FUTURE', not_fully_idle=0 WHERE conversation_id='conv-utf8';",
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE' || char(0) || 'INVALID', not_fully_idle=0 WHERE conversation_id='conv-utf8';",
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=NULL WHERE conversation_id='conv-utf8';",
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle='true' WHERE conversation_id='conv-utf8';",
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0.5 WHERE conversation_id='conv-utf8';",
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=X'00' WHERE conversation_id='conv-utf8';",
+        for (status_expr, nfi_expr) in [
+            ("NULL", "0"),
+            ("CAST('CASCADE_RUN_STATUS_IDLE' AS BLOB)", "0"),
+            ("'CASCADE_RUN_STATUS_FUTURE'", "0"),
+            ("'CASCADE_RUN_STATUS_IDLE' || char(0) || 'INVALID'", "0"),
+            ("'CASCADE_RUN_STATUS_IDLE'", "NULL"),
+            ("'CASCADE_RUN_STATUS_IDLE'", "'true'"),
+            ("'CASCADE_RUN_STATUS_IDLE'", "0.5"),
+            ("'CASCADE_RUN_STATUS_IDLE'", "X'00'"),
         ] {
-            run_sql_and_close_wal(&summaries, bad_summary);
+            set_summary(&summaries, true, "conv-utf8", status_expr, nfi_expr);
             assert_eq!(
-                read_status(&summaries, Some(&conv), "conv-utf8", 1),
+                read(),
                 Reading::Unreadable(Unreadable::UnknownStatus),
-                "expected UnknownStatus for {bad_summary}"
+                "{status_expr} / {nfi_expr}"
             );
         }
 
-        // Valid integer not_fully_idle still distinguishes Working (nonzero) from Idle (0).
-        run_sql_and_close_wal(
+        set_summary(
             &summaries,
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=1 WHERE conversation_id='conv-utf8';",
+            true,
+            "conv-utf8",
+            "'CASCADE_RUN_STATUS_IDLE'",
+            "1",
         );
-        assert_eq!(
-            read_status(&summaries, Some(&conv), "conv-utf8", 1),
-            Reading::Working
-        );
-        run_sql_and_close_wal(
+        assert_eq!(read(), Reading::Working);
+        set_summary(
             &summaries,
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 WHERE conversation_id='conv-utf8';",
+            true,
+            "conv-utf8",
+            "'CASCADE_RUN_STATUS_IDLE'",
+            "0",
         );
-        assert_eq!(
-            read_status(&summaries, Some(&conv), "conv-utf8", 1),
-            Reading::Idle
-        );
+        assert_eq!(read(), Reading::Idle);
 
-        // An earlier canceled tool step (status=6) in steps must not override
-        // an active summary row (IDLE + not_fully_idle=1 while waiting on
-        // subagents, or RUNNING between steps) or a malformed summary row; it
-        // reports Canceled only once the summary is IDLE+0 or absent.
+        // Canceled step does not preempt active or malformed summary; reports Canceled on IDLE+0 or absent.
         run_sql_and_close_wal(
             &conv,
             "DELETE FROM steps; INSERT INTO steps VALUES (1, 6), (2, 3);",
         );
-        for active_summary in [
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=1 WHERE conversation_id='conv-utf8';",
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING', not_fully_idle=0 WHERE conversation_id='conv-utf8';",
+        for (status_expr, nfi_expr, expected) in [
+            ("'CASCADE_RUN_STATUS_IDLE'", "1", Reading::Working),
+            ("'CASCADE_RUN_STATUS_RUNNING'", "0", Reading::Working),
+            (
+                "'CASCADE_RUN_STATUS_IDLE'",
+                "'true'",
+                Reading::Unreadable(Unreadable::UnknownStatus),
+            ),
+            ("'CASCADE_RUN_STATUS_IDLE'", "0", Reading::Canceled),
         ] {
-            run_sql_and_close_wal(&summaries, active_summary);
-            assert_eq!(
-                read_status(&summaries, Some(&conv), "conv-utf8", 1),
-                Reading::Working,
-                "canceled step must not preempt {active_summary}"
-            );
+            set_summary(&summaries, true, "conv-utf8", status_expr, nfi_expr);
+            assert_eq!(read(), expected, "{status_expr} / {nfi_expr}");
         }
-        run_sql_and_close_wal(
-            &summaries,
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle='true' WHERE conversation_id='conv-utf8';",
-        );
-        assert_eq!(
-            read_status(&summaries, Some(&conv), "conv-utf8", 1),
-            Reading::Unreadable(Unreadable::UnknownStatus)
-        );
-        run_sql_and_close_wal(
-            &summaries,
-            "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE', not_fully_idle=0 WHERE conversation_id='conv-utf8';",
-        );
-        assert_eq!(
-            read_status(&summaries, Some(&conv), "conv-utf8", 1),
-            Reading::Canceled
-        );
         run_sql_and_close_wal(
             &summaries,
             "DELETE FROM conversation_summaries WHERE conversation_id='conv-utf8';",
         );
-        assert_eq!(
-            read_status(&summaries, Some(&conv), "conv-utf8", 1),
-            Reading::Canceled
-        );
-        let _ = fs::remove_dir_all(dir);
+        assert_eq!(read(), Reading::Canceled);
     }
 }

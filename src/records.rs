@@ -12,10 +12,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::identity::{PaneAddress, effective_uid};
-use crate::observations::LifecycleSnapshot;
+use crate::observations::{LifecycleObservation, LifecycleSnapshot};
 use crate::protocol::{
     AttentionError, Diagnostic, DiagnosticCode, Manifest, Result, free_of_control, manifest,
-    validate_lifecycle_shape, validate_record,
+    validate_lifecycle_observation, validate_lifecycle_shape, validate_record,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -1223,31 +1223,48 @@ impl RecordReader for FileRecords {
     }
 }
 
-pub(crate) fn read_lifecycle_record_typed(
-    path: &Path,
-    expected_kind: &str,
-    expected_identity: &RecordIdentity,
-) -> LifecycleRead {
+enum RawRecordRead {
+    Bytes(Vec<u8>, usize),
+    Missing,
+    Unavailable(AttentionError),
+    Unsupported(AttentionError),
+}
+
+fn read_record_bytes(path: &Path, expected_kind: Option<&str>) -> RawRecordRead {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return LifecycleRead::Missing;
+            return RawRecordRead::Missing;
         }
         Err(_) => {
-            return LifecycleRead::Unavailable(AttentionError::probe_unavailable(
+            return RawRecordRead::Unavailable(AttentionError::probe_unavailable(
                 "state record could not be read",
             ));
         }
     };
     let protocol = match manifest() {
         Ok(protocol) => protocol,
-        Err(error) => return LifecycleRead::Unsupported(error),
+        Err(error) => return RawRecordRead::Unsupported(error),
     };
-    let maximum = read_bound(protocol, Some(expected_kind));
-    let Ok(bytes) = read_bounded(file, maximum) else {
-        return LifecycleRead::Unavailable(AttentionError::probe_unavailable(
+    let maximum = read_bound(protocol, expected_kind);
+    match read_bounded(file, maximum) {
+        Ok(bytes) => RawRecordRead::Bytes(bytes, maximum),
+        Err(_) => RawRecordRead::Unavailable(AttentionError::probe_unavailable(
             "state record could not be read",
-        ));
+        )),
+    }
+}
+
+pub(crate) fn read_lifecycle_record_typed(
+    path: &Path,
+    expected_kind: &str,
+    expected_identity: &RecordIdentity,
+) -> LifecycleRead {
+    let (bytes, maximum) = match read_record_bytes(path, Some(expected_kind)) {
+        RawRecordRead::Bytes(bytes, maximum) => (bytes, maximum),
+        RawRecordRead::Missing => return LifecycleRead::Missing,
+        RawRecordRead::Unavailable(error) => return LifecycleRead::Unavailable(error),
+        RawRecordRead::Unsupported(error) => return LifecycleRead::Unsupported(error),
     };
     match decode_lifecycle_snapshot(&bytes, maximum, expected_kind, expected_identity) {
         Ok(snapshot) => LifecycleRead::Present(Box::new(snapshot)),
@@ -1258,24 +1275,30 @@ pub(crate) fn read_lifecycle_record_typed(
     }
 }
 
+fn parse_bounded_value(bytes: &[u8], maximum: usize, expected_kind: Option<&str>) -> Result<Value> {
+    if bytes.len() > maximum {
+        return Err(AttentionError::invalid_record(
+            "state record exceeds its bound",
+        ));
+    }
+    if expected_kind.is_some_and(crate::protocol::is_lifecycle_snapshot_kind)
+        && !crate::protocol::bounded_lifecycle_json(bytes)
+    {
+        return Err(AttentionError::invalid_record(
+            "lifecycle JSON nesting exceeds its bound",
+        ));
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|_| AttentionError::invalid_record("state record is invalid"))
+}
+
 fn decode_lifecycle_snapshot(
     bytes: &[u8],
     maximum: usize,
     expected_kind: &str,
     expected_identity: &RecordIdentity,
 ) -> Result<LifecycleSnapshot> {
-    if bytes.len() > maximum {
-        return Err(AttentionError::invalid_record(
-            "state record exceeds its bound",
-        ));
-    }
-    if !crate::protocol::bounded_lifecycle_json(bytes) {
-        return Err(AttentionError::invalid_record(
-            "lifecycle JSON nesting exceeds its bound",
-        ));
-    }
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|_| AttentionError::invalid_record("state record is invalid"))?;
+    let value = parse_bounded_value(bytes, maximum, Some(expected_kind))?;
     validate_lifecycle_shape(&value, expected_kind)?;
     expected_identity.validate(&value)?;
     let snapshot: LifecycleSnapshot = serde_json::from_value(value)
@@ -1289,24 +1312,11 @@ pub fn read_record_typed(
     expected_kind: Option<&str>,
     expected_identity: &RecordIdentity,
 ) -> RecordRead {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return RecordRead::Missing,
-        Err(_) => {
-            return RecordRead::Unavailable(AttentionError::probe_unavailable(
-                "state record could not be read",
-            ));
-        }
-    };
-    let protocol = match manifest() {
-        Ok(protocol) => protocol,
-        Err(error) => return RecordRead::Unsupported(error),
-    };
-    let maximum = read_bound(protocol, expected_kind);
-    let Ok(bytes) = read_bounded(file, maximum) else {
-        return RecordRead::Unavailable(AttentionError::probe_unavailable(
-            "state record could not be read",
-        ));
+    let (bytes, maximum) = match read_record_bytes(path, expected_kind) {
+        RawRecordRead::Bytes(bytes, maximum) => (bytes, maximum),
+        RawRecordRead::Missing => return RecordRead::Missing,
+        RawRecordRead::Unavailable(error) => return RecordRead::Unavailable(error),
+        RawRecordRead::Unsupported(error) => return RecordRead::Unsupported(error),
     };
     match decode_record(&bytes, maximum, expected_kind, expected_identity) {
         Ok(value) => RecordRead::Present(value),
@@ -1334,20 +1344,7 @@ fn decode_record(
     expected_kind: Option<&str>,
     expected_identity: &RecordIdentity,
 ) -> Result<Value> {
-    if bytes.len() > maximum {
-        return Err(AttentionError::invalid_record(
-            "state record exceeds its bound",
-        ));
-    }
-    if expected_kind.is_some_and(crate::protocol::is_lifecycle_snapshot_kind)
-        && !crate::protocol::bounded_lifecycle_json(bytes)
-    {
-        return Err(AttentionError::invalid_record(
-            "lifecycle JSON nesting exceeds its bound",
-        ));
-    }
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|_| AttentionError::invalid_record("state record is invalid"))?;
+    let value = parse_bounded_value(bytes, maximum, expected_kind)?;
     if let Some(kind) = expected_kind {
         validate_record(&value, Some(kind))?;
     } else if !value.is_object() {
@@ -1406,13 +1403,35 @@ impl PreparedRecordWrite {
     pub(crate) fn new_lifecycle_validated(
         path: PathBuf,
         snapshot: &LifecycleSnapshot,
+        inserted: &LifecycleObservation,
     ) -> Result<Self> {
-        let value = serde_json::to_value(snapshot).map_err(AttentionError::record_json)?;
-        validate_lifecycle_shape(&value, &snapshot.kind)?;
-        Ok(Self {
-            path,
-            bytes: canonical_json(&value)?,
-        })
+        let pool_shell = |floor: Option<&str>| {
+            let mut pool = serde_json::json!({"observations": []});
+            if let Some(floor) = floor {
+                pool["retention_floor_mono_ns"] = serde_json::json!(floor);
+            }
+            pool
+        };
+        let shell = serde_json::json!({
+            "kind": &snapshot.kind,
+            "schema": snapshot.schema,
+            "address": &snapshot.address,
+            "launch_id": &snapshot.launch_id,
+            "binding_id": &snapshot.binding_id,
+            "provider": snapshot.provider,
+            "snapshot_id": &snapshot.snapshot_id,
+            "written_at_unix_ns": &snapshot.written_at_unix_ns,
+            "pools": {
+                "requests": pool_shell(snapshot.pools.requests.retention_floor_mono_ns.as_deref()),
+                "general": pool_shell(snapshot.pools.general.retention_floor_mono_ns.as_deref()),
+            }
+        });
+        validate_lifecycle_shape(&shell, &snapshot.kind)?;
+        let inserted_value = serde_json::to_value(inserted).map_err(AttentionError::record_json)?;
+        validate_lifecycle_observation(&inserted_value)?;
+        let mut bytes = serde_json::to_vec(snapshot).map_err(AttentionError::record_json)?;
+        bytes.push(b'\n');
+        Ok(Self { path, bytes })
     }
 
     pub(crate) fn apply(&self) -> Result<()> {

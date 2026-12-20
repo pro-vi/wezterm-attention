@@ -445,25 +445,37 @@ enum PluginCommand {
 }
 
 #[derive(Clone, Debug, Args)]
-struct PluginReviewArgs {
+struct PluginAddressArgs {
     #[arg(long)]
     realm_id: String,
     #[arg(long)]
     incarnation_id: String,
     #[arg(long)]
     pane_id: String,
+}
+
+impl PluginAddressArgs {
+    fn address(&self) -> wezterm_attention::identity::PaneAddress {
+        wezterm_attention::identity::PaneAddress {
+            realm_id: self.realm_id.clone(),
+            incarnation_id: self.incarnation_id.clone(),
+            pane_id: self.pane_id.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Args)]
+struct PluginReviewArgs {
+    #[command(flatten)]
+    address: PluginAddressArgs,
     #[arg(long)]
     launch_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Args)]
 struct PluginPaneArgs {
-    #[arg(long)]
-    realm_id: String,
-    #[arg(long)]
-    incarnation_id: String,
-    #[arg(long)]
-    pane_id: String,
+    #[command(flatten)]
+    address: PluginAddressArgs,
     #[arg(long)]
     launch_id: String,
 }
@@ -492,37 +504,23 @@ impl PluginReviewArgs {
     fn resolve(
         &self,
     ) -> Result<(wezterm_attention::identity::PaneAddress, Option<String>), AttentionError> {
-        let address = wezterm_attention::identity::PaneAddress {
-            realm_id: self.realm_id.clone(),
-            incarnation_id: self.incarnation_id.clone(),
-            pane_id: self.pane_id.clone(),
-        };
-        match &self.launch_id {
-            Some(launch_id) => {
-                let scope =
-                    wezterm_attention::query::PaneScope::new(address, launch_id.clone(), None)?;
-                Ok((scope.address().clone(), Some(scope.launch_id().to_owned())))
-            }
-            None => {
-                let scope = wezterm_attention::query::PaneScope::new(
-                    address,
-                    "00000000-0000-4000-8000-000000000000".to_owned(),
-                    None,
-                )?;
-                Ok((scope.address().clone(), None))
-            }
-        }
+        let launch_id = self
+            .launch_id
+            .as_deref()
+            .unwrap_or("00000000-0000-4000-8000-000000000000");
+        let scope = wezterm_attention::query::PaneScope::new(
+            self.address.address(),
+            launch_id.into(),
+            None,
+        )?;
+        Ok((scope.address().clone(), self.launch_id.clone()))
     }
 }
 
 impl PluginPaneArgs {
     fn scope(&self) -> Result<wezterm_attention::query::PaneScope, AttentionError> {
         wezterm_attention::query::PaneScope::new(
-            wezterm_attention::identity::PaneAddress {
-                realm_id: self.realm_id.clone(),
-                incarnation_id: self.incarnation_id.clone(),
-                pane_id: self.pane_id.clone(),
-            },
+            self.address.address(),
             self.launch_id.clone(),
             None,
         )
@@ -683,6 +681,43 @@ fn emit<T: Serialize>(response: &Response<T>, as_json: bool, quiet: bool) {
         print_out(&response.status);
         response.diagnostics.iter().for_each(print_diagnostic);
     }
+}
+
+fn emit_result<T: Serialize>(
+    name: &str,
+    status: &str,
+    complete: bool,
+    diagnostics: Vec<Diagnostic>,
+    result: T,
+    as_json: bool,
+) -> Result<ExitCode, AttentionError> {
+    emit(
+        &Response::new(name, status, complete, diagnostics, result),
+        as_json,
+        false,
+    );
+    Ok(query_exit(complete))
+}
+
+fn emit_ok<T: Serialize>(name: &str, result: T, as_json: bool) -> Result<ExitCode, AttentionError> {
+    emit_result(name, "ok", true, Vec::new(), result, as_json)
+}
+
+fn emit_complete<T: Serialize>(
+    name: &str,
+    complete: bool,
+    diagnostics: Vec<Diagnostic>,
+    result: T,
+    as_json: bool,
+) -> Result<ExitCode, AttentionError> {
+    emit_result(
+        name,
+        if complete { "ok" } else { "findings" },
+        complete,
+        diagnostics,
+        result,
+        as_json,
+    )
 }
 
 /// The exit code a query answer earns: 0 when it is complete, 1 when it is
@@ -870,28 +905,12 @@ fn run_checks(
         ChecksCommand::Add(_) => check_file::add(&root, entry)?,
         ChecksCommand::Remove(_) => check_file::remove(&root, &entry)?,
     };
-    emit(
-        &Response::new(
-            name,
-            "ok",
-            true,
-            vec![],
-            serde_json::json!({"changed": changed}),
-        ),
-        args.json,
-        false,
-    );
-    Ok(ExitCode::SUCCESS)
+    emit_ok(name, serde_json::json!({"changed": changed}), args.json)
 }
 
 fn run_hooks_describe(args: &DescribeArgs, name: &str) -> Result<ExitCode, AttentionError> {
     let result = wezterm_attention::providers::describe_hooks(&args.provider)?;
-    emit(
-        &Response::new(name, "ok", true, vec![], result),
-        args.json,
-        false,
-    );
-    Ok(ExitCode::SUCCESS)
+    emit_ok(name, result, args.json)
 }
 
 fn run_hooks_claim(
@@ -1053,6 +1072,37 @@ fn run_hooks_event(
         &payload,
         environment,
     );
+    fn finish_hook<T: Serialize>(
+        name: &str,
+        strict: bool,
+        emit_envelope: bool,
+        failed: bool,
+        diagnostics: Vec<Diagnostic>,
+        result: T,
+    ) -> ExitCode {
+        if emit_envelope {
+            print_err(&printable_json(&Response::new(
+                name,
+                if failed { "findings" } else { "ok" },
+                !failed,
+                diagnostics,
+                result,
+            )));
+        } else {
+            diagnostics.iter().for_each(print_diagnostic);
+        }
+        if strict && failed {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        }
+    }
+    let native_failed = |result: &wezterm_attention::lifecycle::LifecycleResult| {
+        matches!(
+            result.disposition,
+            Disposition::Ignored | Disposition::Conflict | Disposition::Partial
+        )
+    };
     if !args.consumer.is_empty() || !hold_checks.is_empty() {
         use wezterm_attention::consumer::{
             DeliveryStage, delivery_bytes, dispatch, not_dispatched,
@@ -1117,12 +1167,8 @@ fn run_hooks_event(
         // consumers no delivery.
         let skipped_on_purpose = event.skip_reason.is_some();
         let check_failed = wezterm_attention::hold_check::failed(&outcome.hold_checks);
-        let failed = outcome.result.as_ref().map_or(true, |result| {
-            matches!(
-                result.disposition,
-                Disposition::Ignored | Disposition::Conflict | Disposition::Partial
-            )
-        }) || check_failed
+        let failed = outcome.result.as_ref().map_or(true, native_failed)
+            || check_failed
             || (!skipped_on_purpose
                 && consumers
                     .iter()
@@ -1134,24 +1180,15 @@ fn run_hooks_event(
         diagnostics.extend(check_file_diagnostic);
         // A failed check carries no diagnostic, so only the envelope can say
         // which stage it stopped at.
-        if args.debug || !args.consumer.is_empty() || check_failed {
-            let result = serde_json::json!({"native": outcome.result.as_ref().ok(), "admission": outcome.admission, "persistence": outcome.persistence, "consumers": consumers, "hold_checks": outcome.hold_checks, "turn_end": outcome.turn_end});
-            // Prompt/reply bodies and child output never enter this diagnostic projection.
-            print_err(&printable_json(&Response::new(
-                name,
-                if failed { "findings" } else { "ok" },
-                !failed,
-                diagnostics,
-                result,
-            )));
-        } else {
-            diagnostics.iter().for_each(print_diagnostic);
-        }
-        return Ok(if args.strict && failed {
-            ExitCode::from(1)
-        } else {
-            ExitCode::SUCCESS
-        });
+        let result = serde_json::json!({"native": outcome.result.as_ref().ok(), "admission": outcome.admission, "persistence": outcome.persistence, "consumers": consumers, "hold_checks": outcome.hold_checks, "turn_end": outcome.turn_end});
+        return Ok(finish_hook(
+            name,
+            args.strict,
+            args.debug || !args.consumer.is_empty() || check_failed,
+            failed,
+            diagnostics,
+            result,
+        ));
     }
     let result = wezterm_attention::lifecycle::apply_provider_event(
         &event,
@@ -1159,33 +1196,21 @@ fn run_hooks_event(
         &observation,
         &ports,
     )?;
-    let failed = matches!(
-        result.disposition,
-        Disposition::Ignored | Disposition::Conflict | Disposition::Partial
-    );
+    let failed = native_failed(&result);
     let diagnostics: Vec<_> = result
         .diagnostic
         .iter()
         .cloned()
         .chain(check_file_diagnostic)
         .collect();
-    if args.debug {
-        let response = Response::new(
-            name,
-            if failed { "findings" } else { "ok" },
-            !failed,
-            diagnostics,
-            result,
-        );
-        print_err(&printable_json(&response));
-    } else {
-        diagnostics.iter().for_each(print_diagnostic);
-    }
-    Ok(if args.strict && failed {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(finish_hook(
+        name,
+        args.strict,
+        args.debug,
+        failed,
+        diagnostics,
+        result,
+    ))
 }
 
 fn run_bindings(
@@ -1302,32 +1327,23 @@ fn run_bindings(
         &root,
         environment,
     ));
-    emit(
-        &Response::new(
-            name,
-            if diagnostics.is_empty() {
-                "ok"
-            } else {
-                "findings"
-            },
-            complete,
-            diagnostics,
-            result,
-        ),
+    emit_result(
+        name,
+        if diagnostics.is_empty() {
+            "ok"
+        } else {
+            "findings"
+        },
+        complete,
+        diagnostics,
+        result,
         args.json,
-        false,
-    );
-    Ok(query_exit(complete))
+    )
 }
 
 fn run_tab_source(args: &TabSourceArgs, name: &str) -> Result<ExitCode, AttentionError> {
     let source = wezterm_attention::query::read_tab_source(&args.socket)?;
-    emit(
-        &Response::new(name, "ok", true, Vec::new(), source),
-        true,
-        false,
-    );
-    Ok(ExitCode::SUCCESS)
+    emit_ok(name, source, true)
 }
 
 fn run_plugin(
@@ -1374,12 +1390,7 @@ fn run_plugin(
             )
         }
     }?;
-    emit(
-        &Response::new(name, "ok", true, Vec::new(), result),
-        true,
-        false,
-    );
-    Ok(ExitCode::SUCCESS)
+    emit_ok(name, result, true)
 }
 
 fn run_tabs(
@@ -1396,18 +1407,13 @@ fn run_tabs(
     // A window that could not be read is a window missing from the
     // answer, so the answer is not the whole tab bar.
     let complete = diagnostics.is_empty();
-    emit(
-        &Response::new(
-            name,
-            if complete { "ok" } else { "findings" },
-            complete,
-            diagnostics,
-            serde_json::json!({ "windows": windows }),
-        ),
+    emit_complete(
+        name,
+        complete,
+        diagnostics,
+        serde_json::json!({ "windows": windows }),
         args.json,
-        false,
-    );
-    Ok(query_exit(complete))
+    )
 }
 
 /// The exact scope `inspect` and `observe` read from stdin; `command`
@@ -1449,18 +1455,8 @@ fn run_inspect(
         error
     })?;
     let complete = facts.complete();
-    emit(
-        &Response::new(
-            name,
-            if complete { "ok" } else { "findings" },
-            complete,
-            facts.diagnostics.clone(),
-            facts,
-        ),
-        args.json,
-        false,
-    );
-    Ok(query_exit(complete))
+    let diagnostics = facts.diagnostics.clone();
+    emit_complete(name, complete, diagnostics, facts, args.json)
 }
 
 fn run_observe(
@@ -1495,18 +1491,8 @@ fn run_observe(
         std::time::Duration::from_millis(args.timeout_ms),
     )?;
     let complete = result.outcome.complete();
-    emit(
-        &Response::new(
-            name,
-            if complete { "ok" } else { "findings" },
-            complete,
-            result.diagnostics.clone(),
-            result,
-        ),
-        args.json,
-        false,
-    );
-    Ok(query_exit(complete))
+    let diagnostics = result.diagnostics.clone();
+    emit_complete(name, complete, diagnostics, result, args.json)
 }
 
 fn run_mark(
@@ -1546,12 +1532,7 @@ fn run_mark(
             )
         }
     }?;
-    emit(
-        &Response::new(name, "ok", true, Vec::new(), result),
-        args.json,
-        false,
-    );
-    Ok(ExitCode::SUCCESS)
+    emit_ok(name, result, args.json)
 }
 
 fn run_doctor(
@@ -1598,12 +1579,7 @@ fn run_doctor(
     };
     // A probe that did not answer leaves part of the report unknown.
     let complete = !unavailable;
-    emit(
-        &Response::new(name, status, complete, diagnostics, result),
-        args.json,
-        false,
-    );
-    Ok(query_exit(complete))
+    emit_result(name, status, complete, diagnostics, result, args.json)
 }
 
 fn run_sweep(
@@ -1633,12 +1609,7 @@ fn run_sweep(
     // A probe that did not answer leaves some pane's fate undecided,
     // and an apply step that failed left its work undone.
     let complete = !unavailable && result.failed_steps == 0;
-    emit(
-        &Response::new(name, status, complete, diagnostics, result),
-        args.json,
-        false,
-    );
-    Ok(query_exit(complete))
+    emit_result(name, status, complete, diagnostics, result, args.json)
 }
 
 fn cli_command(with_event_help: bool) -> clap::Command {

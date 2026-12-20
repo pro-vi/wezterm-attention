@@ -44,9 +44,13 @@ impl PaneScope {
         launch_id: String,
         binding_id: Option<String>,
     ) -> Result<Self> {
-        let wire = serde_json::json!({"wire":2,"address":address,"launch_id":launch_id});
-        if crate::protocol::parse_wire_value(&wire, crate::protocol::manifest()?)
-            != crate::protocol::Verdict::Valid
+        let max_digits = crate::protocol::manifest()?.limits.pane_id_max_digits;
+        let valid_address = hex64_text(&address.realm_id)
+            && hex64_text(&address.incarnation_id)
+            && canonical_decimal_text(&address.pane_id, max_digits);
+        let valid_launch = crate::protocol::canonical_uuid_text(&launch_id);
+        if !valid_address
+            || !valid_launch
             || binding_id.as_deref().is_some_and(|id| !hex64_text(id))
         {
             return Err(AttentionError::usage(
@@ -76,19 +80,24 @@ impl<'de> Deserialize<'de> for PaneScope {
     ) -> std::result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
+        struct AddressInput {
+            realm_id: String,
+            incarnation_id: String,
+            pane_id: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Input {
-            address: Value,
+            address: AddressInput,
             launch_id: String,
             binding_id: Option<String>,
         }
         let input = Input::deserialize(deserializer)?;
-        let wire =
-            serde_json::json!({"wire":2,"address":input.address,"launch_id":input.launch_id});
-        let protocol = crate::protocol::manifest().map_err(serde::de::Error::custom)?;
-        if crate::protocol::parse_wire_value(&wire, protocol) != crate::protocol::Verdict::Valid {
-            return Err(serde::de::Error::custom("invalid scope address or launch"));
-        }
-        let address = serde_json::from_value(input.address).map_err(serde::de::Error::custom)?;
+        let address = PaneAddress {
+            realm_id: input.address.realm_id,
+            incarnation_id: input.address.incarnation_id,
+            pane_id: input.address.pane_id,
+        };
         Self::new(address, input.launch_id, input.binding_id).map_err(serde::de::Error::custom)
     }
 }

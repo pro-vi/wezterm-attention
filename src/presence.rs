@@ -458,6 +458,7 @@ fn listener_refuses_once(
 /// incarnation that replaced the one checked.
 pub(crate) struct ListOncePerSocket<'a> {
     inner: &'a dyn PaneLister,
+    cache_ok: bool,
     listed: Mutex<BTreeMap<String, Result<Vec<crate::wezterm::PaneRow>>>>,
     spent: Mutex<Duration>,
     listeners: ListenerAnswers,
@@ -465,8 +466,13 @@ pub(crate) struct ListOncePerSocket<'a> {
 
 impl<'a> ListOncePerSocket<'a> {
     pub(crate) fn new(inner: &'a dyn PaneLister) -> Self {
+        Self::with_mode(inner, true)
+    }
+
+    fn with_mode(inner: &'a dyn PaneLister, cache_ok: bool) -> Self {
         Self {
             inner,
+            cache_ok,
             listed: Mutex::new(BTreeMap::new()),
             spent: Mutex::new(Duration::ZERO),
             listeners: Mutex::new(BTreeMap::new()),
@@ -515,20 +521,20 @@ impl PaneLister for ListOncePerSocket<'_> {
     }
 
     fn list(&self, socket_path: &str) -> Result<Vec<crate::wezterm::PaneRow>> {
-        // A poisoned lock would mean a panic inside `list`; fall back to the
-        // uncached path rather than propagating a panic through a read command.
-        let Ok(listed) = self.listed.lock() else {
-            return record_spent(&self.spent, || self.inner.list(socket_path));
-        };
-        if let Some(cached) = listed.get(socket_path) {
-            return cached.clone();
+        // A poisoned lock falls back to the uncached path rather than panicking.
+        if let Some(cached) = self
+            .listed
+            .lock()
+            .ok()
+            .and_then(|listed| listed.get(socket_path).cloned())
+        {
+            return cached;
         }
-        // Not held while listing: an assembly's `list_together` asks a cache
-        // doctor shares across its checks from one thread per socket, and the
-        // sockets must be listed together, not one after another.
-        drop(listed);
+        // Not held while listing: `list_together` asks a shared cache concurrently.
         let answer = record_spent(&self.spent, || self.inner.list(socket_path));
-        if let Ok(mut listed) = self.listed.lock() {
+        if (self.cache_ok || answer.is_err())
+            && let Ok(mut listed) = self.listed.lock()
+        {
             listed.insert(socket_path.to_owned(), answer.clone());
         }
         answer
@@ -616,41 +622,21 @@ impl ProcessProbe for ProbeOncePerAssembly<'_> {
 /// nothing, while each ask against a mux that accepts and never answers
 /// waits out the listing deadline; asking once per pane would make an apply's
 /// wait grow with the panes on that socket.
-pub(crate) struct FailedListingOncePerSocket<'a> {
-    inner: &'a dyn PaneLister,
-    failed: Mutex<BTreeMap<String, AttentionError>>,
-    listeners: ListenerAnswers,
-}
+pub(crate) struct FailedListingOncePerSocket<'a>(ListOncePerSocket<'a>);
 
 impl<'a> FailedListingOncePerSocket<'a> {
     pub(crate) fn new(inner: &'a dyn PaneLister) -> Self {
-        Self {
-            inner,
-            failed: Mutex::new(BTreeMap::new()),
-            listeners: Mutex::new(BTreeMap::new()),
-        }
+        Self(ListOncePerSocket::with_mode(inner, false))
     }
 }
 
 impl PaneLister for FailedListingOncePerSocket<'_> {
     fn listener_refuses(&self, socket_path: &str) -> bool {
-        listener_refuses_once(&self.listeners, self.inner, socket_path)
+        self.0.listener_refuses(socket_path)
     }
 
     fn list(&self, socket_path: &str) -> Result<Vec<crate::wezterm::PaneRow>> {
-        if let Some(error) = self
-            .failed
-            .lock()
-            .ok()
-            .and_then(|failed| failed.get(socket_path).cloned())
-        {
-            return Err(error);
-        }
-        let answer = self.inner.list(socket_path);
-        if let (Err(error), Ok(mut failed)) = (&answer, self.failed.lock()) {
-            failed.insert(socket_path.to_owned(), error.clone());
-        }
-        answer
+        self.0.list(socket_path)
     }
 }
 

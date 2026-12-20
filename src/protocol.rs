@@ -6,7 +6,6 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
 pub const EMBEDDED_MANIFEST: &str = include_str!("../protocol/v2.json");
 
@@ -591,12 +590,16 @@ pub fn parse_manifest(source: &str) -> Result<Manifest> {
             "manifest digest algorithm is unsupported",
         ));
     }
-    for (name, spec) in std::iter::once(("wire", &parsed.wire)).chain(
-        parsed
-            .records
-            .iter()
-            .map(|(name, spec)| (name.as_str(), spec)),
-    ) {
+    for (name, spec) in std::iter::once(("wire", &parsed.wire))
+        .chain(parsed.records.iter().map(|(n, s)| (n.as_str(), s)))
+        .chain(parsed.lifecycle_shapes.iter().map(|(n, s)| (n.as_str(), s)))
+        .chain(
+            parsed
+                .lifecycle_variants
+                .iter()
+                .map(|(n, s)| (n.as_str(), s)),
+        )
+    {
         let declared: BTreeSet<_> = spec.required.union(&spec.optional).cloned().collect();
         let typed: BTreeSet<_> = spec.types.keys().cloned().collect();
         if declared != typed {
@@ -661,6 +664,19 @@ pub fn hex64_text(text: &str) -> bool {
         && text
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Whether `text` is a canonical lowercase hyphenated UUID (`8-4-4-4-12`).
+pub fn canonical_uuid_text(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes.iter().enumerate().all(|(i, byte)| {
+            matches!(i, 8 | 13 | 18 | 23) || byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)
+        })
 }
 
 fn decimal_ns20(value: &Value) -> bool {
@@ -832,9 +848,7 @@ fn validate_field(
             decimal_ns20(value)
         }
         FieldType::Hex64 => hex64(value),
-        FieldType::Uuid => value.as_str().is_some_and(|text| {
-            Uuid::parse_str(text).is_ok_and(|parsed| parsed.to_string() == text)
-        }),
+        FieldType::Uuid => value.as_str().is_some_and(canonical_uuid_text),
         FieldType::CanonicalDecimal => {
             canonical_decimal(value, limits.canonical_decimal_max_digits)
         }
@@ -919,10 +933,9 @@ fn validate_shape(
         return false;
     }
     object.iter().all(|(field, value)| {
-        (spec.required.contains(field) || spec.optional.contains(field))
-            && spec.types.get(field).is_some_and(|field_type| {
-                validate_field(*field_type, value, protocol, expected_kind)
-            })
+        spec.types
+            .get(field)
+            .is_some_and(|field_type| validate_field(*field_type, value, protocol, expected_kind))
     })
 }
 
@@ -1044,6 +1057,24 @@ pub(crate) fn claim_owner(value: &Value) -> std::result::Result<Option<ClaimOwne
             Ok(Some((pid, seconds, microseconds, boot)))
         }
         _ => Err(()),
+    }
+}
+
+pub(crate) fn validate_lifecycle_observation(value: &Value) -> Result<()> {
+    let protocol = manifest()?;
+    let valid = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| {
+            protocol
+                .lifecycle_variants
+                .get(kind)
+                .is_some_and(|spec| validate_shape(value, spec, protocol, Some(kind)))
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(AttentionError::invalid_record("state record is invalid"))
     }
 }
 

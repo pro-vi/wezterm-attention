@@ -4,11 +4,14 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::hook_content::HookContent;
 use crate::observations::{
-    Actor, AttemptOutcome, ElicitationMode, LifecycleObservation, NativeCorrelation, NoticeSubtype,
-    ObservationBody, QuestionMode, ResultSurface, SelectionAction, classify_tool,
+    Actor, AnsweredQuestion, AttemptOutcome, ElicitationMode, LifecycleObservation,
+    NativeCorrelation, NoticeSubtype, ObservationBody, QuestionMode, ResultSurface,
+    SelectionAction, classify_tool,
 };
 use crate::protocol::{AttentionError, Diagnostic, DiagnosticCode, free_of_control, manifest};
+use crate::{agy_status, claude_status, codex_rollout};
 
 // Which agents exist is a contract fact — the manifest declares the same set
 // as `enums.providers`, and `parse_manifest` checks the two agree.
@@ -18,6 +21,30 @@ pub use crate::protocol::Provider;
 // not reach into the adapter layer that interprets them. Re-exported here
 // because a provider's own code is where a reader looks for them.
 pub use crate::protocol::{HookRegistration, NativeHookDeclaration};
+
+type DiagResult<T> = std::result::Result<T, Diagnostic>;
+
+const ZERO_NS: &str = "00000000000000000000";
+
+fn bad(message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(DiagnosticCode::RecordInvalid, message)
+}
+
+fn ignore<T>(code: DiagnosticCode, message: impl Into<String>) -> DiagResult<T> {
+    Err(Diagnostic::new(code, message))
+}
+
+fn invalid<T>(message: impl Into<String>) -> DiagResult<T> {
+    Err(bad(message))
+}
+
+fn mismatch<T>(message: impl Into<String>) -> DiagResult<T> {
+    ignore(DiagnosticCode::IntegrationVersionMismatch, message)
+}
+
+fn stale<T>(message: impl Into<String>) -> DiagResult<T> {
+    ignore(DiagnosticCode::ClaimStale, message)
+}
 
 #[derive(Debug, Serialize)]
 pub struct NativeHookSpec {
@@ -85,50 +112,38 @@ fn declared_hook(provider: Provider, event: &str) -> bool {
     })
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderAction {
-    Binding,
-    Activity,
-    ParentStop,
-    ChildActive,
-    ChildStopped,
-    End,
-    Review,
-    Clear,
-    #[default]
-    Ignored,
-    Observation,
+macro_rules! provider_actions {
+    ($($(#[$meta:meta])* $variant:ident => $spelling:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum ProviderAction {
+            $($(#[$meta])* $variant),+
+        }
+
+        impl ProviderAction {
+            pub const ALL: [Self; 10] = [$(Self::$variant),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $spelling),+
+                }
+            }
+        }
+    };
 }
 
-impl ProviderAction {
-    pub const ALL: [Self; 10] = [
-        Self::Binding,
-        Self::Activity,
-        Self::ParentStop,
-        Self::ChildActive,
-        Self::ChildStopped,
-        Self::End,
-        Self::Review,
-        Self::Clear,
-        Self::Ignored,
-        Self::Observation,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Binding => "binding",
-            Self::Activity => "activity",
-            Self::ParentStop => "parent_stop",
-            Self::ChildActive => "child_active",
-            Self::ChildStopped => "child_stopped",
-            Self::End => "end",
-            Self::Review => "review",
-            Self::Clear => "clear",
-            Self::Ignored => "ignored",
-            Self::Observation => "observation",
-        }
-    }
+provider_actions! {
+    Binding => "binding",
+    Activity => "activity",
+    ParentStop => "parent_stop",
+    ChildActive => "child_active",
+    ChildStopped => "child_stopped",
+    End => "end",
+    Review => "review",
+    Clear => "clear",
+    #[default]
+    Ignored => "ignored",
+    Observation => "observation",
 }
 
 #[derive(Clone, Debug, Default)]
@@ -173,7 +188,7 @@ pub struct ProviderEvent {
     pub lazy_binding: bool,
     /// The questions a Codex lead prompt answers. Only their ids are taken
     /// from the prompt; its text is never kept.
-    pub answered_questions: Vec<crate::observations::AnsweredQuestion>,
+    pub answered_questions: Vec<AnsweredQuestion>,
     pub transcript_path: Option<String>,
     pub cwd: Option<String>,
     pub config_dir: Option<String>,
@@ -185,9 +200,9 @@ pub struct ProviderEvent {
 }
 
 impl ProviderEvent {
-    fn ignored(provider: Option<Provider>, code: DiagnosticCode, message: &str) -> Self {
+    fn ignored(provider: Option<Provider>, diagnostic: Diagnostic) -> Self {
         Self {
-            diagnostic: Some(Diagnostic::new(code, message)),
+            diagnostic: Some(diagnostic),
             ..Self::inert(provider)
         }
     }
@@ -208,40 +223,60 @@ impl ProviderEvent {
         }
     }
 
+    fn synthetic(provider: Provider, source_event: &str, session_id: &str) -> Self {
+        Self {
+            source_event: source_event.to_owned(),
+            provider: Some(provider),
+            provider_session_id: Some(session_id.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    fn with_action(mut self, action: ProviderAction) -> Self {
+        self.action = action;
+        self
+    }
+
+    fn with_activity(mut self, activity_type: &str) -> Self {
+        self.action = ProviderAction::Activity;
+        self.activity_type = Some(activity_type.to_owned());
+        self
+    }
+
+    fn with_binding(mut self, source: &str) -> Self {
+        self.action = ProviderAction::Binding;
+        self.start_source = Some(source.to_owned());
+        self
+    }
+
+    fn attach_observation(&mut self, parsed: DiagResult<Option<LifecycleObservation>>) {
+        match parsed {
+            Ok(observation) => self.observation = observation,
+            Err(problem) => self.observation_diagnostic = Some(problem),
+        }
+    }
+
     /// The end of a Codex lead turn whose rollout says it ended on a model
     /// error, which as of Codex 0.162.0 runs no hook: the turn needs the
     /// user, and its attempt failed. `error_code` is Codex's name for the
     /// error; its message is never kept.
     pub fn codex_turn_failure(session_id: &str, turn_id: &str, error_code: Option<String>) -> Self {
+        let source_event = codex_rollout::TASK_COMPLETE;
+        // As of Codex 0.162.0 a resumed rollout's header names the Codex that
+        // created the session, not the one that wrote this end.
+        let corr = NativeCorrelation {
+            turn_id: Some(turn_id.to_owned()),
+            ..NativeCorrelation::default()
+        };
+        let body = ObservationBody::AttemptOutcome {
+            outcome: AttemptOutcome::Failed,
+            error_category: None,
+            error_code: error_code.clone(),
+        };
         Self {
-            source_event: crate::codex_rollout::TASK_COMPLETE.to_owned(),
-            action: ProviderAction::Activity,
-            provider: Some(Provider::Codex),
-            provider_session_id: Some(session_id.to_owned()),
-            activity_type: Some("notify".to_owned()),
-            label: error_code.clone(),
-            observation: Some(LifecycleObservation {
-                turn_end: None,
-                observation_id: uuid::Uuid::new_v4().to_string(),
-                source_event: crate::codex_rollout::TASK_COMPLETE.to_owned(),
-                // As of Codex 0.162.0 a resumed rollout's header names the
-                // Codex that created the session, not the one that wrote
-                // this end.
-                source_version: None,
-                observed_mono_ns: "00000000000000000000".to_owned(),
-                written_at_unix_ns: "00000000000000000000".to_owned(),
-                actor: Actor::Lead,
-                correlation: Some(NativeCorrelation {
-                    turn_id: Some(turn_id.to_owned()),
-                    ..NativeCorrelation::default()
-                }),
-                body: ObservationBody::AttemptOutcome {
-                    outcome: AttemptOutcome::Failed,
-                    error_category: None,
-                    error_code,
-                },
-            }),
-            ..Self::default()
+            label: error_code,
+            observation: Some(draft_observation(source_event, None, None, corr, body)),
+            ..Self::synthetic(Provider::Codex, source_event, session_id).with_activity("notify")
         }
     }
 
@@ -251,23 +286,17 @@ impl ProviderEvent {
         session_id: &str,
         version: Option<String>,
     ) -> Self {
+        let mut obs = draft_observation(
+            source_event,
+            None,
+            None,
+            NativeCorrelation::default(),
+            ObservationBody::UserInterrupt,
+        );
+        obs.source_version = version;
         Self {
-            source_event: source_event.to_owned(),
-            action: ProviderAction::Clear,
-            provider: Some(provider),
-            provider_session_id: Some(session_id.to_owned()),
-            observation: Some(LifecycleObservation {
-                turn_end: None,
-                observation_id: uuid::Uuid::new_v4().to_string(),
-                source_event: source_event.to_owned(),
-                source_version: version,
-                observed_mono_ns: "00000000000000000000".to_owned(),
-                written_at_unix_ns: "00000000000000000000".to_owned(),
-                actor: Actor::Lead,
-                correlation: None,
-                body: ObservationBody::UserInterrupt,
-            }),
-            ..Self::default()
+            observation: Some(obs),
+            ..Self::synthetic(provider, source_event, session_id).with_action(ProviderAction::Clear)
         }
     }
 
@@ -279,7 +308,7 @@ impl ProviderEvent {
     pub fn claude_turn_interrupt(session_id: &str, version: Option<String>) -> Self {
         Self::turn_interrupt(
             Provider::Claude,
-            crate::claude_status::SESSION_STATUS,
+            claude_status::SESSION_STATUS,
             session_id,
             version,
         )
@@ -291,12 +320,7 @@ impl ProviderEvent {
     /// a canceled step of the current turn. Clears the activity, as a Codex `Interrupt` or Claude
     /// status interrupt clears it.
     pub fn agy_turn_interrupt(session_id: &str) -> Self {
-        Self::turn_interrupt(
-            Provider::Agy,
-            crate::agy_status::AGY_STATUS,
-            session_id,
-            None,
-        )
+        Self::turn_interrupt(Provider::Agy, agy_status::AGY_STATUS, session_id, None)
     }
 
     /// The activity an `agy` lead turn shows while one of its steps, or a
@@ -305,23 +329,14 @@ impl ProviderEvent {
     /// the follower's marks of a sub-agent in the child set. It carries no
     /// observation, so a prompt read this way is no request event.
     pub fn agy_user_wait(session_id: &str, waiting: bool) -> Self {
-        Self {
-            source_event: crate::agy_status::AGY_STATUS.to_owned(),
-            action: ProviderAction::Activity,
-            provider: Some(Provider::Agy),
-            provider_session_id: Some(session_id.to_owned()),
-            activity_type: Some(if waiting { "notify" } else { "thinking" }.to_owned()),
-            ..Self::default()
-        }
+        Self::synthetic(Provider::Agy, agy_status::AGY_STATUS, session_id)
+            .with_activity(if waiting { "notify" } else { "thinking" })
     }
 }
 
-fn safe_label(value: &Value, field: &str) -> std::result::Result<String, Diagnostic> {
+fn safe_label(value: &Value, field: &str) -> DiagResult<String> {
     let Some(text) = value.as_str() else {
-        return Err(Diagnostic::new(
-            DiagnosticCode::RecordInvalid,
-            format!("{field} is missing or too long"),
-        ));
+        return invalid(format!("{field} is missing or too long"));
     };
     safe_text(text, field)
 }
@@ -334,18 +349,90 @@ pub(crate) fn safe_text(text: &str, field: &str) -> std::result::Result<String, 
         .limits
         .safe_label_max_bytes;
     if text.is_empty() || text.len() > maximum || !free_of_control(text) {
-        return Err(Diagnostic::new(
-            DiagnosticCode::RecordInvalid,
-            format!("{field} is missing or too long"),
-        ));
+        return invalid(format!("{field} is missing or too long"));
     }
     Ok(text.to_owned())
 }
 
-fn optional_label(payload: &Value, field: &str) -> std::result::Result<Option<String>, Diagnostic> {
-    match payload.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => safe_label(value, field).map(Some),
+fn check_path(path: &str, field: &str) -> DiagResult<String> {
+    let maximum = manifest()
+        .map_err(|error| error.diagnostic)?
+        .limits
+        .path_max_bytes;
+    if path.is_empty()
+        || path.len() > maximum
+        || !free_of_control(path)
+        || !Path::new(path).is_absolute()
+    {
+        return invalid(format!("{field} must be absolute"));
+    }
+    Ok(path.to_owned())
+}
+
+#[derive(Clone, Copy)]
+struct Payload<'a>(&'a Value);
+
+impl<'a> Payload<'a> {
+    fn get(self, field: &str) -> Option<&'a Value> {
+        self.0.get(field)
+    }
+
+    fn non_null(self, field: &str) -> Option<&'a Value> {
+        self.get(field).filter(|value| !value.is_null())
+    }
+
+    fn str_field(self, field: &str) -> Option<&'a str> {
+        self.get(field).and_then(Value::as_str)
+    }
+
+    fn req_label(self, field: &str) -> DiagResult<String> {
+        safe_label(&self.0[field], field)
+    }
+
+    fn opt_label(self, field: &str) -> DiagResult<Option<String>> {
+        self.non_null(field)
+            .map(|v| safe_label(v, field))
+            .transpose()
+    }
+
+    fn strict_opt_label(self, field: &str) -> DiagResult<Option<String>> {
+        self.get(field).map(|v| safe_label(v, field)).transpose()
+    }
+
+    fn nonempty_opt_label(self, field: &str) -> DiagResult<Option<String>> {
+        self.non_null(field)
+            .filter(|v| v.as_str() != Some(""))
+            .map(|v| safe_label(v, field))
+            .transpose()
+    }
+
+    fn opt_path(self, field: &str) -> DiagResult<Option<String>> {
+        self.non_null(field)
+            .map(|v| {
+                let path = v
+                    .as_str()
+                    .ok_or_else(|| bad(format!("{field} must be absolute")))?;
+                check_path(path, field)
+            })
+            .transpose()
+    }
+
+    fn opt_bool(self, field: &str, message: &str) -> DiagResult<Option<bool>> {
+        self.non_null(field)
+            .map(|v| v.as_bool().ok_or_else(|| bad(message)))
+            .transpose()
+    }
+
+    fn strict_opt_bool(self, field: &str, message: &str) -> DiagResult<Option<bool>> {
+        self.get(field)
+            .map(|v| v.as_bool().ok_or_else(|| bad(message)))
+            .transpose()
+    }
+
+    fn opt_u64(self, field: &str, message: &str) -> DiagResult<Option<u64>> {
+        self.non_null(field)
+            .map(|v| v.as_u64().ok_or_else(|| bad(message)))
+            .transpose()
     }
 }
 
@@ -356,11 +443,7 @@ fn optional_label(payload: &Value, field: &str) -> std::result::Result<Option<St
 struct DroppedFields(Vec<&'static str>);
 
 impl DroppedFields {
-    fn keep(
-        &mut self,
-        field: &'static str,
-        checked: std::result::Result<Option<String>, Diagnostic>,
-    ) -> Option<String> {
+    fn keep(&mut self, field: &'static str, checked: DiagResult<Option<String>>) -> Option<String> {
         checked.unwrap_or_else(|_| {
             self.0.push(field);
             None
@@ -368,82 +451,49 @@ impl DroppedFields {
     }
 
     fn diagnostic(self) -> Option<Diagnostic> {
-        if self.0.is_empty() {
-            return None;
-        }
-        Some(
-            Diagnostic::new(
-                DiagnosticCode::RecordInvalid,
-                format!("optional fields were dropped: {}", self.0.join(", ")),
-            )
-            .with("dropped_fields", serde_json::json!(self.0)),
-        )
+        (!self.0.is_empty()).then(|| {
+            bad(format!(
+                "optional fields were dropped: {}",
+                self.0.join(", ")
+            ))
+            .with("dropped_fields", serde_json::json!(self.0))
+        })
     }
 }
 
-fn optional_path(payload: &Value, field: &str) -> std::result::Result<Option<String>, Diagnostic> {
-    let Some(value) = payload.get(field) else {
-        return Ok(None);
-    };
-    if value.is_null() {
-        return Ok(None);
-    }
-    let Some(path) = value.as_str() else {
-        return Err(Diagnostic::new(
-            DiagnosticCode::RecordInvalid,
-            format!("{field} must be absolute"),
-        ));
-    };
-    let maximum = manifest()
-        .map_err(|error| error.diagnostic)?
-        .limits
-        .path_max_bytes;
-    if path.is_empty()
-        || path.len() > maximum
-        || !free_of_control(path)
-        || !Path::new(path).is_absolute()
-    {
-        return Err(Diagnostic::new(
-            DiagnosticCode::RecordInvalid,
-            format!("{field} must be absolute"),
-        ));
-    }
-    Ok(Some(path.to_owned()))
+fn environment_path(env: &BTreeMap<String, String>, field: &str) -> DiagResult<Option<String>> {
+    env.get(field)
+        .filter(|value| !value.is_empty())
+        .map(|value| check_path(value, field))
+        .transpose()
 }
 
-fn environment_path(
-    env: &BTreeMap<String, String>,
+fn env_nonempty(env: &BTreeMap<String, String>, field: &str) -> bool {
+    env.get(field).is_some_and(|value| !value.is_empty())
+}
+
+fn check_hook_event(
+    provider: Provider,
+    event_name: &str,
+    payload: Payload<'_>,
     field: &str,
-) -> std::result::Result<Option<String>, Diagnostic> {
-    let Some(value) = env.get(field) else {
-        return Ok(None);
-    };
-    if value.is_empty() {
-        return Ok(None);
+) -> DiagResult<()> {
+    if !declared_hook(provider, event_name) {
+        return mismatch("provider event is not supported");
     }
-    if value.len()
-        > manifest()
-            .map_err(|error| error.diagnostic)?
-            .limits
-            .path_max_bytes
-        || !free_of_control(value)
-        || !Path::new(value).is_absolute()
-    {
-        return Err(Diagnostic::new(
-            DiagnosticCode::RecordInvalid,
-            format!("{field} must be absolute"),
-        ));
+    if payload.str_field(field) != Some(event_name) {
+        return invalid("hook event name does not match the callback");
     }
-    Ok(Some(value.clone()))
+    Ok(())
 }
 
 fn parse_provider_common(
     provider: Provider,
     event_name: &str,
-    payload: &Value,
+    payload: Payload<'_>,
     env: &BTreeMap<String, String>,
-) -> std::result::Result<ProviderEvent, Diagnostic> {
-    let provider_session_id = safe_label(&payload["session_id"], "session_id")?;
+) -> DiagResult<ProviderEvent> {
+    let provider_session_id = payload.req_label("session_id")?;
     let transcript_field = if provider == Provider::Pi {
         "session_file"
     } else {
@@ -458,21 +508,18 @@ fn parse_provider_common(
     let mut dropped = DroppedFields::default();
     // Claude Code 2.1.283 sends an empty `agent_type` for the agents it runs
     // for itself; that says no type, and is not malformed.
-    let agent_type = match payload.get("agent_type") {
-        Some(Value::String(text)) if text.is_empty() => None,
-        _ => dropped.keep("agent_type", optional_label(payload, "agent_type")),
-    };
-    let transcript_path = dropped.keep(transcript_field, optional_path(payload, transcript_field));
-    let cwd = dropped.keep("cwd", optional_path(payload, "cwd"));
+    let agent_type = dropped.keep("agent_type", payload.nonempty_opt_label("agent_type"));
+    let transcript_path = dropped.keep(transcript_field, payload.opt_path(transcript_field));
+    let cwd = dropped.keep("cwd", payload.opt_path("cwd"));
     let config_dir = dropped.keep(config_field, environment_path(env, config_field));
-    let model = dropped.keep("model", optional_label(payload, "model"));
+    let model = dropped.keep("model", payload.opt_label("model"));
     // Only Pi's bus carries a badge label.
     let label = if provider == Provider::Pi && event_name == "bus" {
-        dropped.keep("label", optional_label(payload, "label"))
+        dropped.keep("label", payload.opt_label("label"))
     } else {
         None
     };
-    let event = ProviderEvent {
+    Ok(ProviderEvent {
         provider_session_id: Some(provider_session_id),
         label,
         // Checked before dispatch: a bad child identity ignores the event.
@@ -486,8 +533,7 @@ fn parse_provider_common(
         model,
         diagnostic: dropped.diagnostic(),
         ..ProviderEvent::inert(Some(provider))
-    };
-    Ok(event)
+    })
 }
 
 /// The ids of the tasks a Claude Code `Stop` lists in `background_tasks` as in
@@ -495,7 +541,7 @@ fn parse_provider_common(
 /// hooks carry, and its hooks reference has documented it since 2.1.145.
 /// `None` unless the field is an array whose every entry has a string `id`: a
 /// list that cannot be read in full says nothing about which children ended.
-fn listed_task_ids(payload: &Value) -> Option<Vec<String>> {
+fn listed_task_ids(payload: Payload<'_>) -> Option<Vec<String>> {
     payload
         .get("background_tasks")?
         .as_array()?
@@ -507,294 +553,123 @@ fn listed_task_ids(payload: &Value) -> Option<Vec<String>> {
 fn parse_claude_or_codex(
     provider: Provider,
     event_name: &str,
-    payload: &Value,
+    payload: Payload<'_>,
     env: &BTreeMap<String, String>,
-) -> ProviderEvent {
-    if provider == Provider::Claude
-        && env
-            .get("CLAUDE_JOB_DIR")
-            .is_some_and(|value| !value.is_empty())
-    {
-        return ProviderEvent::ignored(
-            Some(provider),
-            DiagnosticCode::ClaimStale,
-            "Claude background job is not pane authority",
-        );
+) -> DiagResult<ProviderEvent> {
+    use ProviderAction as Action;
+    if provider == Provider::Claude && env_nonempty(env, "CLAUDE_JOB_DIR") {
+        return stale("Claude background job is not pane authority");
     }
-    if provider == Provider::Claude
-        && env
-            .get("CURSOR_AGENT")
-            .is_some_and(|value| !value.is_empty())
-    {
-        return ProviderEvent::ignored(
-            Some(provider),
-            DiagnosticCode::ClaimStale,
-            "Cursor-owned Claude invocation is not pane authority",
-        );
+    if provider == Provider::Claude && env_nonempty(env, "CURSOR_AGENT") {
+        return stale("Cursor-owned Claude invocation is not pane authority");
     }
-    if !declared_hook(provider, event_name) {
-        return ProviderEvent::ignored(
-            Some(provider),
-            DiagnosticCode::IntegrationVersionMismatch,
-            "provider event is not supported",
-        );
-    }
-    if payload.get("hook_event_name").and_then(Value::as_str) != Some(event_name) {
-        return ProviderEvent::ignored(
-            Some(provider),
-            DiagnosticCode::RecordInvalid,
-            "hook event name does not match the callback",
-        );
-    }
-    let mut event = match parse_provider_common(provider, event_name, payload, env) {
-        Ok(event) => event,
-        Err(diagnostic) => {
-            let mut event =
-                ProviderEvent::ignored(Some(provider), diagnostic.code, &diagnostic.message);
-            event.diagnostic = Some(diagnostic);
-            return event;
-        }
-    };
+    check_hook_event(provider, event_name, payload, "hook_event_name")?;
+    let mut event = parse_provider_common(provider, event_name, payload, env)?;
     if provider == Provider::Codex
-        && let Some(inherited) = env.get("CODEX_THREAD_ID").filter(|value| !value.is_empty())
+        && let Some(inherited) = env.get("CODEX_THREAD_ID").filter(|v| !v.is_empty())
         && event.provider_session_id.as_deref() != Some(inherited)
     {
-        return ProviderEvent::ignored(
-            Some(provider),
-            DiagnosticCode::ClaimStale,
-            "Codex hook identity differs from the inherited thread",
-        );
+        return stale("Codex hook identity differs from the inherited thread");
     }
-    // A lead prompt starts the turn, so it tints the pane the way Pi's agent_start
-    // does. Without it a turn that answers without calling a tool shows nothing
-    // between the prompt and its Stop. A child actor cannot write lead state, so
-    // its prompt stays observation-only.
-    if event_name == "UserPromptSubmit" && event.agent_id.is_none() {
-        event.action = ProviderAction::Activity;
-        event.activity_type = Some("thinking".to_owned());
-        event.is_lead_prompt = true;
-        return event;
-    }
-    // Claude sends StopFailure in place of Stop when an API error ends the
-    // turn, and Codex runs no Stop after an interrupt. Either way the turn is
-    // over and the prompt's thinking must not outlive it: a failed turn needs
-    // the user, and an interrupted one has nothing left to report.
-    if event.agent_id.is_none() {
-        match event_name {
-            "StopFailure" => {
-                event.action = ProviderAction::Activity;
-                event.activity_type = Some("notify".to_owned());
-                return event;
+    match (event_name, event.agent_id.is_some()) {
+        // A lead prompt starts the turn, so it tints the pane the way Pi's agent_start
+        // does. Without it a turn that answers without calling a tool shows nothing
+        // between the prompt and its Stop. A child actor cannot write lead state, so
+        // its prompt stays observation-only.
+        ("UserPromptSubmit", false) => {
+            event.is_lead_prompt = true;
+            Ok(event.with_activity("thinking"))
+        }
+        // Claude sends StopFailure in place of Stop when an API error ends the
+        // turn, and Codex runs no Stop after an interrupt. Either way the turn is
+        // over and the prompt's thinking must not outlive it: a failed turn needs
+        // the user, and an interrupted one has nothing left to report.
+        ("StopFailure", false) => Ok(event.with_activity("notify")),
+        ("Interrupt", false) => Ok(event.with_action(Action::Clear)),
+        ("Interrupt", true) => invalid("Interrupt is a root-turn observation"),
+        (
+            "PostToolUse" | "UserPromptSubmit" | "PreCompact" | "PostCompact" | "StopFailure"
+            | "PostToolUseFailure" | "PermissionDenied" | "Elicitation" | "ElicitationResult",
+            _,
+        ) => Ok(event.with_action(Action::Observation)),
+        ("SubagentStart", true) => Ok(event.with_action(Action::ChildActive)),
+        ("SubagentStart", false) => invalid("SubagentStart requires a valid agent_id"),
+        ("SubagentStop", true) => Ok(event.with_action(Action::ChildStopped)),
+        ("SubagentStop", false) => invalid("SubagentStop requires a valid agent_id"),
+        ("PreToolUse", true) => Ok(event.with_action(Action::ChildActive)),
+        // A child blocked on a permission prompt waits for the user as the lead
+        // would, and Codex has no Notification hook to say so another way. The
+        // lifecycle also marks the child waiting in the binding's child set, so
+        // the lead's own tool calls do not repaint the notify while it waits.
+        ("PermissionRequest", _) => Ok(event.with_activity("notify")),
+        (_, true) => stale("child callback cannot write lead state"),
+        ("SessionStart", false) => match payload.str_field("source") {
+            Some(source @ ("startup" | "resume" | "clear" | "compact" | "fork")) => {
+                Ok(event.with_binding(source))
             }
-            "Interrupt" => {
-                event.action = ProviderAction::Clear;
-                return event;
-            }
-            _ => {}
-        }
-    }
-    if matches!(
-        event_name,
-        "PostToolUse"
-            | "UserPromptSubmit"
-            | "PreCompact"
-            | "PostCompact"
-            | "StopFailure"
-            | "Interrupt"
-            | "PostToolUseFailure"
-            | "PermissionDenied"
-            | "Elicitation"
-            | "ElicitationResult"
-    ) {
-        if event_name == "Interrupt" && event.agent_id.is_some() {
-            return ProviderEvent::ignored(
-                Some(provider),
-                DiagnosticCode::RecordInvalid,
-                "Interrupt is a root-turn observation",
-            );
-        }
-        event.action = ProviderAction::Observation;
-        return event;
-    }
-    if event_name == "SubagentStart" {
-        if event.agent_id.is_none() {
-            return ProviderEvent::ignored(
-                Some(provider),
-                DiagnosticCode::RecordInvalid,
-                "SubagentStart requires a valid agent_id",
-            );
-        }
-        event.action = ProviderAction::ChildActive;
-        return event;
-    }
-    if event_name == "SubagentStop" {
-        if event.agent_id.is_none() {
-            return ProviderEvent::ignored(
-                Some(provider),
-                DiagnosticCode::RecordInvalid,
-                "SubagentStop requires a valid agent_id",
-            );
-        }
-        event.action = ProviderAction::ChildStopped;
-        return event;
-    }
-    if event_name == "PreToolUse" && event.agent_id.is_some() {
-        event.action = ProviderAction::ChildActive;
-        return event;
-    }
-    // A child blocked on a permission prompt waits for the user as the lead
-    // would, and Codex has no Notification hook to say so another way. The
-    // lifecycle also marks the child waiting in the binding's child set, so
-    // the lead's own tool calls do not repaint the notify while it waits.
-    if event_name == "PermissionRequest" && event.agent_id.is_some() {
-        event.action = ProviderAction::Activity;
-        event.activity_type = Some("notify".to_owned());
-        return event;
-    }
-    if event.agent_id.is_some() {
-        return ProviderEvent::ignored(
-            Some(provider),
-            DiagnosticCode::ClaimStale,
-            "child callback cannot write lead state",
-        );
-    }
-    match event_name {
-        "SessionStart" => {
-            let Some(source) = payload.get("source").and_then(Value::as_str) else {
-                return ProviderEvent::ignored(
-                    Some(provider),
-                    DiagnosticCode::IntegrationVersionMismatch,
-                    "SessionStart source is not supported",
-                );
+            _ => mismatch("SessionStart source is not supported"),
+        },
+        ("SessionEnd", false) => match payload.str_field("reason") {
+            Some(
+                "clear"
+                | "resume"
+                | "logout"
+                | "prompt_input_exit"
+                | "bypass_permissions_disabled"
+                | "other",
+            ) => Ok(event.with_action(Action::End)),
+            _ => mismatch("SessionEnd reason is not supported"),
+        },
+        ("PreToolUse", false) => {
+            let Some(tool_name) = payload.str_field("tool_name") else {
+                return invalid("PreToolUse requires tool_name");
             };
-            if !["startup", "resume", "clear", "compact", "fork"].contains(&source) {
-                return ProviderEvent::ignored(
-                    Some(provider),
-                    DiagnosticCode::IntegrationVersionMismatch,
-                    "SessionStart source is not supported",
-                );
-            }
-            event.action = ProviderAction::Binding;
-            event.start_source = Some(source.to_owned());
+            let notify = provider == Provider::Codex
+                && matches!(tool_name, "request_user_input" | "request_permissions");
+            Ok(event.with_activity(if notify { "notify" } else { "thinking" }))
         }
-        "SessionEnd" => {
-            let reason = payload.get("reason").and_then(Value::as_str);
-            if ![
-                "clear",
-                "resume",
-                "logout",
-                "prompt_input_exit",
-                "bypass_permissions_disabled",
-                "other",
-            ]
-            .contains(&reason.unwrap_or(""))
-            {
-                return ProviderEvent::ignored(
-                    Some(provider),
-                    DiagnosticCode::IntegrationVersionMismatch,
-                    "SessionEnd reason is not supported",
-                );
+        ("Notification", false) => match payload.str_field("notification_type") {
+            Some("elicitation_url_dialog") => Ok(event.with_action(Action::Observation)),
+            Some("idle_prompt") => Ok(ProviderEvent::skipped(
+                provider,
+                "idle prompt does not replace terminal activity",
+            )),
+            Some("permission_prompt" | "auth_success" | "elicitation_dialog") => {
+                Ok(event.with_activity("notify"))
             }
-            event.action = ProviderAction::End;
-        }
-        "PreToolUse" => {
-            let Some(tool_name) = payload.get("tool_name").and_then(Value::as_str) else {
-                return ProviderEvent::ignored(
-                    Some(provider),
-                    DiagnosticCode::RecordInvalid,
-                    "PreToolUse requires tool_name",
-                );
-            };
-            event.action = ProviderAction::Activity;
-            event.activity_type = Some(
-                if provider == Provider::Codex
-                    && ["request_user_input", "request_permissions"].contains(&tool_name)
-                {
-                    "notify"
-                } else {
-                    "thinking"
-                }
-                .to_owned(),
-            );
-        }
-        "PermissionRequest" => {
-            event.action = ProviderAction::Activity;
-            event.activity_type = Some("notify".to_owned());
-        }
-        "Notification" => {
-            let notification = payload.get("notification_type").and_then(Value::as_str);
-            if notification == Some("elicitation_url_dialog") {
-                event.action = ProviderAction::Observation;
-                return event;
-            }
-            if notification == Some("idle_prompt") {
-                return ProviderEvent::skipped(
-                    provider,
-                    "idle prompt does not replace terminal activity",
-                );
-            }
-            if !["permission_prompt", "auth_success", "elicitation_dialog"]
-                .contains(&notification.unwrap_or(""))
-            {
-                return ProviderEvent::ignored(
-                    Some(provider),
-                    DiagnosticCode::IntegrationVersionMismatch,
-                    "notification type is not supported",
-                );
-            }
-            event.action = ProviderAction::Activity;
-            event.activity_type = Some("notify".to_owned());
-        }
-        "Stop" => {
-            event.action = if provider == Provider::Codex {
-                ProviderAction::ParentStop
-            } else {
-                ProviderAction::Activity
-            };
-            event.activity_type = Some("stop".to_owned());
-            if provider == Provider::Claude && event.agent_id.is_none() {
+            _ => mismatch("notification type is not supported"),
+        },
+        ("Stop", false) => {
+            if provider == Provider::Claude {
                 event.in_flight_task_ids = listed_task_ids(payload);
             }
+            let mut event = event.with_activity("stop");
+            if provider == Provider::Codex {
+                event.action = Action::ParentStop;
+            }
+            Ok(event)
         }
-        _ => {
-            return ProviderEvent::ignored(
-                Some(provider),
-                DiagnosticCode::IntegrationVersionMismatch,
-                "provider event has no transition",
-            );
-        }
+        (_, false) => mismatch("provider event has no transition"),
     }
-    event
 }
 
-fn parse_pi(event_name: &str, payload: &Value, env: &BTreeMap<String, String>) -> ProviderEvent {
+fn parse_pi(
+    event_name: &str,
+    payload: Payload<'_>,
+    env: &BTreeMap<String, String>,
+) -> DiagResult<ProviderEvent> {
+    use ProviderAction as Action;
     if !declared_hook(Provider::Pi, event_name) {
-        return ProviderEvent::ignored(
-            Some(Provider::Pi),
-            DiagnosticCode::IntegrationVersionMismatch,
-            "Pi event is not supported",
-        );
+        return mismatch("Pi event is not supported");
     }
-    let mut event = match parse_provider_common(Provider::Pi, event_name, payload, env) {
-        Ok(event) => event,
-        Err(diagnostic) => {
-            let mut event =
-                ProviderEvent::ignored(Some(Provider::Pi), diagnostic.code, &diagnostic.message);
-            event.diagnostic = Some(diagnostic);
-            return event;
-        }
-    };
+    let event = parse_provider_common(Provider::Pi, event_name, payload, env)?;
     match event_name {
-        "input" | "session_before_compact" | "session_compact" => {
-            event.action = ProviderAction::Observation
+        "input" | "session_before_compact" | "session_compact" | "tool_execution_end" => {
+            Ok(event.with_action(Action::Observation))
         }
-        "tool_execution_end" => event.action = ProviderAction::Observation,
-        "message_end" => match (
-            payload.get("role").and_then(Value::as_str),
-            payload.get("stop_reason").and_then(Value::as_str),
-        ) {
+        "message_end" => match (payload.str_field("role"), payload.str_field("stop_reason")) {
             (Some("assistant"), Some("error" | "aborted")) => {
-                event.action = ProviderAction::Observation
+                Ok(event.with_action(Action::Observation))
             }
             // Pi 0.85.1 sends message_end for every message, prompts and tool
             // results included, and its StopReason type lists these besides
@@ -806,116 +681,57 @@ fn parse_pi(event_name: &str, payload: &Value, env: &BTreeMap<String, String>) -
                         Some("stop" | "length" | "toolUse" | "pending" | "deferred")
                     ) =>
             {
-                return ProviderEvent::skipped(
+                Ok(ProviderEvent::skipped(
                     Provider::Pi,
                     "Pi message is not a failed or aborted reply",
-                );
+                ))
             }
-            _ => {
-                return ProviderEvent::ignored(
-                    Some(Provider::Pi),
-                    DiagnosticCode::IntegrationVersionMismatch,
-                    "Pi message role or stop reason is not supported",
-                );
-            }
+            _ => mismatch("Pi message role or stop reason is not supported"),
         },
-        "session_start" => {
-            let source = payload
-                .get("start_source")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !["startup", "reload", "new", "resume", "fork"].contains(&source) {
-                return ProviderEvent::ignored(
-                    Some(Provider::Pi),
-                    DiagnosticCode::IntegrationVersionMismatch,
-                    "Pi session start source is not supported",
-                );
+        "session_start" => match payload.str_field("start_source") {
+            Some(source @ ("startup" | "reload" | "new" | "resume" | "fork")) => {
+                Ok(event.with_binding(source))
             }
-            event.action = ProviderAction::Binding;
-            event.start_source = Some(source.to_owned());
-        }
-        "session_shutdown" => {
-            let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
-            if reason == "reload" {
-                return ProviderEvent::skipped(Provider::Pi, "Pi reload keeps the current binding");
-            }
-            if !["quit", "new", "resume", "fork"].contains(&reason) {
-                return ProviderEvent::ignored(
-                    Some(Provider::Pi),
-                    DiagnosticCode::IntegrationVersionMismatch,
-                    "Pi shutdown reason is not supported",
-                );
-            }
-            event.action = ProviderAction::End;
-        }
-        "agent_start" | "tool_execution_start" => {
-            event.action = ProviderAction::Activity;
-            event.activity_type = Some("thinking".to_owned());
-        }
-        "agent_settled" => {
-            event.action = ProviderAction::Activity;
-            event.activity_type = Some("stop".to_owned());
-        }
-        "agent_end" => {
-            return ProviderEvent::skipped(Provider::Pi, "Pi agent_end is not terminal");
-        }
-        "bus" => match payload.get("state").and_then(Value::as_str) {
-            Some("review") => event.action = ProviderAction::Review,
-            Some("clear") => event.action = ProviderAction::Clear,
-            Some(state @ ("thinking" | "stop" | "notify")) => {
-                event.action = ProviderAction::Activity;
-                event.activity_type = Some(state.to_owned());
-            }
-            _ => {
-                return ProviderEvent::ignored(
-                    Some(Provider::Pi),
-                    DiagnosticCode::RecordInvalid,
-                    "Pi bus state is invalid",
-                );
-            }
+            _ => mismatch("Pi session start source is not supported"),
         },
-        _ => {}
-    }
-    event
-}
-
-fn nonempty_optional_label(
-    value: Option<&Value>,
-    field: &str,
-) -> std::result::Result<Option<String>, Diagnostic> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) if text.is_empty() => Ok(None),
-        Some(value) => safe_label(value, field).map(Some),
-    }
-}
-
-fn optional_bool(
-    payload: &Value,
-    field: &str,
-    message: &str,
-) -> std::result::Result<Option<bool>, Diagnostic> {
-    match payload.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(flag)) => Ok(Some(*flag)),
-        Some(_) => Err(Diagnostic::new(DiagnosticCode::RecordInvalid, message)),
+        "session_shutdown" => match payload.str_field("reason") {
+            Some("reload") => Ok(ProviderEvent::skipped(
+                Provider::Pi,
+                "Pi reload keeps the current binding",
+            )),
+            Some("quit" | "new" | "resume" | "fork") => Ok(event.with_action(Action::End)),
+            _ => mismatch("Pi shutdown reason is not supported"),
+        },
+        "agent_start" | "tool_execution_start" => Ok(event.with_activity("thinking")),
+        "agent_settled" => Ok(event.with_activity("stop")),
+        "agent_end" => Ok(ProviderEvent::skipped(
+            Provider::Pi,
+            "Pi agent_end is not terminal",
+        )),
+        "bus" => match payload.str_field("state") {
+            Some("review") => Ok(event.with_action(Action::Review)),
+            Some("clear") => Ok(event.with_action(Action::Clear)),
+            Some(state @ ("thinking" | "stop" | "notify")) => Ok(event.with_activity(state)),
+            _ => invalid("Pi bus state is invalid"),
+        },
+        _ => Ok(event),
     }
 }
 
 fn draft_observation(
     event_name: &str,
-    observation_id: String,
+    observation_id: Option<String>,
     agent_id: Option<&str>,
     correlation: NativeCorrelation,
     body: ObservationBody,
 ) -> LifecycleObservation {
     LifecycleObservation {
         turn_end: None,
-        observation_id,
+        observation_id: observation_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         source_event: event_name.to_owned(),
         source_version: None,
-        observed_mono_ns: "00000000000000000000".to_owned(),
-        written_at_unix_ns: "00000000000000000000".to_owned(),
+        observed_mono_ns: ZERO_NS.to_owned(),
+        written_at_unix_ns: ZERO_NS.to_owned(),
         actor: match agent_id {
             Some(id) => Actor::Child {
                 agent_id: id.to_owned(),
@@ -928,83 +744,50 @@ fn draft_observation(
     }
 }
 
-fn agy_observation(
-    event_name: &str,
-    agent_id: Option<&str>,
-    tool_call_id: Option<String>,
-    turn_id: Option<String>,
-    body: ObservationBody,
-) -> LifecycleObservation {
-    draft_observation(
-        event_name,
-        uuid::Uuid::new_v4().to_string(),
-        agent_id,
-        NativeCorrelation {
-            tool_call_id,
-            turn_id,
-            ..NativeCorrelation::default()
-        },
-        body,
-    )
-}
-
 struct AgyToolCall<'a> {
-    object: &'a serde_json::Map<String, Value>,
+    object: Payload<'a>,
     name: String,
-    id: std::result::Result<Option<String>, Diagnostic>,
+    id: DiagResult<Option<String>>,
 }
 
-fn agy_tool_call<'a>(
-    payload: &'a Value,
-    event_name: &str,
-) -> std::result::Result<AgyToolCall<'a>, Diagnostic> {
-    let Some(tool_call) = payload.get("toolCall").and_then(Value::as_object) else {
-        return Err(Diagnostic::new(
-            DiagnosticCode::RecordInvalid,
-            format!("{event_name} requires toolCall"),
-        ));
+fn agy_tool_call<'a>(payload: Payload<'a>, event_name: &str) -> DiagResult<AgyToolCall<'a>> {
+    let Some(tool_call) = payload
+        .get("toolCall")
+        .filter(|v| v.is_object())
+        .map(Payload)
+    else {
+        return invalid(format!("{event_name} requires toolCall"));
     };
-    let tool_name = match tool_call.get("name") {
-        Some(value) => safe_label(value, "toolCall.name")?,
-        None => {
-            return Err(Diagnostic::new(
-                DiagnosticCode::RecordInvalid,
-                format!("{event_name} requires toolCall.name"),
-            ));
-        }
+    let Some(name_value) = tool_call.get("name") else {
+        return invalid(format!("{event_name} requires toolCall.name"));
     };
-    let tool_call_id = nonempty_optional_label(tool_call.get("id"), "id");
     Ok(AgyToolCall {
         object: tool_call,
-        name: tool_name,
-        id: tool_call_id,
+        name: safe_label(name_value, "toolCall.name")?,
+        id: tool_call.nonempty_opt_label("id"),
     })
 }
 
-fn agy_post_tool_error(payload: &Value) -> std::result::Result<Option<bool>, Diagnostic> {
-    match payload.get("error") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) if text.is_empty() => Ok(None),
-        Some(Value::String(_)) => Ok(Some(true)),
-        Some(_) => Err(Diagnostic::new(
-            DiagnosticCode::RecordInvalid,
-            "PostToolUse error field is invalid",
-        )),
+fn agy_post_tool_error(payload: Payload<'_>) -> DiagResult<Option<bool>> {
+    match payload.non_null("error") {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok((!s.is_empty()).then_some(true)),
+        Some(_) => invalid("PostToolUse error field is invalid"),
     }
 }
 
 fn agy_manage_subagents_stops(
-    tool_call: &serde_json::Map<String, Value>,
+    tool_call: Payload<'_>,
     is_lead: bool,
 ) -> (Option<Vec<String>>, Vec<String>) {
-    let Some(args) = tool_call.get("args").and_then(Value::as_object) else {
+    let Some(args) = tool_call.get("args").map(Payload) else {
         return (None, Vec::new());
     };
-    match args.get("Action").and_then(Value::as_str) {
+    match args.str_field("Action") {
         Some("kill_all") if is_lead => (Some(Vec::new()), Vec::new()),
-        Some("kill") => {
-            let ids = args
-                .get("ConversationIds")
+        Some("kill") => (
+            None,
+            args.get("ConversationIds")
                 .and_then(Value::as_array)
                 .map(|items| {
                     items
@@ -1012,48 +795,26 @@ fn agy_manage_subagents_stops(
                         .filter_map(|item| safe_label(item, "ConversationIds").ok())
                         .collect()
                 })
-                .unwrap_or_default();
-            (None, ids)
-        }
+                .unwrap_or_default(),
+        ),
         _ => (None, Vec::new()),
     }
 }
 
-fn agy_ignored(diagnostic: Diagnostic) -> ProviderEvent {
-    ProviderEvent {
-        diagnostic: Some(diagnostic),
-        ..ProviderEvent::inert(Some(Provider::Agy))
-    }
-}
-
-fn parse_agy(event_name: &str, payload: &Value) -> ProviderEvent {
-    if !declared_hook(Provider::Agy, event_name) {
-        return ProviderEvent::ignored(
-            Some(Provider::Agy),
-            DiagnosticCode::IntegrationVersionMismatch,
-            "provider event is not supported",
-        );
-    }
-    if payload.get("hookEventName").and_then(Value::as_str) != Some(event_name) {
-        return ProviderEvent::ignored(
-            Some(Provider::Agy),
-            DiagnosticCode::RecordInvalid,
-            "hook event name does not match the callback",
-        );
-    }
-    let conversation_id = match safe_label(&payload["conversationId"], "conversationId") {
-        Ok(id) => id,
-        Err(diagnostic) => return agy_ignored(diagnostic),
-    };
+fn parse_agy(event_name: &str, payload: Payload<'_>) -> DiagResult<ProviderEvent> {
+    use ObservationBody as Body;
+    use ProviderAction as Action;
+    check_hook_event(Provider::Agy, event_name, payload, "hookEventName")?;
+    let conversation_id = payload.req_label("conversationId")?;
     let mut dropped = DroppedFields::default();
-    let transcript_checked = optional_path(payload, "transcriptPath");
+    let transcript_checked = payload.opt_path("transcriptPath");
     let transcript_provided = !matches!(transcript_checked, Ok(None));
     let transcript_path = dropped.keep("transcriptPath", transcript_checked);
-    let cwd = dropped.keep("cwd", optional_path(payload, "cwd"));
-    let model = dropped.keep("modelName", optional_label(payload, "modelName"));
+    let cwd = dropped.keep("cwd", payload.opt_path("cwd"));
+    let model = dropped.keep("modelName", payload.opt_label("modelName"));
     let artifact_dir = dropped.keep(
         "artifactDirectoryPath",
-        optional_path(payload, "artifactDirectoryPath"),
+        payload.opt_path("artifactDirectoryPath"),
     );
 
     // As of agy 1.5.16, subagent hooks omit parent/root ids on stdin and carry
@@ -1061,15 +822,15 @@ fn parse_agy(event_name: &str, payload: &Value) -> ProviderEvent {
     // `.system_generated/messages/*.json` upward from `artifactDirectoryPath`
     // to link subagents (including nested grandchildren) to their root lead.
     let has_user_input = payload
-        .get("lastUserInput")
-        .and_then(Value::as_str)
-        .is_some_and(|text| !text.is_empty());
+        .str_field("lastUserInput")
+        .is_some_and(|s| !s.is_empty());
 
     let (provider_session_id, agent_id, agent_type) = if has_user_input {
         (conversation_id, None, None)
-    } else if let Some(lineage) = artifact_dir.as_deref().and_then(|dir| {
-        crate::agy_status::resolve_subagent_lineage(&conversation_id, Path::new(dir))
-    }) {
+    } else if let Some(lineage) = artifact_dir
+        .as_deref()
+        .and_then(|dir| agy_status::resolve_subagent_lineage(&conversation_id, Path::new(dir)))
+    {
         (
             lineage.root_session_id,
             Some(conversation_id),
@@ -1078,17 +839,17 @@ fn parse_agy(event_name: &str, payload: &Value) -> ProviderEvent {
     } else {
         // Skip unlinked empty-input events before binding admission so they
         // can never hijack the pane's active lead binding.
-        return ProviderEvent::skipped(
+        return Ok(ProviderEvent::skipped(
             Provider::Agy,
             "agy event has empty lastUserInput and no resolved parent session",
-        );
+        ));
     };
 
     let is_child = agent_id.is_some();
     let execution_id = if is_child {
         Ok(None)
     } else {
-        nonempty_optional_label(payload.get("executionId"), "executionId")
+        payload.nonempty_opt_label("executionId")
     };
     let mut event = ProviderEvent {
         provider_session_id: Some(provider_session_id),
@@ -1101,206 +862,116 @@ fn parse_agy(event_name: &str, payload: &Value) -> ProviderEvent {
         ..ProviderEvent::inert(Some(Provider::Agy))
     };
 
-    match event_name {
-        "SessionStart" if is_child => {
-            event.action = ProviderAction::ChildActive;
+    let agy_obs = match event_name {
+        "SessionStart" | "PreInvocation" if is_child => {
+            return Ok(event.with_action(Action::ChildActive));
         }
-        "SessionStart" => {
-            event.action = ProviderAction::Binding;
-            event.start_source = Some("unspecified".to_owned());
-        }
-        "PreInvocation" if is_child => {
-            event.action = ProviderAction::ChildActive;
-        }
+        "SessionStart" => return Ok(event.with_binding("unspecified")),
         "PreInvocation" => {
             let Some(invocation_num) = payload.get("invocationNum").and_then(Value::as_u64) else {
-                return ProviderEvent::ignored(
-                    Some(Provider::Agy),
-                    DiagnosticCode::RecordInvalid,
-                    "PreInvocation requires invocationNum",
-                );
+                return invalid("PreInvocation requires invocationNum");
             };
             event.initial_step_count = payload
                 .get("initialNumSteps")
                 .and_then(Value::as_i64)
-                .filter(|count| *count >= 0);
+                .filter(|&count| count >= 0);
             event.lazy_binding = event.transcript_path.is_some();
-            event.action = ProviderAction::Activity;
-            event.activity_type = Some("thinking".to_owned());
-            if invocation_num == 0 {
-                // Fail closed whenever the payload names a transcript path that
-                // was rejected, unreadable, symlinked, or does not confirm a
-                // fresh USER_INPUT turn; only truly absent transcriptPath
-                // (synthetic payloads without a transcript) defaults to prompt.
-                let prompt_check = if !transcript_provided {
-                    Some(true)
+            event = event.with_activity("thinking");
+            // Fail closed whenever the payload names a transcript path that
+            // was rejected, unreadable, symlinked, or does not confirm a
+            // fresh USER_INPUT turn; only truly absent transcriptPath
+            // (synthetic payloads without a transcript) defaults to prompt.
+            let prompt_check = if invocation_num > 0 {
+                Some(false)
+            } else if !transcript_provided {
+                Some(true)
+            } else {
+                event
+                    .transcript_path
+                    .as_deref()
+                    .and_then(|p| agy_status::is_user_prompt_invocation(Path::new(p)))
+            };
+            match prompt_check {
+                Some(true) => {
+                    event.is_lead_prompt = true;
+                    Some((Ok(None), Ok(Body::PromptSubmitted { input_source: None })))
+                }
+                Some(false) => {
+                    event.continues_turn = true;
+                    None
+                }
+                None => None,
+            }
+        }
+        "PreToolUse" | "PostToolUse" => {
+            let call = agy_tool_call(payload, event_name)?;
+            let (tool_class, question_mode) = classify_tool("agy", &call.name);
+            let body = if event_name == "PreToolUse" {
+                event = if question_mode == Some(QuestionMode::Blocking) {
+                    event.with_activity("notify")
+                } else if is_child {
+                    event.with_action(Action::ChildActive)
                 } else {
-                    event.transcript_path.as_deref().and_then(|path| {
-                        crate::agy_status::is_user_prompt_invocation(Path::new(path))
-                    })
+                    event.with_activity("thinking")
                 };
-                match prompt_check {
-                    Some(true) => {
-                        event.is_lead_prompt = true;
-                        match execution_id {
-                            Ok(turn_id) => {
-                                event.observation = Some(agy_observation(
-                                    event_name,
-                                    None,
-                                    None,
-                                    turn_id,
-                                    ObservationBody::PromptSubmitted { input_source: None },
-                                ));
-                            }
-                            Err(problem) => event.observation_diagnostic = Some(problem),
-                        }
-                    }
-                    Some(false) => {
-                        event.continues_turn = true;
-                    }
-                    None => {}
-                }
+                Ok(Body::ToolPreflight {
+                    tool_name: call.name,
+                    tool_class,
+                    question_mode,
+                })
             } else {
-                event.continues_turn = true;
-            }
-        }
-        "PreToolUse" => {
-            let AgyToolCall {
-                name: tool_name,
-                id: tool_call_id,
-                ..
-            } = match agy_tool_call(payload, event_name) {
-                Ok(parsed) => parsed,
-                Err(diagnostic) => return agy_ignored(diagnostic),
-            };
-            let (tool_class, question_mode) = classify_tool("agy", &tool_name);
-            if question_mode == Some(QuestionMode::Blocking) {
-                event.action = ProviderAction::Activity;
-                event.activity_type = Some("notify".to_owned());
-            } else if is_child {
-                event.action = ProviderAction::ChildActive;
-            } else {
-                event.action = ProviderAction::Activity;
-                event.activity_type = Some("thinking".to_owned());
-            }
-            match (tool_call_id, execution_id) {
-                (Ok(tool_call_id), Ok(turn_id)) => {
-                    event.observation = Some(agy_observation(
-                        event_name,
-                        event.agent_id.as_deref(),
-                        tool_call_id,
-                        turn_id,
-                        ObservationBody::ToolPreflight {
-                            tool_name,
-                            tool_class,
-                            question_mode,
-                        },
-                    ));
+                let error_flag = agy_post_tool_error(payload);
+                if call.name == "manage_subagents" && matches!(error_flag, Ok(None)) {
+                    (event.in_flight_task_ids, event.stopped_child_ids) =
+                        agy_manage_subagents_stops(call.object, !is_child);
                 }
-                (Err(problem), _) | (_, Err(problem)) => {
-                    event.observation_diagnostic = Some(problem);
-                }
-            }
-        }
-        "PostToolUse" => {
-            let AgyToolCall {
-                object: tool_call,
-                name: tool_name,
-                id: tool_call_id,
-            } = match agy_tool_call(payload, event_name) {
-                Ok(parsed) => parsed,
-                Err(diagnostic) => return agy_ignored(diagnostic),
-            };
-            let (tool_class, question_mode) = classify_tool("agy", &tool_name);
-            let error_flag = agy_post_tool_error(payload);
-            if tool_name == "manage_subagents" && matches!(error_flag, Ok(None)) {
-                let (in_flight, stopped) = agy_manage_subagents_stops(tool_call, !is_child);
-                event.in_flight_task_ids = in_flight;
-                event.stopped_child_ids = stopped;
-            }
-            let stops_children =
-                event.in_flight_task_ids.is_some() || !event.stopped_child_ids.is_empty();
-            if question_mode == Some(QuestionMode::Blocking) || stops_children {
-                if is_child {
-                    event.action = ProviderAction::ChildActive;
+                let stops_children =
+                    event.in_flight_task_ids.is_some() || !event.stopped_child_ids.is_empty();
+                event = if question_mode == Some(QuestionMode::Blocking) || stops_children {
+                    if is_child {
+                        event.with_action(Action::ChildActive)
+                    } else {
+                        event.continues_turn = stops_children;
+                        event.with_activity("thinking")
+                    }
                 } else {
-                    event.action = ProviderAction::Activity;
-                    event.activity_type = Some("thinking".to_owned());
-                    if stops_children {
-                        event.continues_turn = true;
-                    }
-                }
-            } else {
-                event.action = ProviderAction::Observation;
-            }
-            match (tool_call_id, execution_id, error_flag) {
-                (Ok(tool_call_id), Ok(turn_id), Ok(is_error)) => {
-                    event.observation = Some(agy_observation(
-                        event_name,
-                        event.agent_id.as_deref(),
-                        tool_call_id,
-                        turn_id,
-                        ObservationBody::ToolResult {
-                            tool_name,
-                            tool_class,
-                            question_mode,
-                            result_surface: ResultSurface::PostHook,
-                            is_error,
-                            interrupted: None,
-                        },
-                    ));
-                }
-                (Err(problem), _, _) | (_, Err(problem), _) | (_, _, Err(problem)) => {
-                    event.observation_diagnostic = Some(problem);
-                }
-            }
+                    event.with_action(Action::Observation)
+                };
+                error_flag.map(|is_error| Body::ToolResult {
+                    tool_name: call.name,
+                    tool_class,
+                    question_mode,
+                    result_surface: ResultSurface::PostHook,
+                    is_error,
+                    interrupted: None,
+                })
+            };
+            Some((call.id, body))
         }
         "Stop" => {
-            let fully_idle =
-                match optional_bool(payload, "fullyIdle", "Stop fullyIdle flag is invalid") {
-                    Ok(flag) => flag,
-                    Err(diagnostic) => return agy_ignored(diagnostic),
-                };
+            let fully_idle = payload.opt_bool("fullyIdle", "Stop fullyIdle flag is invalid")?;
             if is_child {
-                event.action = if fully_idle == Some(false) {
-                    ProviderAction::ChildActive
+                return Ok(event.with_action(if fully_idle == Some(false) {
+                    Action::ChildActive
                 } else {
-                    ProviderAction::ChildStopped
-                };
-                return event;
+                    Action::ChildStopped
+                }));
             }
             // As of agy 1.5.16, `fullyIdle: false` fires when the lead pauses
             // while background subagents or tasks are still running; keep the
             // turn open as thinking with no turn-end observation.
             if fully_idle == Some(false) {
-                event.action = ProviderAction::Activity;
-                event.activity_type = Some("thinking".to_owned());
                 event.continues_turn = true;
-                return event;
+                return Ok(event.with_activity("thinking"));
             }
-            let continuation_active = match optional_bool(
-                payload,
-                "continuationActive",
-                "Stop continuationActive flag is invalid",
-            ) {
-                Ok(flag) => flag.unwrap_or(false),
-                Err(diagnostic) => return agy_ignored(diagnostic),
-            };
-            let execution_num = match payload.get("executionNum") {
-                None | Some(Value::Null) => None,
-                Some(value) => match value.as_u64() {
-                    Some(num) => Some(num),
-                    None => {
-                        return ProviderEvent::ignored(
-                            Some(Provider::Agy),
-                            DiagnosticCode::RecordInvalid,
-                            "Stop executionNum is invalid",
-                        );
-                    }
-                },
-            };
-            let reason = payload.get("terminationReason").and_then(Value::as_str);
-            let body = match reason {
+            let continuation_active = payload
+                .opt_bool(
+                    "continuationActive",
+                    "Stop continuationActive flag is invalid",
+                )?
+                .unwrap_or(false);
+            let execution_num = payload.opt_u64("executionNum", "Stop executionNum is invalid")?;
+            let body = match payload.str_field("terminationReason") {
                 // As of agy 1.6.0 TERMINAL_CUSTOM_HOOK names who ended the turn,
                 // not whether it worked: a hook that blocks the turn and a
                 // `/compact` that wrote its summary both end with it. Only the
@@ -1311,13 +982,13 @@ fn parse_agy(event_name: &str, payload: &Value) -> ProviderEvent {
                     | "INJECTED_RESPONSE"
                     | "TERMINAL_CUSTOM_HOOK"),
                 ) if name != "TERMINAL_CUSTOM_HOOK"
-                    || !event.transcript_path.as_deref().is_some_and(|path| {
-                        crate::agy_status::ends_on_error_message(Path::new(path))
-                    }) =>
+                    || !event
+                        .transcript_path
+                        .as_deref()
+                        .is_some_and(|p| agy_status::ends_on_error_message(Path::new(p))) =>
                 {
-                    event.action = ProviderAction::Activity;
-                    event.activity_type = Some("stop".to_owned());
-                    ObservationBody::ResponseFinished {
+                    event = event.with_activity("stop");
+                    Body::ResponseFinished {
                         // As of agy 1.5.16, `continuationActive` stayed false
                         // on a Stop hook continuation while `executionNum`
                         // incremented to 1.
@@ -1328,8 +999,8 @@ fn parse_agy(event_name: &str, payload: &Value) -> ProviderEvent {
                     }
                 }
                 Some("USER_CANCELED") => {
-                    event.action = ProviderAction::Clear;
-                    ObservationBody::UserInterrupt
+                    event.action = Action::Clear;
+                    Body::UserInterrupt
                 }
                 Some(
                     code @ ("ERROR"
@@ -1338,41 +1009,36 @@ fn parse_agy(event_name: &str, payload: &Value) -> ProviderEvent {
                     | "MAX_TOKEN_BUDGET_EXCEEDED"
                     | "TERMINAL_CUSTOM_HOOK"),
                 ) => {
-                    event.action = ProviderAction::Activity;
-                    event.activity_type = Some("notify".to_owned());
+                    event = event.with_activity("notify");
                     event.label = Some(code.to_owned());
-                    ObservationBody::AttemptOutcome {
+                    Body::AttemptOutcome {
                         outcome: AttemptOutcome::Failed,
                         error_category: None,
                         error_code: Some(code.to_owned()),
                     }
                 }
-                _ => {
-                    return ProviderEvent::ignored(
-                        Some(Provider::Agy),
-                        DiagnosticCode::RecordInvalid,
-                        "Stop terminationReason is missing or unsupported",
-                    );
-                }
+                _ => return invalid("Stop terminationReason is missing or unsupported"),
             };
             event.in_flight_task_ids = Some(Vec::new());
-            match execution_id {
-                Ok(turn_id) => {
-                    event.observation =
-                        Some(agy_observation(event_name, None, None, turn_id, body));
-                }
-                Err(problem) => event.observation_diagnostic = Some(problem),
-            }
+            Some((Ok(None), Ok(body)))
         }
-        _ => {
-            return ProviderEvent::ignored(
-                Some(Provider::Agy),
-                DiagnosticCode::IntegrationVersionMismatch,
-                "provider event has no transition",
-            );
-        }
+        _ => return mismatch("provider event has no transition"),
+    };
+    if let Some((tool_call_id, body)) = agy_obs {
+        let agent_id = event.agent_id.as_deref();
+        let parsed: DiagResult<_> = (|| {
+            let corr = NativeCorrelation {
+                tool_call_id: tool_call_id?,
+                turn_id: execution_id?,
+                ..NativeCorrelation::default()
+            };
+            Ok(Some(draft_observation(
+                event_name, None, agent_id, corr, body?,
+            )))
+        })();
+        event.attach_observation(parsed);
     }
-    event
+    Ok(event)
 }
 
 pub fn parse_provider_event(
@@ -1384,71 +1050,44 @@ pub fn parse_provider_event(
     let Some(provider) = Provider::parse(provider_name) else {
         return ProviderEvent::ignored(
             None,
-            DiagnosticCode::IntegrationVersionMismatch,
-            "provider is not supported",
+            Diagnostic::new(
+                DiagnosticCode::IntegrationVersionMismatch,
+                "provider is not supported",
+            ),
         );
     };
     if !payload.is_object() {
-        return ProviderEvent::ignored(
-            Some(provider),
-            DiagnosticCode::RecordInvalid,
-            "provider payload is not an object",
-        );
+        return ProviderEvent::ignored(Some(provider), bad("provider payload is not an object"));
     }
     // Ownership is validated before the legacy dispatcher can choose lead state.
-    if let Some(agent) = payload.get("agent_id")
-        && safe_label(agent, "agent_id").is_err()
-    {
-        return ProviderEvent::ignored(
-            Some(provider),
-            DiagnosticCode::RecordInvalid,
-            "child identity is invalid",
-        );
-    }
-    if provider == Provider::Pi && payload.get("agent_id").is_some() {
-        return ProviderEvent::ignored(
-            Some(provider),
-            DiagnosticCode::RecordInvalid,
-            "Pi has no native child identity contract",
-        );
-    }
-    let mut event = match provider {
-        Provider::Pi => parse_pi(event_name, payload, env),
-        Provider::Claude | Provider::Codex => {
-            parse_claude_or_codex(provider, event_name, payload, env)
+    if let Some(agent) = payload.get("agent_id") {
+        if safe_label(agent, "agent_id").is_err() {
+            return ProviderEvent::ignored(Some(provider), bad("child identity is invalid"));
         }
-        Provider::Agy => parse_agy(event_name, payload),
-    };
+        if provider == Provider::Pi {
+            return ProviderEvent::ignored(
+                Some(provider),
+                bad("Pi has no native child identity contract"),
+            );
+        }
+    }
+    let payload_view = Payload(payload);
+    let mut event = match provider {
+        Provider::Pi => parse_pi(event_name, payload_view, env),
+        Provider::Claude | Provider::Codex => {
+            parse_claude_or_codex(provider, event_name, payload_view, env)
+        }
+        Provider::Agy => parse_agy(event_name, payload_view),
+    }
+    .unwrap_or_else(|diagnostic| ProviderEvent::ignored(Some(provider), diagnostic));
     event.source_event = event_name.to_owned();
     if event.action != ProviderAction::Ignored && provider != Provider::Agy {
-        let parsed = match event_name {
-            "PreToolUse"
-            | "PostToolUse"
-            | "PostToolUseFailure"
-            | "tool_execution_start"
-            | "tool_execution_end" => {
-                parse_tool_observation(provider, event_name, payload, &event).map(Some)
-            }
-            "PermissionRequest" | "PermissionDenied" | "Elicitation" | "ElicitationResult"
-            | "Notification" => parse_request_observation(provider, event_name, payload, &event),
-            "UserPromptSubmit" | "Stop" | "StopFailure" | "Interrupt" | "input" | "message_end"
-            | "agent_settled" => {
-                parse_run_observation(provider, event_name, payload, &event).map(Some)
-            }
-            "PreCompact" | "PostCompact" | "session_before_compact" | "session_compact" => {
-                parse_compaction_observation(provider, event_name, payload, &event).map(Some)
-            }
-            _ => Ok(None),
-        };
-        match parsed {
-            Ok(observation) => event.observation = observation,
-            Err(problem) => event.observation_diagnostic = Some(problem),
-        }
+        let parsed = parse_observation(provider, event_name, payload_view, &event);
+        event.attach_observation(parsed);
     }
     if provider == Provider::Codex
         && event.observation.is_some()
-        && let crate::hook_content::HookContent::Available { text } =
-            prompt_content(&event, payload, true)
+        && let HookContent::Available { text } = prompt_content(&event, payload, true)
     {
         event.answered_questions = answered_questions(&text);
     }
@@ -1463,7 +1102,7 @@ pub fn parse_provider_event(
 /// index>]`. The wrapper is the whole request, matched by its outer tags,
 /// because a question or answer inside it can hold the same tags. Anything
 /// else answers nothing, and so does an index the record could not hold.
-fn answered_questions(prompt: &str) -> Vec<crate::observations::AnsweredQuestion> {
+fn answered_questions(prompt: &str) -> Vec<AnsweredQuestion> {
     const OPEN: &str = "<send_user_message_question_reply>";
     const CLOSE: &str = "</send_user_message_question_reply>";
     let mut text = prompt.trim();
@@ -1479,10 +1118,7 @@ fn answered_questions(prompt: &str) -> Vec<crate::observations::AnsweredQuestion
     else {
         return vec![];
     };
-    let Ok(items) = serde_json::from_str::<Vec<Value>>(body) else {
-        return vec![];
-    };
-    let Ok(protocol) = manifest() else {
+    let (Ok(items), Ok(protocol)) = (serde_json::from_str::<Vec<Value>>(body), manifest()) else {
         return vec![];
     };
     items
@@ -1496,7 +1132,7 @@ fn answered_questions(prompt: &str) -> Vec<crate::observations::AnsweredQuestion
             {
                 return None;
             }
-            Some(crate::observations::AnsweredQuestion {
+            Some(AnsweredQuestion {
                 tool_call_id: safe_label(&call, "questionItemId").ok()?,
                 question_index,
             })
@@ -1505,11 +1141,7 @@ fn answered_questions(prompt: &str) -> Vec<crate::observations::AnsweredQuestion
         .collect()
 }
 
-pub fn reply_content(
-    event: &ProviderEvent,
-    payload: &Value,
-    requested: bool,
-) -> crate::hook_content::HookContent {
+pub fn reply_content(event: &ProviderEvent, payload: &Value, requested: bool) -> HookContent {
     reply_content_with_transcript_fallback(event, payload, requested, true)
 }
 
@@ -1523,7 +1155,7 @@ pub fn reply_content_for_outcome(
     payload: &Value,
     requested: bool,
     outcome: &crate::lifecycle::HookOutcome,
-) -> crate::hook_content::HookContent {
+) -> HookContent {
     reply_content_with_transcript_fallback(
         event,
         payload,
@@ -1537,8 +1169,7 @@ fn reply_content_with_transcript_fallback(
     payload: &Value,
     requested: bool,
     allow_transcript_fallback: bool,
-) -> crate::hook_content::HookContent {
-    use crate::hook_content::HookContent;
+) -> HookContent {
     if !requested {
         return HookContent::NotRequested;
     }
@@ -1558,42 +1189,39 @@ fn reply_content_with_transcript_fallback(
             if event.activity_type.as_deref() != Some("stop") {
                 return HookContent::Unsupported;
             }
-            let max_bytes = match manifest() {
-                Ok(protocol) => protocol.limits.max_json_bytes,
-                Err(_) => return HookContent::Absent,
+            let Ok(protocol) = manifest() else {
+                return HookContent::Absent;
             };
+            let max_bytes = protocol.limits.max_json_bytes;
             match payload.get("finalModelOutput") {
                 Some(Value::String(text)) if !text.is_empty() => {
-                    if text.len() <= max_bytes {
-                        return HookContent::Available { text: text.clone() };
-                    }
-                    return HookContent::TooLarge;
+                    return if text.len() <= max_bytes {
+                        HookContent::Available { text: text.clone() }
+                    } else {
+                        HookContent::TooLarge
+                    };
                 }
                 None | Some(Value::Null) | Some(Value::String(_)) => {}
                 Some(_) => return HookContent::Invalid,
             }
-            if !allow_transcript_fallback {
-                return HookContent::Absent;
-            }
-            let Some(path) = event.transcript_path.as_deref() else {
+            let Some(path) = event
+                .transcript_path
+                .as_deref()
+                .filter(|_| allow_transcript_fallback)
+            else {
                 return HookContent::Absent;
             };
-            match crate::agy_status::last_reply_from_transcript(Path::new(path), max_bytes) {
-                crate::agy_status::ReplyRead::Available(text) => HookContent::Available { text },
-                crate::agy_status::ReplyRead::Absent => HookContent::Absent,
-                crate::agy_status::ReplyRead::TooLarge => HookContent::TooLarge,
+            match agy_status::last_reply_from_transcript(Path::new(path), max_bytes) {
+                agy_status::ReplyRead::Available(text) => HookContent::Available { text },
+                agy_status::ReplyRead::Absent => HookContent::Absent,
+                agy_status::ReplyRead::TooLarge => HookContent::TooLarge,
             }
         }
         Some(Provider::Pi) | None => HookContent::Unsupported,
     }
 }
 
-pub fn prompt_content(
-    event: &ProviderEvent,
-    payload: &Value,
-    requested: bool,
-) -> crate::hook_content::HookContent {
-    use crate::hook_content::HookContent;
+pub fn prompt_content(event: &ProviderEvent, payload: &Value, requested: bool) -> HookContent {
     if !requested {
         return HookContent::NotRequested;
     }
@@ -1611,8 +1239,7 @@ pub fn prompt_content(
     }
 }
 
-fn text_content(payload: &Value, field: &str) -> crate::hook_content::HookContent {
-    use crate::hook_content::HookContent;
+fn text_content(payload: &Value, field: &str) -> HookContent {
     match payload.get(field) {
         None => HookContent::Absent,
         Some(Value::String(text))
@@ -1623,226 +1250,6 @@ fn text_content(payload: &Value, field: &str) -> crate::hook_content::HookConten
         Some(Value::String(_)) => HookContent::TooLarge,
         Some(_) => HookContent::Invalid,
     }
-}
-
-fn strict_optional_label(
-    payload: &Value,
-    name: &str,
-) -> std::result::Result<Option<String>, Diagnostic> {
-    payload
-        .get(name)
-        .map(|value| safe_label(value, name))
-        .transpose()
-}
-
-fn parse_tool_observation(
-    provider: Provider,
-    event_name: &str,
-    payload: &Value,
-    event: &ProviderEvent,
-) -> std::result::Result<LifecycleObservation, Diagnostic> {
-    let tool_name = safe_label(&payload["tool_name"], "tool_name")?;
-    let (tool_class, question_mode) = classify_tool(provider.as_str(), &tool_name);
-    let body = if matches!(event_name, "PreToolUse" | "tool_execution_start") {
-        ObservationBody::ToolPreflight {
-            tool_name,
-            tool_class,
-            question_mode,
-        }
-    } else {
-        let is_error = if provider == Provider::Pi {
-            Some(
-                payload
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| {
-                        Diagnostic::new(
-                            DiagnosticCode::RecordInvalid,
-                            "Pi tool result requires is_error",
-                        )
-                    })?,
-            )
-        } else if event_name == "PostToolUseFailure" {
-            Some(true)
-        } else {
-            None
-        };
-        let interrupted = payload
-            .get("is_interrupt")
-            .map(|value| {
-                value.as_bool().ok_or_else(|| {
-                    Diagnostic::new(
-                        DiagnosticCode::RecordInvalid,
-                        "tool interruption flag is invalid",
-                    )
-                })
-            })
-            .transpose()?;
-        if question_mode == Some(QuestionMode::Nonblocking)
-            && (event.agent_id.is_some()
-                || interrupted == Some(true)
-                || payload
-                    .get("is_error")
-                    .is_some_and(|value| value != &Value::Bool(false))
-                || !accepted_async_receipt(&payload["tool_response"]))
-        {
-            return Err(Diagnostic::new(
-                DiagnosticCode::RecordInvalid,
-                "async question publication receipt is invalid",
-            ));
-        }
-        ObservationBody::ToolResult {
-            tool_name,
-            tool_class,
-            question_mode,
-            result_surface: if provider == Provider::Pi {
-                ResultSurface::ExecutionEnd
-            } else if provider == Provider::Claude && event_name == "PostToolUse" {
-                ResultSurface::SuccessHook
-            } else {
-                ResultSurface::PostHook
-            },
-            is_error,
-            interrupted,
-        }
-    };
-    observation_for_body(provider, event_name, payload, event, body)
-}
-
-fn observation_for_body(
-    provider: Provider,
-    event_name: &str,
-    payload: &Value,
-    event: &ProviderEvent,
-    body: ObservationBody,
-) -> std::result::Result<LifecycleObservation, Diagnostic> {
-    let tool_event = matches!(
-        event_name,
-        "PreToolUse"
-            | "PostToolUse"
-            | "PostToolUseFailure"
-            | "PermissionDenied"
-            | "tool_execution_start"
-            | "tool_execution_end"
-    );
-    let elicitation = matches!(event_name, "Elicitation" | "ElicitationResult");
-    let correlation = NativeCorrelation {
-        tool_call_id: if tool_event {
-            strict_optional_label(payload, "tool_use_id")?
-        } else {
-            None
-        },
-        turn_id: match provider {
-            Provider::Codex => strict_optional_label(payload, "turn_id")?,
-            // As of Claude Code 2.1.310 a prompt typed while a turn runs, and
-            // every Stop of that turn, carry the turn's `prompt_id`; any other
-            // input starts a new one. Only the lead's prompts and turn ends
-            // take it as their turn id. Request groups and stored compactions
-            // are keyed by turn id too, and with it two compactions in one
-            // turn would be stored as one.
-            Provider::Claude
-                if event.agent_id.is_none()
-                    && matches!(
-                        body,
-                        ObservationBody::PromptSubmitted { .. }
-                            | ObservationBody::ResponseFinished { .. }
-                            | ObservationBody::AttemptOutcome { .. }
-                    ) =>
-            {
-                strict_optional_label(payload, "prompt_id")?
-            }
-            Provider::Claude | Provider::Pi | Provider::Agy => None,
-        },
-        elicitation_id: if elicitation {
-            strict_optional_label(payload, "elicitation_id")?
-        } else {
-            None
-        },
-        mcp_server_name: if elicitation {
-            Some(safe_label(&payload["mcp_server_name"], "mcp_server_name")?)
-        } else {
-            None
-        },
-        ..NativeCorrelation::default()
-    };
-    let observation_id = if provider == Provider::Pi {
-        payload
-            .get("transport_id")
-            .map(|value| {
-                let id = safe_label(value, "transport_id")?;
-                if !uuid::Uuid::parse_str(&id).is_ok_and(|parsed| parsed.to_string() == id) {
-                    return Err(Diagnostic::new(
-                        DiagnosticCode::RecordInvalid,
-                        "Pi transport ID is invalid",
-                    ));
-                }
-                Ok(id)
-            })
-            .transpose()?
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
-    } else {
-        uuid::Uuid::new_v4().to_string()
-    };
-    Ok(draft_observation(
-        event_name,
-        observation_id,
-        event.agent_id.as_deref(),
-        correlation,
-        body,
-    ))
-}
-
-fn parse_request_observation(
-    provider: Provider,
-    event_name: &str,
-    payload: &Value,
-    event: &ProviderEvent,
-) -> std::result::Result<Option<LifecycleObservation>, Diagnostic> {
-    let invalid = || {
-        Diagnostic::new(
-            DiagnosticCode::RecordInvalid,
-            "request observation metadata is invalid",
-        )
-    };
-    let body = match event_name {
-        "PermissionRequest" => ObservationBody::ApprovalRequested {
-            tool_name: strict_optional_label(payload, "tool_name")?,
-        },
-        "PermissionDenied" => {
-            if payload.get("permission_mode").and_then(Value::as_str) != Some("auto") {
-                return Err(invalid());
-            }
-            ObservationBody::AutomaticDenial {
-                tool_name: safe_label(&payload["tool_name"], "tool_name")?,
-                policy_scope: "auto_mode".into(),
-            }
-        }
-        "Elicitation" => ObservationBody::ElicitationRequested {
-            mode: match payload.get("mode").and_then(Value::as_str) {
-                Some("form") => ElicitationMode::Form,
-                Some("url") => ElicitationMode::Url,
-                _ => return Err(invalid()),
-            },
-        },
-        "ElicitationResult" => ObservationBody::ElicitationActionSelected {
-            action: match payload.get("action").and_then(Value::as_str) {
-                Some("accept") => SelectionAction::Accept,
-                Some("decline") => SelectionAction::Decline,
-                Some("cancel") => SelectionAction::Cancel,
-                _ => return Err(invalid()),
-            },
-        },
-        "Notification" => ObservationBody::Notice {
-            subtype: match payload.get("notification_type").and_then(Value::as_str) {
-                Some("permission_prompt") => NoticeSubtype::PermissionPrompt,
-                Some("elicitation_dialog") => NoticeSubtype::ElicitationDialog,
-                Some("elicitation_url_dialog") => NoticeSubtype::ElicitationUrlDialog,
-                _ => return Ok(None),
-            },
-        },
-        _ => return Ok(None),
-    };
-    observation_for_body(provider, event_name, payload, event, body).map(Some)
 }
 
 // Codex 0.154.0 collapses one InputText item to FunctionCallOutputBody::Text.
@@ -1860,11 +1267,11 @@ fn accepted_async_receipt(value: &Value) -> bool {
 }
 
 fn optional_observation_enum(
-    payload: &Value,
+    payload: Payload<'_>,
     field: &str,
     vocabulary: &str,
-) -> std::result::Result<Option<String>, Diagnostic> {
-    let value = strict_optional_label(payload, field)?;
+) -> DiagResult<Option<String>> {
+    let value = payload.strict_opt_label(field)?;
     let known = &manifest()
         .map_err(|error| error.diagnostic)?
         .lifecycle_enums[vocabulary];
@@ -1872,37 +1279,116 @@ fn optional_observation_enum(
     // still true without the detail, so an unknown value becomes "unknown"
     // where the vocabulary has that word and is left out where it does not.
     Ok(value.and_then(|value| {
-        if known.contains(&value) {
-            Some(value)
-        } else {
-            known.get("unknown").cloned()
-        }
+        known
+            .contains(&value)
+            .then_some(value)
+            .or_else(|| known.get("unknown").cloned())
     }))
 }
 
-fn parse_run_observation(
+fn parse_observation(
     provider: Provider,
-    name: &str,
-    payload: &Value,
+    event_name: &str,
+    payload: Payload<'_>,
     event: &ProviderEvent,
-) -> std::result::Result<LifecycleObservation, Diagnostic> {
-    let body = match name {
-        "UserPromptSubmit" => ObservationBody::PromptSubmitted { input_source: None },
-        "input" => ObservationBody::PromptSubmitted {
+) -> DiagResult<Option<LifecycleObservation>> {
+    use ObservationBody as Body;
+    const REQUEST_META_INVALID: &str = "request observation metadata is invalid";
+    let body = match event_name {
+        "PreToolUse"
+        | "tool_execution_start"
+        | "PostToolUse"
+        | "PostToolUseFailure"
+        | "tool_execution_end" => {
+            let tool_name = payload.req_label("tool_name")?;
+            let (tool_class, question_mode) = classify_tool(provider.as_str(), &tool_name);
+            if matches!(event_name, "PreToolUse" | "tool_execution_start") {
+                Body::ToolPreflight {
+                    tool_name,
+                    tool_class,
+                    question_mode,
+                }
+            } else {
+                let is_error = if provider == Provider::Pi {
+                    let Some(flag) = payload.get("is_error").and_then(Value::as_bool) else {
+                        return invalid("Pi tool result requires is_error");
+                    };
+                    Some(flag)
+                } else {
+                    (event_name == "PostToolUseFailure").then_some(true)
+                };
+                let interrupted =
+                    payload.strict_opt_bool("is_interrupt", "tool interruption flag is invalid")?;
+                if question_mode == Some(QuestionMode::Nonblocking)
+                    && (event.agent_id.is_some()
+                        || interrupted == Some(true)
+                        || payload
+                            .get("is_error")
+                            .is_some_and(|v| v != &Value::Bool(false))
+                        || !accepted_async_receipt(&payload.0["tool_response"]))
+                {
+                    return invalid("async question publication receipt is invalid");
+                }
+                Body::ToolResult {
+                    tool_name,
+                    tool_class,
+                    question_mode,
+                    result_surface: match provider {
+                        Provider::Pi => ResultSurface::ExecutionEnd,
+                        Provider::Claude if event_name == "PostToolUse" => {
+                            ResultSurface::SuccessHook
+                        }
+                        Provider::Claude | Provider::Codex | Provider::Agy => {
+                            ResultSurface::PostHook
+                        }
+                    },
+                    is_error,
+                    interrupted,
+                }
+            }
+        }
+        "PermissionRequest" => Body::ApprovalRequested {
+            tool_name: payload.strict_opt_label("tool_name")?,
+        },
+        "PermissionDenied" => {
+            if payload.str_field("permission_mode") != Some("auto") {
+                return invalid(REQUEST_META_INVALID);
+            }
+            Body::AutomaticDenial {
+                tool_name: payload.req_label("tool_name")?,
+                policy_scope: "auto_mode".into(),
+            }
+        }
+        "Elicitation" => Body::ElicitationRequested {
+            mode: match payload.str_field("mode") {
+                Some("form") => ElicitationMode::Form,
+                Some("url") => ElicitationMode::Url,
+                _ => return invalid(REQUEST_META_INVALID),
+            },
+        },
+        "ElicitationResult" => Body::ElicitationActionSelected {
+            action: match payload.str_field("action") {
+                Some("accept") => SelectionAction::Accept,
+                Some("decline") => SelectionAction::Decline,
+                Some("cancel") => SelectionAction::Cancel,
+                _ => return invalid(REQUEST_META_INVALID),
+            },
+        },
+        "Notification" => Body::Notice {
+            subtype: match payload.str_field("notification_type") {
+                Some("permission_prompt") => NoticeSubtype::PermissionPrompt,
+                Some("elicitation_dialog") => NoticeSubtype::ElicitationDialog,
+                Some("elicitation_url_dialog") => NoticeSubtype::ElicitationUrlDialog,
+                _ => return Ok(None),
+            },
+        },
+        "UserPromptSubmit" => Body::PromptSubmitted { input_source: None },
+        "input" => Body::PromptSubmitted {
             input_source: optional_observation_enum(payload, "source", "input_source")?,
         },
-        "Stop" => ObservationBody::ResponseFinished {
+        "Stop" => Body::ResponseFinished {
             stop_hook_active: payload
-                .get("stop_hook_active")
-                .map(|value| {
-                    value.as_bool().ok_or_else(|| {
-                        Diagnostic::new(
-                            DiagnosticCode::RecordInvalid,
-                            "stop continuation flag is invalid",
-                        )
-                    })
-                })
-                .transpose()?,
+                .strict_opt_bool("stop_hook_active", "stop continuation flag is invalid")?,
             execution_num: None,
         },
         // Among hook events, one kind with two meanings. Claude Code 2.1.284
@@ -1912,13 +1398,13 @@ fn parse_run_observation(
         // Codex errored end read from the rollout
         // (`ProviderEvent::codex_turn_failure`) also ends the turn. The
         // consumer guide lists the turn-end kinds.
-        "StopFailure" => ObservationBody::AttemptOutcome {
+        "StopFailure" => Body::AttemptOutcome {
             outcome: AttemptOutcome::Failed,
             error_category: optional_observation_enum(payload, "error", "error_category")?,
             error_code: None,
         },
-        "message_end" => ObservationBody::AttemptOutcome {
-            outcome: if payload["stop_reason"] == "error" {
+        "message_end" => Body::AttemptOutcome {
+            outcome: if payload.str_field("stop_reason") == Some("error") {
                 AttemptOutcome::Failed
             } else {
                 AttemptOutcome::Aborted
@@ -1926,44 +1412,77 @@ fn parse_run_observation(
             error_category: None,
             error_code: None,
         },
-        "Interrupt" => ObservationBody::UserInterrupt,
-        "agent_settled" => ObservationBody::RunSettled,
-        _ => unreachable!("run observation dispatcher is closed"),
-    };
-    observation_for_body(provider, name, payload, event, body)
-}
-
-fn parse_compaction_observation(
-    provider: Provider,
-    name: &str,
-    payload: &Value,
-    event: &ProviderEvent,
-) -> std::result::Result<LifecycleObservation, Diagnostic> {
-    let trigger = optional_observation_enum(
-        payload,
-        if provider == Provider::Pi {
-            "reason"
-        } else {
-            "trigger"
-        },
-        "compaction_trigger",
-    )?;
-    if trigger.as_ref().is_some_and(|value| {
-        if provider == Provider::Pi {
-            !["manual", "threshold", "overflow"].contains(&value.as_str())
-        } else {
-            !["manual", "auto"].contains(&value.as_str())
+        "Interrupt" => Body::UserInterrupt,
+        "agent_settled" => Body::RunSettled,
+        "PreCompact" | "PostCompact" | "session_before_compact" | "session_compact" => {
+            let (field, allowed): (&str, &[&str]) = if provider == Provider::Pi {
+                ("reason", &["manual", "threshold", "overflow"])
+            } else {
+                ("trigger", &["manual", "auto"])
+            };
+            let trigger = optional_observation_enum(payload, field, "compaction_trigger")?;
+            if trigger.as_deref().is_some_and(|v| !allowed.contains(&v)) {
+                return mismatch("provider compaction trigger is unsupported");
+            }
+            if matches!(event_name, "PreCompact" | "session_before_compact") {
+                Body::CompactionAttempted { trigger }
+            } else {
+                Body::CompactionSucceeded { trigger }
+            }
         }
-    }) {
-        return Err(Diagnostic::new(
-            DiagnosticCode::IntegrationVersionMismatch,
-            "provider compaction trigger is unsupported",
-        ));
-    }
-    let body = if matches!(name, "PreCompact" | "session_before_compact") {
-        ObservationBody::CompactionAttempted { trigger }
-    } else {
-        ObservationBody::CompactionSucceeded { trigger }
+        _ => return Ok(None),
     };
-    observation_for_body(provider, name, payload, event, body)
+
+    let mut correlation = NativeCorrelation::default();
+    if matches!(
+        body,
+        Body::ToolPreflight { .. } | Body::ToolResult { .. } | Body::AutomaticDenial { .. }
+    ) {
+        correlation.tool_call_id = payload.strict_opt_label("tool_use_id")?;
+    }
+    correlation.turn_id = match provider {
+        Provider::Codex => payload.strict_opt_label("turn_id")?,
+        // As of Claude Code 2.1.310 a prompt typed while a turn runs, and
+        // every Stop of that turn, carry the turn's `prompt_id`; any other
+        // input starts a new one. Only the lead's prompts and turn ends
+        // take it as their turn id. Request groups and stored compactions
+        // are keyed by turn id too, and with it two compactions in one
+        // turn would be stored as one.
+        Provider::Claude
+            if event.agent_id.is_none()
+                && matches!(
+                    body,
+                    Body::PromptSubmitted { .. }
+                        | Body::ResponseFinished { .. }
+                        | Body::AttemptOutcome { .. }
+                ) =>
+        {
+            payload.strict_opt_label("prompt_id")?
+        }
+        Provider::Claude | Provider::Pi | Provider::Agy => None,
+    };
+    if matches!(
+        body,
+        Body::ElicitationRequested { .. } | Body::ElicitationActionSelected { .. }
+    ) {
+        correlation.elicitation_id = payload.strict_opt_label("elicitation_id")?;
+        correlation.mcp_server_name = Some(payload.req_label("mcp_server_name")?);
+    }
+    let observation_id = if provider == Provider::Pi
+        && let Some(id) = payload.strict_opt_label("transport_id")?
+    {
+        if !uuid::Uuid::parse_str(&id).is_ok_and(|parsed| parsed.to_string() == id) {
+            return invalid("Pi transport ID is invalid");
+        }
+        Some(id)
+    } else {
+        None
+    };
+    Ok(Some(draft_observation(
+        event_name,
+        observation_id,
+        event.agent_id.as_deref(),
+        correlation,
+        body,
+    )))
 }
