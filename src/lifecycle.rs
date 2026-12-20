@@ -5149,18 +5149,23 @@ fn claude_permission_event<'a>(
     {
         return None;
     }
-    // Two requests without an intervening tool call or prompt cannot be
-    // distinguished by the process status.
-    let previous = latest(snapshot.lead_observations().filter(|item| {
+    // The status cannot distinguish two requests for the same work. The
+    // last evicted entry might itself have been a request, so the prompt
+    // or tool preflight must be strictly newer than that entry too.
+    let mut prompt_or_preflight = turn.observed_mono_ns;
+    let mut prior_request = snapshot.pools.requests.retention_floor_mono_ns.as_deref();
+    for item in snapshot.lead_observations() {
         let stamp = item.observed_mono_ns.as_str();
-        stamp > turn.observed_mono_ns
-            && stamp < order
-            && matches!(
-                item.body,
-                ObservationBody::ApprovalRequested { .. } | ObservationBody::ToolPreflight { .. }
-            )
-    }));
-    if previous.is_some_and(|item| matches!(item.body, ObservationBody::ApprovalRequested { .. })) {
+        if stamp >= order {
+            continue;
+        }
+        if matches!(item.body, ObservationBody::ApprovalRequested { .. }) {
+            prior_request = prior_request.max(Some(stamp));
+        } else if matches!(item.body, ObservationBody::ToolPreflight { .. }) {
+            prompt_or_preflight = prompt_or_preflight.max(stamp);
+        }
+    }
+    if prior_request.is_some_and(|stamp| stamp >= prompt_or_preflight) {
         return None;
     }
     activity["event_id"].as_str()
@@ -5222,16 +5227,18 @@ pub(crate) fn resume_claude_permission(
                     .as_str()
                     .is_none_or(|start| start >= turn.observed_mono_ns)
                 || owner_state(host, ports.processes) != OwnerState::Alive
-                || !latest_prompt_is(root, address, launch_id, &binding_id, turn)
             {
                 return Ok(plan);
             }
-            let Some(notify) = read_record_at(root, "activity", &identity)? else {
+            let Some(notify) = read_record_at(root, "activity", &identity)?
+                .filter(|activity| activity["event_id"].as_str() == Some(ours))
+            else {
                 return Ok(plan);
             };
             let clear = read_record_at(root, "activity_clear", &identity)?;
             if !uncleared(&notify, clear.as_ref())
-                || claude_permission_event(root, &identity, &notify, turn) != Some(ours)
+                || !latest_prompt_is(root, address, launch_id, &binding_id, turn)
+                || claude_permission_event(root, &identity, &notify, turn).is_none()
                 || !still_busy()
             {
                 return Ok(plan);

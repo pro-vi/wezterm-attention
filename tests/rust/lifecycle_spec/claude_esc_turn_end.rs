@@ -3,6 +3,7 @@
 //! turn follower reads that file for the end and for permission waits.
 
 use super::self_claim::{apply_as, records};
+use super::turn_endings::{delay_history, history_opened};
 use super::turn_follower::{
     FOLLOW_CLOCK, POLL, apply_hook, apply_named, end_binding, expected_request, follow_every,
     follower_lock, hold_follower_lock, last_request, observations_of_kind, recorded,
@@ -746,6 +747,91 @@ fn a_permission_wait_cannot_cross_a_gap_that_may_hide_a_newer_prompt() {
     assert_no_resume(&setup, &request, "evicted lead prompt");
 }
 
+// Keep the second request and the lead prompt, evicting just the first
+// request. The status file cannot identify which request the user saw.
+fn evict_first_request(between: Option<(&str, Value)>) -> (Setup, FollowRequest) {
+    let (setup, _) = prompted();
+    permission_request(&setup);
+    if let Some((name, payload)) = between {
+        hook(&setup, name, payload, "00000000000000000450");
+    }
+    let request = request_for_latest(&setup);
+    hook(
+        &setup,
+        "PermissionRequest",
+        json!({"tool_name":"Read"}),
+        "00000000000000000500",
+    );
+    let dir = setup.binding_dir("claude", SESSION);
+    let activity = dir.join("activity.json");
+    let second: Value = read_json_file(&activity);
+    assert_eq!(second["observed_mono_ns"], "00000000000000000500");
+    let history = dir.join("lifecycle.json");
+    let before: Value = read_json_file(&history);
+    let items = before["pools"]["requests"]["observations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items[0]["kind"], "approval_requested");
+    assert_eq!(items[0]["observed_mono_ns"], "00000000000000000400");
+    let last = items.last().unwrap();
+    assert_eq!(last["kind"], "approval_requested");
+    assert_eq!(last["observed_mono_ns"], second["observed_mono_ns"]);
+    let count = wezterm_attention::protocol::manifest()
+        .unwrap()
+        .limits
+        .lifecycle_pool_max_count;
+    for i in 0..count + 1 - items.len() {
+        hook(
+            &setup,
+            "Notification",
+            json!({"notification_type":"permission_prompt","message":format!("pending {i}")}),
+            &format!("{:020}", 600 + i),
+        );
+    }
+    let after: Value = read_json_file(&history);
+    let requests = &after["pools"]["requests"];
+    assert_eq!(requests["retention_floor_mono_ns"], "00000000000000000400");
+    let kept = requests["observations"].as_array().unwrap();
+    assert_eq!(kept.len(), count);
+    assert_eq!(&kept[..items.len() - 1], &items[1..]);
+    let prompts = observations_of_kind(&dir, "prompt_submitted");
+    assert_eq!(
+        prompts.last().unwrap()["observation_id"],
+        latest_prompt(&setup)["observation_id"]
+    );
+    assert_eq!(read_json_file::<Value>(activity), second);
+    assert_eq!(shown_activity(&setup).as_deref(), Some("notify"));
+    (setup, request)
+}
+
+#[test]
+fn a_permission_wait_cannot_cross_a_gap_that_may_hide_another_request() {
+    let (setup, request) = evict_first_request(None);
+    assert_no_resume(&setup, &request, "evicted overlapping request");
+}
+
+#[test]
+fn a_permission_wait_after_a_new_tool_or_prompt_can_outlive_older_requests() {
+    for between in [
+        (
+            "PreToolUse",
+            json!({"tool_name":"Read","tool_use_id":"next"}),
+        ),
+        (
+            "PreToolUse",
+            json!({"tool_name":"AskUserQuestion","tool_use_id":"next"}),
+        ),
+        (
+            "UserPromptSubmit",
+            json!({"prompt":"again","prompt_id":"next"}),
+        ),
+    ] {
+        let (setup, request) = evict_first_request(Some(between));
+        follow_script(&setup, &request, &permission_to_busy());
+        assert_eq!(shown_activity(&setup).as_deref(), Some("thinking"));
+    }
+}
+
 #[test]
 fn a_permission_wait_needs_the_leads_current_uncleared_request() {
     for (name, payload) in [
@@ -878,6 +964,40 @@ fn a_permission_wait_checks_the_busy_sample_again_under_the_locks() {
         None
     });
     assert!(records(&setup) == before);
+}
+
+#[test]
+fn a_permission_wait_checks_the_pinned_activity_before_opening_history() {
+    let opened = [false, true].map(|replace| {
+        let (setup, request) = prompted();
+        permission_request(&setup);
+        let dir = setup.binding_dir("claude", SESSION);
+        let history = dir.join("lifecycle.json");
+        let (send, receive) = std::sync::mpsc::channel();
+        let follower = thread::spawn(move || {
+            let result = follow_script_then(&setup, &request, &permission_to_busy(), move || {
+                if replace {
+                    let activity = dir.join("activity.json");
+                    let mut next: Value = read_json_file(&activity);
+                    next["event_id"] = json!(Uuid::new_v4().to_string());
+                    fs::write(activity, next.to_string()).unwrap();
+                }
+                // Only delay the read under the locks, after the wait was pinned.
+                send.send(delay_history(&dir.join("lifecycle.json")))
+                    .unwrap();
+                None
+            });
+            (setup, result)
+        });
+        let saved = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+        let opened = history_opened(&history, &saved, &follower);
+        let (setup, result) = follower.join().unwrap();
+        assert!(matches!(result, Followed::HostGone));
+        let expected = if replace { "notify" } else { "thinking" };
+        assert_eq!(shown_activity(&setup).as_deref(), Some(expected));
+        opened
+    });
+    assert_eq!(opened, [true, false]);
 }
 
 #[test]

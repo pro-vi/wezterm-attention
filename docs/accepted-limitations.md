@@ -788,13 +788,15 @@ If a `StopFailure` alert was saved but its turn end was not, a return to
 `busy` leaves the alert alone. A later `idle` can still look like an interrupt
 and clear it.
 
-A short wait can start and finish between reads. The follower also leaves
-the activity alone if it first saw that wait before the notification or saw
-two permission requests without a new prompt or tool call between them.
-The status file cannot say which request ended. The follower also needs
-lead history that retains a prompt, shows no newer prompt and has no gap
-that could hide one. Otherwise it leaves the notification for the usual
-hooks to update.
+A short wait can start and finish between reads. The follower leaves the
+activity alone if it first saw the wait before the notification. It also
+needs lead history that retains a prompt and rules out a newer prompt.
+
+If two requests arrive without a new lead prompt or tool call between
+them, the status file cannot say which request ended. A gap in request
+history could hide the first request. The follower keeps the notification
+unless it can see a lead prompt or tool call after the gap and before the
+current request.
 
 This applies only to the lead when its prompt hook proved the host. A
 [sub-agent's request](#a-sub-agent-whose-permission-was-granted-reads-as-waiting-until-its-next-tool-call)

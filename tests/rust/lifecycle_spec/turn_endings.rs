@@ -87,11 +87,7 @@ fn an_interrupted_codex_turn_clears_its_activity_and_keeps_its_observation() {
     );
 }
 
-// A nonblocking writer can open a FIFO only once a reader is waiting. Send
-// the original bytes then, restoring the file first for any subsequent reads.
 fn turn_end_opens_history(provider: &str, invalid: Option<&str>) -> bool {
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-
     let setup = prompted_session(provider, SESSION);
     let dir = setup.binding_dir(provider, SESSION);
     let (end, history) = match provider {
@@ -109,38 +105,12 @@ fn turn_end_opens_history(provider: &str, invalid: Option<&str>) -> bool {
         fs::write(dir.join(name), br#"{"schema":99}"#).unwrap();
     }
     let path = dir.join(history);
-    let saved = dir.join("saved");
-    fs::rename(&path, &saved).unwrap();
-    let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-
+    let saved = delay_history(&path);
     let hook = thread::spawn(move || {
         let result = apply_provider_event(&end, &setup.env, &mono(400), &setup.ports());
         (setup, result) // Keep the directory alive until the observer is done.
     });
-    let mut opened = false;
-    let mut writer = fs::OpenOptions::new();
-    writer.write(true).custom_flags(libc::O_NONBLOCK);
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !hook.is_finished() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{provider} hook stalled"
-        );
-        if !opened {
-            match writer.open(&path) {
-                Ok(mut pipe) => {
-                    assert!(pipe.metadata().unwrap().file_type().is_fifo());
-                    fs::rename(&saved, &path).unwrap();
-                    pipe.write_all(&fs::read(&path).unwrap()).unwrap();
-                    opened = true;
-                }
-                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {}
-                Err(e) => panic!("opening {history}: {e}"),
-            }
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
+    let opened = history_opened(&path, &saved, &hook);
     let (_setup, result) = hook.join().unwrap();
     if let Some(name) = invalid {
         assert_eq!(
@@ -150,6 +120,49 @@ fn turn_end_opens_history(provider: &str, invalid: Option<&str>) -> bool {
         );
     } else {
         assert_eq!(result.unwrap().disposition, "applied");
+    }
+    opened
+}
+
+pub(super) fn delay_history(path: &Path) -> PathBuf {
+    let saved = path.with_extension("saved");
+    fs::rename(path, &saved).unwrap();
+    let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    saved
+}
+
+// A nonblocking writer can open a FIFO only once a reader is waiting. Send
+// the original bytes then, restoring the file first for any subsequent reads.
+pub(super) fn history_opened<T>(path: &Path, saved: &Path, hook: &thread::JoinHandle<T>) -> bool {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+
+    let mut opened = false;
+    let mut writer = fs::OpenOptions::new();
+    writer.write(true).custom_flags(libc::O_NONBLOCK);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !hook.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reader stalled at {}",
+            path.display()
+        );
+        if !opened {
+            match writer.open(path) {
+                Ok(mut pipe) => {
+                    assert!(pipe.metadata().unwrap().file_type().is_fifo());
+                    fs::rename(saved, path).unwrap();
+                    pipe.write_all(&fs::read(path).unwrap()).unwrap();
+                    opened = true;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {}
+                Err(e) => panic!("opening {}: {e}", path.display()),
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    if !opened {
+        fs::rename(saved, path).unwrap();
     }
     opened
 }
