@@ -2443,14 +2443,44 @@ fn apply_activity(
                     written: None,
                 }
             } else {
-                // A notify with no observation (such as auth_success) would
-                // otherwise leave no trace that it replaced a permission request.
-                let replaces_permission = event.provider == Some(Provider::Claude)
+                // Child history lives elsewhere and the next history write can
+                // fail. Give a superseding alert its own id in the activity
+                // write, keeping the id for a retry or a notice about the wait.
+                let incoming = event.observation.as_ref();
+                let replaces_permission = if visible
+                    && event.provider == Some(Provider::Claude)
                     && base["type"] == "notify"
-                    && event.observation.is_none()
-                    && existing.as_ref().is_some_and(|activity| {
-                        claude_permission(&resolved.root, &identity, activity)
-                    });
+                    && let Some(activity) = existing.as_ref()
+                    && activity["type"] == "notify"
+                    && activity["source"] == "claude"
+                    && activity["observed_mono_ns"]
+                        .as_str()
+                        .is_some_and(|at| at < observation)
+                    && !matches!(
+                        incoming.map(|o| &o.body),
+                        Some(ObservationBody::Notice {
+                            subtype: NoticeSubtype::PermissionPrompt
+                        })
+                    ) {
+                    let fresh;
+                    let history = match &selected.end {
+                        Some(end) => &end.snapshot,
+                        None => {
+                            fresh = read_snapshot(&resolved.root, &identity);
+                            &fresh
+                        }
+                    };
+                    let supersedes = match history {
+                        Ok(Some(snapshot)) => claude_permission_id(snapshot, activity)
+                            .is_some_and(|id| incoming.is_none_or(|o| o.observation_id != id)),
+                        Ok(None) => false,
+                        // Old history may be readable again at the next poll.
+                        Err(_) => true,
+                    };
+                    supersedes && !notify_held_by_child(resolved, &binding_id, activity, None)
+                } else {
+                    false
+                };
                 plan_activity(
                     existing,
                     clear.as_ref(),
@@ -5025,21 +5055,36 @@ pub(crate) fn record_prompt_turn_interrupt(
     Ok(mutation.result)
 }
 
-/// A notify can stand for several hooks with identical activity. Require the
-/// lead's own permission request at that order and no intervening request,
-/// denial, failed tool or turn end. A notice about the prompt and a successful
-/// result can arrive before the follower sees work resume.
-fn claude_permission(root: &Path, identity: &RecordIdentity, activity: &Value) -> bool {
-    if activity["type"] != "notify"
-        || activity["source"] != "claude"
-        || read_child_set(root, identity, |set, end| set.waits_since(end, "")) != Some(false)
-    {
-        return false;
-    }
-    let Some(snapshot) = lifecycle_snapshot(root, identity) else {
-        return false;
+/// An untyped or uncounted child can share a notify without a waiting
+/// entry in children.json. Its separate history still records the request.
+fn child_permission_since(root: &Path, identity: &RecordIdentity, order: &str) -> Option<bool> {
+    let Some(value) = read_record_at(root, "child_lifecycle_snapshot", identity).ok()? else {
+        return Some(false);
     };
-    let order = activity["observed_mono_ns"].as_str().unwrap_or("");
+    let snapshot: LifecycleSnapshot = serde_json::from_value(value).ok()?;
+    if snapshot.provider != Provider::Claude {
+        return None;
+    }
+    let requests = snapshot.pools.requests;
+    if requests
+        .retention_floor_mono_ns
+        .as_deref()
+        .is_some_and(|floor| floor >= order)
+    {
+        return None;
+    }
+    Some(requests.observations.iter().any(|item| {
+        item.observed_mono_ns.as_str() >= order
+            && matches!(item.body, ObservationBody::ApprovalRequested { .. })
+    }))
+}
+
+/// The lead permission observation behind this notify, if unambiguous.
+fn claude_permission_id<'a>(snapshot: &'a LifecycleSnapshot, activity: &Value) -> Option<&'a str> {
+    if activity["type"] != "notify" || activity["source"] != "claude" {
+        return None;
+    }
+    let order = activity["observed_mono_ns"].as_str()?;
     if snapshot.provider != Provider::Claude
         || snapshot
             .pools
@@ -5048,9 +5093,9 @@ fn claude_permission(root: &Path, identity: &RecordIdentity, activity: &Value) -
             .as_deref()
             .is_some_and(|floor| floor >= order)
     {
-        return false;
+        return None;
     }
-    let mut matched = false;
+    let mut matched = None;
     for item in snapshot
         .lead_observations()
         .filter(|item| item.observed_mono_ns.as_str() >= order)
@@ -5058,9 +5103,9 @@ fn claude_permission(root: &Path, identity: &RecordIdentity, activity: &Value) -
         if item.observed_mono_ns == order
             && item.written_at_unix_ns == activity["written_at_unix_ns"]
             && matches!(item.body, ObservationBody::ApprovalRequested { .. })
-            && !matched
+            && matched.is_none()
         {
-            matched = true;
+            matched = Some(item.observation_id.as_str());
         } else if !matches!(
             item.body,
             ObservationBody::Notice {
@@ -5071,10 +5116,54 @@ fn claude_permission(root: &Path, identity: &RecordIdentity, activity: &Value) -
                 ..
             }
         ) {
-            return false;
+            return None;
         }
     }
     matched
+}
+
+/// History reaches disk before prompts.json, which can lag behind it.
+/// A retained prompt no newer than ours proves that eviction cannot
+/// have removed a newer one.
+fn claude_permission_event<'a>(
+    root: &Path,
+    identity: &RecordIdentity,
+    activity: &'a Value,
+    turn: PromptTurn<'_>,
+) -> Option<&'a str> {
+    let order = activity["observed_mono_ns"].as_str()?;
+    let snapshot = lifecycle_snapshot(root, identity)?;
+    claude_permission_id(&snapshot, activity)?;
+    let general = &snapshot.pools.general;
+    let prompt = general
+        .observations
+        .iter()
+        .rfind(|item| item.is_lead_prompt())?;
+    if order <= turn.observed_mono_ns
+        || (
+            prompt.observed_mono_ns.as_str(),
+            prompt.observation_id.as_str(),
+        ) > (turn.observed_mono_ns, turn.observation_id)
+        || read_child_set(root, identity, |set, end| set.waits_since(end, ""))?
+        || child_permission_since(root, identity, order)?
+    {
+        return None;
+    }
+    // Two requests without an intervening tool call or prompt cannot be
+    // distinguished by the process status.
+    let previous = latest(snapshot.lead_observations().filter(|item| {
+        let stamp = item.observed_mono_ns.as_str();
+        stamp > turn.observed_mono_ns
+            && stamp < order
+            && matches!(
+                item.body,
+                ObservationBody::ApprovalRequested { .. } | ObservationBody::ToolPreflight { .. }
+            )
+    }));
+    if previous.is_some_and(|item| matches!(item.body, ObservationBody::ApprovalRequested { .. })) {
+        return None;
+    }
+    activity["event_id"].as_str()
 }
 
 /// Pin the activity when the file first shows a permission wait. A later
@@ -5088,14 +5177,10 @@ pub(crate) fn claude_permission_notify(
     let identity =
         RecordIdentity::binding(&request.address, &request.launch_id, &request.binding_id());
     let activity = read_record_at(root, "activity", &identity).ok()??;
-    let order = activity["observed_mono_ns"].as_str()?;
-    if order <= turn.observed_mono_ns
-        || order >= read_at
-        || !claude_permission(root, &identity, &activity)
-    {
+    if activity["observed_mono_ns"].as_str()? >= read_at {
         return None;
     }
-    activity["event_id"].as_str().map(str::to_owned)
+    claude_permission_event(root, &identity, &activity, turn).map(str::to_owned)
 }
 
 /// Update only the display, without recording an answer or a tool outcome.
@@ -5145,9 +5230,8 @@ pub(crate) fn resume_claude_permission(
                 return Ok(plan);
             };
             let clear = read_record_at(root, "activity_clear", &identity)?;
-            if notify["event_id"] != ours
-                || !uncleared(&notify, clear.as_ref())
-                || !claude_permission(root, &identity, &notify)
+            if !uncleared(&notify, clear.as_ref())
+                || claude_permission_event(root, &identity, &notify, turn) != Some(ours)
                 || !still_busy()
             {
                 return Ok(plan);

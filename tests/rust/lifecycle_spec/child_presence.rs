@@ -524,15 +524,9 @@ fn an_invalid_child_set_that_is_a_link_is_moved_aside_as_a_link() {
     assert_eq!(fs::read(&target).unwrap(), b"{not json");
 }
 
-// Readers refuse a record larger than `max_json_bytes`, so the writer never
-// writes one: an event that would grow the set past it is refused, and the
-// set stays as it was. A permission request still shows its notify.
-#[test]
-fn a_child_that_would_grow_the_set_past_what_readers_accept_is_refused() {
-    let setup = bound("claude");
-    apply_claude_child(&setup, "SubagentStart", "child-0", 300);
-    let path = set_path(&setup, "claude");
-    let mut set: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+/// Fill a seeded set until one more child would exceed the record limit.
+pub(super) fn fill_child_set(path: &std::path::Path) -> Vec<u8> {
+    let mut set: Value = read_json_file(path);
     let entry = set["live"][0].clone();
     let limit = wezterm_attention::protocol::manifest()
         .unwrap()
@@ -552,7 +546,19 @@ fn a_child_that_would_grow_the_set_past_what_readers_accept_is_refused() {
     assert!(encoded(&set) <= limit && encoded(&set) + width > limit);
     let mut bytes = serde_json::to_vec(&set).unwrap();
     bytes.push(b'\n');
-    fs::write(&path, &bytes).unwrap();
+    fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+// Readers refuse a record larger than `max_json_bytes`, so the writer never
+// writes one: an event that would grow the set past it is refused, and the
+// set stays as it was. A permission request still shows its notify.
+#[test]
+fn a_child_that_would_grow_the_set_past_what_readers_accept_is_refused() {
+    let setup = bound("claude");
+    apply_claude_child(&setup, "SubagentStart", "child-0", 300);
+    let path = set_path(&setup, "claude");
+    let bytes = fill_child_set(&path);
     assert_eq!(
         facts(&setup, "claude").children.coverage,
         ChildCoverage::Known

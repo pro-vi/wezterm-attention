@@ -783,16 +783,24 @@ In Claude Code 2.1.300 the status file read `waiting` with `waitingFor` set to
 The follower looks once a second. It must see the wait while the lead's own
 `PermissionRequest` is current, then see `busy` with a newer `statusUpdatedAt`.
 A dialog, a permission notice alone or focusing the pane cannot establish
-that transition. A move straight to `idle` or `shell` follows the turn-end
-rules above.
+that transition. A move to `idle` or `shell` follows the turn-end rules above.
+If a `StopFailure` alert was saved but its turn end was not, a return to
+`busy` leaves the alert alone. A later `idle` can still look like an interrupt
+and clear it.
 
 A short wait can start and finish between reads. The follower also leaves
-the activity alone if it first saw that wait before the notification, lost
-the evidence, or cannot distinguish overlapping requests. The usual hooks
-then update the tab at the next tool call or turn end. This does not apply
-to [a sub-agent's wait](#a-sub-agent-whose-permission-was-granted-reads-as-waiting-until-its-next-tool-call)
-or to prompts whose hook could not prove the host. Returning to work says
-nothing about the user's choice or the tool's result.
+the activity alone if it first saw that wait before the notification or saw
+two permission requests without a new prompt or tool call between them.
+The status file cannot say which request ended. The follower also needs
+lead history that retains a prompt, shows no newer prompt and has no gap
+that could hide one. Otherwise it leaves the notification for the usual
+hooks to update.
+
+This applies only to the lead when its prompt hook proved the host. A
+[sub-agent's request](#a-sub-agent-whose-permission-was-granted-reads-as-waiting-until-its-next-tool-call)
+survives the lead's return to work even if the sub-agent was never counted.
+Only a counted child can hold the notification against later tool calls.
+Returning to work says nothing about the user's choice or the tool's result.
 
 ## An `agy` turn stopped with Esc is recorded only from its status databases
 

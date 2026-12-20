@@ -418,6 +418,334 @@ fn a_permission_wait_can_end_after_a_notice_or_a_successful_tool_result() {
     }
 }
 
+fn assert_child_request_stands(setup: &Setup, request: &FollowRequest, id: &str) {
+    let dir = setup.binding_dir("claude", SESSION);
+    let history: Value = read_json_file(dir.join("children-lifecycle.json"));
+    let asks = history["pools"]["requests"]["observations"]
+        .as_array()
+        .unwrap();
+    assert!(asks.iter().any(|ask| ask["kind"] == "approval_requested"
+        && ask["actor"]["kind"] == "child"
+        && ask["actor"]["agent_id"] == id));
+    assert_eq!(shown_activity(setup).as_deref(), Some("notify"));
+    assert_no_resume(setup, request, "uncounted child permission");
+}
+
+#[test]
+fn a_permission_wait_preserves_a_child_without_a_type_or_start() {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    hook(
+        &setup,
+        "PermissionRequest",
+        json!({"agent_id":"child","tool_name":"Bash"}),
+        "00000000000000000500",
+    );
+    let set = read_json(setup.binding_dir("claude", SESSION).join("children.json"));
+    assert!(set.is_none_or(|s| s["live"] == json!([])));
+    assert_child_request_stands(&setup, &request, "child");
+}
+
+#[test]
+fn a_permission_wait_preserves_an_uncounted_child_when_the_set_is_restarted() {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    let file = setup.binding_dir("claude", SESSION).join("children.json");
+    fs::write(&file, b"{").unwrap();
+    hook(
+        &setup,
+        "PermissionRequest",
+        json!({"agent_id":"child","tool_name":"Bash"}),
+        "00000000000000000500",
+    );
+    let repaired: Value = read_json_file(file);
+    assert_eq!(repaired["live"], json!([]));
+    assert_child_request_stands(&setup, &request, "child");
+}
+
+#[test]
+fn a_permission_wait_checks_child_history_even_when_the_activity_id_is_unchanged() {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    let activity = setup.binding_dir("claude", SESSION).join("activity.json");
+    let shared = fs::read(&activity).unwrap();
+    hook(
+        &setup,
+        "PermissionRequest",
+        json!({"agent_id":"child","tool_name":"Bash"}),
+        "00000000000000000500",
+    );
+    // The two requests can be on disk under a single visible notify.
+    fs::write(activity, shared).unwrap();
+    assert_child_request_stands(&setup, &request, "child");
+}
+
+#[test]
+fn a_permission_wait_preserves_a_child_that_would_exceed_the_record_limit() {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    hook(
+        &setup,
+        "SubagentStart",
+        json!({"agent_id":"seed","agent_type":"Explore"}),
+        "00000000000000000450",
+    );
+    let path = setup.binding_dir("claude", SESSION).join("children.json");
+    let full = super::child_presence::fill_child_set(&path);
+    let id = "n".repeat(200);
+    let child = event(
+        "claude",
+        "PermissionRequest",
+        SESSION,
+        json!({"agent_id":id,"agent_type":"Explore","tool_name":"Bash"}),
+    );
+    let result = apply_named(&setup, &child, "00000000000000000500");
+    assert_eq!(result.disposition, "partial");
+    assert!(fs::read(path).unwrap() == full);
+    assert_child_request_stands(&setup, &request, &id);
+}
+
+// The activity is published before the separate lifecycle replacement.
+fn failed_alert_history(name: &str, patch: Value) {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    let dir = setup.binding_dir("claude", SESSION);
+    let activity = dir.join("activity.json");
+    let prior: Value = read_json_file(&activity);
+    let history = dir.join("lifecycle.json");
+    let saved = fs::read(&history).unwrap();
+    hook(&setup, name, patch, "00000000000000000500");
+    assert_ne!(fs::read(&history).unwrap(), saved);
+    fs::write(history, saved).unwrap();
+    let newer: Value = read_json_file(activity);
+    assert_eq!(newer["type"], "notify");
+    assert_no_resume(&setup, &request, name);
+    assert_ne!(prior["event_id"], newer["event_id"]);
+    assert_eq!(newer["observed_mono_ns"], "00000000000000000500");
+    let ack = wezterm_attention::lifecycle::acknowledge_activity(
+        &setup.state_root(),
+        &request.address,
+        &request.launch_id,
+        prior["event_id"].as_str().unwrap(),
+        FOLLOW_CLOCK.unix,
+    )
+    .unwrap();
+    assert_eq!(ack.disposition, "ignored");
+}
+
+#[test]
+fn a_permission_wait_preserves_an_elicitation_when_history_fails() {
+    failed_alert_history(
+        "Notification",
+        json!({"notification_type":"elicitation_dialog"}),
+    );
+}
+
+#[test]
+fn a_permission_wait_preserves_a_failed_turn_when_history_fails() {
+    failed_alert_history("StopFailure", json!({"error":"server_error"}));
+}
+
+#[test]
+fn a_permission_wait_preserves_another_request_when_history_fails() {
+    failed_alert_history("PermissionRequest", json!({"tool_name":"Read"}));
+}
+
+#[test]
+fn a_permission_wait_cannot_reclaim_an_alert_when_old_history_becomes_readable_again() {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    let dir = setup.binding_dir("claude", SESSION);
+    let history = dir.join("lifecycle.json");
+    let saved = dir.join("saved");
+    fs::rename(&history, &saved).unwrap();
+    fs::create_dir(&history).unwrap();
+    let failure = event(
+        "claude",
+        "StopFailure",
+        SESSION,
+        json!({"error":"server_error"}),
+    );
+    let result = apply_named(&setup, &failure, "00000000000000000500");
+    assert_eq!(result.disposition, "partial");
+    assert_eq!(
+        result.diagnostic.unwrap().code,
+        DiagnosticCode::ProbeUnavailable
+    );
+    fs::remove_dir(&history).unwrap();
+    fs::rename(saved, history).unwrap();
+    assert_no_resume(&setup, &request, "history unavailable during the alert");
+}
+
+#[test]
+fn a_permission_wait_keeps_the_same_badge_for_a_repeat_notice() {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    let path = setup.binding_dir("claude", SESSION).join("activity.json");
+    let original = fs::read(&path).unwrap();
+    for stamp in ["00000000000000000500", "00000000000000000600"] {
+        hook(
+            &setup,
+            "Notification",
+            json!({"notification_type":"permission_prompt"}),
+            stamp,
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    follow_script(&setup, &request, &permission_to_busy());
+    assert_eq!(shown_activity(&setup).as_deref(), Some("thinking"));
+}
+
+#[test]
+fn a_permission_wait_keeps_its_id_and_order_when_the_same_receipt_is_retried() {
+    let (setup, request) = prompted();
+    let ask = event(
+        "claude",
+        "PermissionRequest",
+        SESSION,
+        json!({"tool_name":"Bash"}),
+    );
+    let first = apply_named(&setup, &ask, "00000000000000000400");
+    assert_eq!(first.disposition, "applied");
+    let before = records(&setup);
+    let retry = apply_named(&setup, &ask, "00000000000000000500");
+    assert_eq!(retry.disposition, "skipped");
+    assert_eq!(retry.event_id, first.event_id);
+    assert!(records(&setup) == before);
+    follow_script(&setup, &request, &permission_to_busy());
+    assert_eq!(shown_activity(&setup).as_deref(), Some("thinking"));
+}
+
+#[test]
+fn a_permission_wait_can_follow_a_later_tool_in_the_same_prompt() {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    hook(
+        &setup,
+        "PreToolUse",
+        json!({"tool_name":"Read","tool_use_id":"next"}),
+        "00000000000000000500",
+    );
+    hook(
+        &setup,
+        "PermissionRequest",
+        json!({"tool_name":"Read"}),
+        "00000000000000000600",
+    );
+    assert_eq!(shown_activity(&setup).as_deref(), Some("notify"));
+    follow_script(&setup, &request, &permission_to_busy());
+    let activity: Value =
+        read_json_file(setup.binding_dir("claude", SESSION).join("activity.json"));
+    assert_eq!(activity["type"], "thinking");
+    assert_eq!(activity["observed_mono_ns"], "00000000000000000601");
+}
+
+#[test]
+fn a_permission_wait_leaves_an_older_alert_behind_the_request() {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    let activity = setup.binding_dir("claude", SESSION).join("activity.json");
+    let before = fs::read(&activity).unwrap();
+    hook(
+        &setup,
+        "Notification",
+        json!({"notification_type":"elicitation_dialog"}),
+        "00000000000000000350",
+    );
+    assert_eq!(fs::read(&activity).unwrap(), before);
+    follow_script(&setup, &request, &permission_to_busy());
+    assert_eq!(shown_activity(&setup).as_deref(), Some("thinking"));
+}
+
+// A prompt reaches lifecycle history before the latest-prompt record.
+fn stale_prompt_record() -> (Setup, FollowRequest) {
+    let (setup, request) = prompted();
+    let prompts = setup.binding_dir("claude", SESSION).join("prompts.json");
+    let prior = fs::read(&prompts).unwrap();
+    hook(
+        &setup,
+        "UserPromptSubmit",
+        json!({"prompt":"next","prompt_id":"another"}),
+        "00000000000000000310",
+    );
+    assert_ne!(fs::read(&prompts).unwrap(), prior);
+    fs::write(prompts, prior).unwrap();
+    let submitted = observations_of_kind(&setup.binding_dir("claude", SESSION), "prompt_submitted");
+    assert_eq!(submitted.len(), 2);
+    assert_eq!(
+        latest_prompt(&setup)["observation_id"],
+        submitted[0]["observation_id"]
+    );
+    assert_eq!(submitted[1]["observed_mono_ns"], "00000000000000000310");
+    (setup, request)
+}
+
+#[test]
+fn a_permission_wait_belongs_to_the_newer_prompt_even_if_its_record_failed() {
+    let (setup, request) = stale_prompt_record();
+    permission_request(&setup);
+    assert_no_resume(&setup, &request, "newer lead prompt in history");
+}
+
+#[test]
+fn a_permission_wait_rechecks_a_late_prompt_in_history_under_the_locks() {
+    let (setup, request) = stale_prompt_record();
+    permission_request(&setup);
+    let history = setup.binding_dir("claude", SESSION).join("lifecycle.json");
+    let expected = records(&setup);
+    let later = fs::read(&history).unwrap();
+    let mut earlier: Value = read_json_file(&history);
+    let pool = earlier["pools"]["general"]["observations"]
+        .as_array_mut()
+        .unwrap();
+    assert_eq!(
+        pool.pop().unwrap()["observed_mono_ns"],
+        "00000000000000000310"
+    );
+    fs::write(&history, serde_json::to_vec(&earlier).unwrap()).unwrap();
+    follow_script_then(&setup, &request, &permission_to_busy(), move || {
+        fs::write(&history, &later).unwrap();
+        None
+    });
+    assert!(records(&setup) == expected);
+}
+
+#[test]
+fn a_permission_wait_requires_prompt_evidence_after_history_is_lost() {
+    let (setup, request) = stale_prompt_record();
+    let dir = setup.binding_dir("claude", SESSION);
+    fs::remove_file(dir.join("lifecycle.json")).unwrap();
+    permission_request(&setup);
+    assert!(observations_of_kind(&dir, "prompt_submitted").is_empty());
+    assert_no_resume(&setup, &request, "missing lead history");
+}
+
+#[test]
+fn a_permission_wait_cannot_cross_a_gap_that_may_hide_a_newer_prompt() {
+    let (setup, request) = stale_prompt_record();
+    let count = wezterm_attention::protocol::manifest()
+        .unwrap()
+        .limits
+        .lifecycle_pool_max_count;
+    for i in 0..count {
+        hook(
+            &setup,
+            "PreToolUse",
+            json!({"tool_name":"Bash","tool_use_id":format!("call-{i}")}),
+            &format!("{:020}", 320 + i),
+        );
+    }
+    let dir = setup.binding_dir("claude", SESSION);
+    let snapshot: Value = read_json_file(dir.join("lifecycle.json"));
+    assert_eq!(
+        snapshot["pools"]["general"]["retention_floor_mono_ns"],
+        "00000000000000000310"
+    );
+    assert!(observations_of_kind(&dir, "prompt_submitted").is_empty());
+    permission_request(&setup);
+    assert_no_resume(&setup, &request, "evicted lead prompt");
+}
+
 #[test]
 fn a_permission_wait_needs_the_leads_current_uncleared_request() {
     for (name, payload) in [

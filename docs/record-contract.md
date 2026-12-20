@@ -270,11 +270,20 @@ The same follower can replace a lead `PermissionRequest`'s `notify` with `thinki
 a [permission wait followed by work](accepted-limitations.md#a-claude-permission-wait-can-fall-between-polls)
 while the same prompt and notification stand. A matching permission notice or successful tool
 result can accompany that request. A different request, denial, failed or interrupted tool,
-turn end, activity clear or waiting child prevents the update. When a notification with no
-observation replaces a lead permission request, it gets a new activity id so the follower
-leaves it alone. A `notify` held by a child keeps its id and timestamp so the lead's next tool
-call cannot hide it. The follower orders `thinking` just after the `notify`, before any later
-hooks. It writes no answer, acknowledgement or lifecycle observation.
+turn end, activity clear or waiting child prevents the update. The follower orders `thinking`
+just after the `notify`, before any later hooks. It writes no answer, acknowledgement or
+lifecycle observation.
+
+A later alert that supersedes a lead permission request gets a fresh activity id before the
+writer saves its history. A delayed acknowledgement or return to work for the old request
+therefore leaves the alert alone, even if the history write fails. This also protects a child's
+request when the child set cannot count it. A `permission_prompt` notice or a confirmed
+retry of the same observation keeps the visible badge's id and timestamp. A separate
+`PermissionRequest` can name the same tool. When unreadable history prevents the writer
+from checking a later alert's identity, the writer treats that alert as new.
+A child already holding a shared notification keeps its order against the lead's tool calls.
+The follower checks the separate child history too, since a shared badge can have a newer
+child request even when the set shows no waiting child.
 
 An `agy` turn the user stops with Esc (or `SIGINT` in print mode) runs no `Stop` hook as of `agy`
 1.5.16. On macOS, where its lead `PreInvocation(invocationNum: 0)` prompt hook proved its host,
