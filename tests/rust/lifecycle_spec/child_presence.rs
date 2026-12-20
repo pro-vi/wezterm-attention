@@ -5,23 +5,18 @@ use wezterm_attention::lifecycle::{
     HookOutcome, LifecycleResult, apply_provider_event_with_outcome,
 };
 use wezterm_attention::protocol::Diagnostic;
-use wezterm_attention::query::{ChildCoverage, PaneFacts, PaneScope, read_pane_facts_with_ports};
-use wezterm_attention::records::FileRecords;
+use wezterm_attention::query::ChildCoverage;
 
 pub(super) const SESSION: &str = "parent";
 const CHILD_TYPES: [(&str, &str); 2] = [("claude", "Explore"), ("codex", "worker")];
 
 pub(super) fn mono(value: u64) -> String {
-    format!("{value:020}")
+    ns20(value)
 }
 
 pub(super) fn claim_and_start(setup: &Setup, provider: &str, session: &str) -> LifecycleResult {
     setup.claim();
-    setup.apply(&start(provider, session), &mono(200))
-}
-
-pub(super) fn bound(provider: &str) -> Setup {
-    Setup::started(provider, SESSION)
+    setup.apply_at(&start(provider, session), 200)
 }
 
 pub(super) fn child(
@@ -30,9 +25,9 @@ pub(super) fn child(
     agent: &str,
     agent_type: Option<&str>,
 ) -> ProviderEvent {
-    let mut patch = json!({"agent_id":agent});
-    if let Some(agent_type) = agent_type {
-        patch["agent_type"] = json!(agent_type);
+    let mut patch = json!({"agent_id": agent});
+    if let Some(ty) = agent_type {
+        patch["agent_type"] = json!(ty);
     }
     match name {
         "SubagentStop" => patch["stop_hook_active"] = json!(false),
@@ -42,93 +37,204 @@ pub(super) fn child(
     event(provider, name, SESSION, patch)
 }
 
-pub(super) fn apply_child(
-    setup: &Setup,
-    provider: &str,
-    name: &str,
-    agent: &str,
-    agent_type: &str,
-    at: u64,
-) -> LifecycleResult {
-    setup.apply(&child(provider, name, agent, Some(agent_type)), &mono(at))
-}
-
-pub(super) fn apply_claude_child(
-    setup: &Setup,
-    name: &str,
-    agent: &str,
-    at: u64,
-) -> LifecycleResult {
-    apply_child(setup, "claude", name, agent, "Explore", at)
-}
-
-fn apply_codex_child(setup: &Setup, name: &str, agent: &str, at: u64) -> LifecycleResult {
-    apply_child(setup, "codex", name, agent, "worker", at)
-}
-
-fn apply_general_purpose_child(setup: &Setup, name: &str, agent: &str, at: u64) {
-    apply_child(setup, "claude", name, agent, "general-purpose", at);
-}
-
-fn end_claude_session(setup: &Setup, at: u64) {
-    setup.apply(
-        &event("claude", "SessionEnd", SESSION, json!({"reason":"other"})),
-        &mono(at),
-    );
-}
-
 pub(super) fn lead(provider: &str, name: &str) -> ProviderEvent {
     let patch = match name {
-        "PreToolUse" => json!({"tool_name":"Bash"}),
-        "Stop" => json!({"stop_hook_active":false}),
+        "PreToolUse" => json!({"tool_name": "Bash"}),
+        "Stop" => json!({"stop_hook_active": false}),
         _ => json!({}),
     };
     event(provider, name, SESSION, patch)
 }
 
-pub(super) fn set_path(setup: &Setup, provider: &str) -> PathBuf {
-    setup.binding_dir(provider, SESSION).join("children.json")
+pub(super) fn diagnostic_code(result: &LifecycleResult) -> Option<&'static str> {
+    result.diagnostic.as_ref().map(|d| d.code.as_str())
 }
 
-/// The binding's live children as `(agent_id, status)`, in the set's order.
-pub(super) fn live(setup: &Setup, provider: &str) -> Vec<(String, String)> {
-    let Ok(bytes) = fs::read(set_path(setup, provider)) else {
-        return vec![];
-    };
-    let set: Value = serde_json::from_slice(&bytes).expect("child set JSON");
-    set["live"]
-        .as_array()
-        .expect("live children")
-        .iter()
-        .map(|child| {
-            (
-                child["agent_id"].as_str().unwrap().to_owned(),
-                child["status"].as_str().unwrap().to_owned(),
-            )
-        })
+/// The invalid records moved aside from `path`.
+pub(super) fn moved_aside(path: &Path) -> Vec<PathBuf> {
+    let prefix = format!(".{}.invalid.", path.file_name().unwrap().to_string_lossy());
+    fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
         .collect()
 }
 
-pub(super) fn diagnostic_code(result: &LifecycleResult) -> Option<&'static str> {
-    result
-        .diagnostic
-        .as_ref()
-        .map(|diagnostic| diagnostic.code.as_str())
+/// Fill a seeded set until one more child would exceed the record limit.
+pub(super) fn fill_child_set(path: &Path) -> Vec<u8> {
+    let mut set: Value = read_json_file(path);
+    let entry = set["live"][0].clone();
+    let limit = wezterm_attention::protocol::manifest()
+        .unwrap()
+        .limits
+        .max_json_bytes;
+    let encoded = |s: &Value| serde_json::to_vec(s).unwrap().len() + 1;
+    // Entries of one width, so the count that fits is a division.
+    let named = |i: usize| {
+        let mut next = entry.clone();
+        next["agent_id"] = json!(format!("c{i:06}"));
+        next
+    };
+    set["live"] = json!([named(0)]);
+    let width = serde_json::to_vec(&named(0)).unwrap().len() + 1;
+    let fitting = (limit - encoded(&set)) / width + 1;
+    set["live"] = Value::Array((0..fitting).map(named).collect());
+    assert!(encoded(&set) <= limit && encoded(&set) + width > limit);
+    let mut bytes = serde_json::to_vec(&set).unwrap();
+    bytes.push(b'\n');
+    fs::write(path, &bytes).unwrap();
+    bytes
 }
 
-fn invalid_set(setup: &Setup, provider: &str) -> PathBuf {
-    let path = set_path(setup, provider);
-    fs::write(&path, b"{not json").expect("write invalid child set");
-    path
+struct Case {
+    fx: Fixture,
+    agent_type: &'static str,
 }
 
-fn set_field(setup: &Setup, provider: &str, field: &str, value: Value) -> PathBuf {
-    let path = set_path(setup, provider);
-    let mut set: Value =
-        serde_json::from_slice(&fs::read(&path).expect("child set")).expect("child set JSON");
-    set[field] = value;
-    fs::write(&path, serde_json::to_vec(&set).unwrap()).expect("rewrite child set");
-    path
+impl std::ops::Deref for Case {
+    type Target = Fixture;
+    fn deref(&self) -> &Fixture {
+        &self.fx
+    }
+}
+
+impl Case {
+    fn new(provider: &str, agent_type: &'static str) -> Self {
+        Self {
+            fx: Fixture::started(provider, SESSION),
+            agent_type,
+        }
+    }
+    fn claude() -> Self {
+        Self::new("claude", "Explore")
+    }
+    fn claude_gp() -> Self {
+        Self::new("claude", "general-purpose")
+    }
+    fn codex() -> Self {
+        Self::new("codex", "worker")
+    }
+    fn child_ev(&self, name: &str, agent: &str, ty: Option<&str>) -> ProviderEvent {
+        child(&self.provider, name, agent, ty)
+    }
+    #[track_caller]
+    fn child(&self, name: &str, agent: &str, at: u64) -> LifecycleResult {
+        self.apply_at(&self.child_ev(name, agent, Some(self.agent_type)), at)
+    }
+    #[track_caller]
+    fn child_as(&self, name: &str, agent: &str, ty: Option<&str>, at: u64) -> LifecycleResult {
+        self.apply_at(&self.child_ev(name, agent, ty), at)
+    }
+    #[track_caller]
+    fn start(&self, agent: &str, at: u64) -> LifecycleResult {
+        self.child("SubagentStart", agent, at)
+    }
+    #[track_caller]
+    fn pre(&self, agent: &str, at: u64) -> LifecycleResult {
+        self.child("PreToolUse", agent, at)
+    }
+    #[track_caller]
+    fn ask(&self, agent: &str, at: u64) -> LifecycleResult {
+        self.child("PermissionRequest", agent, at)
+    }
+    #[track_caller]
+    fn stop_child(&self, agent: &str, at: u64) -> LifecycleResult {
+        self.child("SubagentStop", agent, at)
+    }
+    #[track_caller]
+    fn child_err(&self, name: &str, agent: &str, at: u64) -> DiagnosticCode {
+        let ev = self.child_ev(name, agent, Some(self.agent_type));
+        self.apply_raw(&ev, at).unwrap_err().diagnostic.code
+    }
+    #[track_caller]
+    fn lead(&self, name: &str, at: u64) -> LifecycleResult {
+        self.apply_at(&lead(&self.provider, name), at)
+    }
+    #[track_caller]
+    fn stop_listing(&self, tasks: Value, at: u64) -> LifecycleResult {
+        self.apply_at(&lead_stop_listing(tasks), at)
+    }
+    /// The binding's live children as `(agent_id, status)`, in the set's order.
+    fn live(&self) -> Vec<(String, String)> {
+        let Ok(bytes) = fs::read(self.file("children.json")) else {
+            return vec![];
+        };
+        let set: Value = serde_json::from_slice(&bytes).expect("child set JSON");
+        set["live"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["agent_id"].as_str().unwrap().into(),
+                    c["status"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    }
+    #[track_caller]
+    fn assert_children(&self, count: usize, coverage: ChildCoverage) {
+        let ch = self.facts().children;
+        assert_eq!(
+            (ch.count, ch.coverage),
+            (count, coverage),
+            "{}",
+            self.provider
+        );
+    }
+    fn invalid_set(&self) -> PathBuf {
+        self.write("children.json", b"{not json")
+    }
+    fn set_field(&self, field: &str, value: Value) -> PathBuf {
+        let path = self.file("children.json");
+        let mut set = json_record(&path);
+        set[field] = value;
+        write_json_bytes(&path, &set);
+        path
+    }
+    #[track_caller]
+    fn rejected_tool_name(&self, name: &str, at: u64) -> Diagnostic {
+        let patch = json!({"agent_id": "child-a", "agent_type": self.agent_type, "tool_name": 5});
+        let r = self.hook(name, patch, at);
+        assert_eq!(r.disposition, "partial", "{} {name}", self.provider);
+        let d = r.diagnostic.expect("a diagnostic");
+        assert_eq!(
+            d.code.as_str(),
+            "record_invalid",
+            "{} {name}",
+            self.provider
+        );
+        assert_eq!(
+            d.message, "tool_name is missing or too long",
+            "{} {name}",
+            self.provider
+        );
+        d
+    }
+    /// Check the lead activity and the child set when a stop cannot update the set.
+    #[track_caller]
+    fn stop_beside_future_set(&self, stop: ProviderEvent) -> HookOutcome {
+        let path = self.set_field("schema", json!(999));
+        let before = fs::read(&path).unwrap();
+        let outcome =
+            apply_provider_event_with_outcome(&stop, &self.env, &mono(400), &self.ports());
+        let p = &self.provider;
+        assert_eq!(
+            outcome.persistence.native_state,
+            Persistence::Rejected,
+            "{p}"
+        );
+        assert_eq!(outcome.persistence.activity, Persistence::Confirmed, "{p}");
+        assert_diag(
+            outcome.result.as_ref().expect("the stop applies"),
+            "partial",
+            "future_schema",
+        );
+        assert_eq!(self.shown(), "stop", "{p}");
+        assert_eq!(fs::read(&path).unwrap(), before, "{p}");
+        outcome
+    }
 }
 
 fn running(agent: &str) -> (String, String) {
@@ -137,191 +243,6 @@ fn running(agent: &str) -> (String, String) {
 
 fn waiting(agent: &str) -> (String, String) {
     (agent.to_owned(), "waiting".to_owned())
-}
-
-pub(super) fn facts(setup: &Setup, provider: &str) -> PaneFacts {
-    facts_for(setup, provider, SESSION)
-}
-
-pub(super) fn facts_for(setup: &Setup, provider: &str, session: &str) -> PaneFacts {
-    let launch_id = &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
-    let scope = PaneScope::new(
-        pane_address(&setup.env).unwrap().0,
-        launch_id.clone(),
-        Some(binding_id(provider, session, launch_id)),
-    )
-    .unwrap();
-    read_pane_facts_with_ports(
-        &state_root(&setup.env).unwrap(),
-        &scope,
-        &FileRecords,
-        &setup.clock,
-        Some(&setup.panes),
-        None,
-    )
-    .unwrap()
-}
-
-pub(super) fn shown(setup: &Setup, provider: &str) -> String {
-    shown_for(setup, provider, SESSION)
-}
-
-pub(super) fn shown_for(setup: &Setup, provider: &str, session: &str) -> String {
-    let activity: Value = serde_json::from_slice(
-        &fs::read(setup.binding_dir(provider, session).join("activity.json")).expect("activity"),
-    )
-    .expect("activity JSON");
-    activity["type"].as_str().unwrap().to_owned()
-}
-
-// A child running one long command sends nothing until it finishes. Nothing
-// removes it for being quiet, however late the reader looks.
-#[test]
-fn a_quiet_running_child_stays_counted() {
-    for (provider, agent_type) in CHILD_TYPES {
-        let mut setup = bound(provider);
-        apply_child(
-            &setup,
-            provider,
-            "SubagentStart",
-            "child-a",
-            agent_type,
-            300,
-        );
-        apply_child(&setup, provider, "PreToolUse", "child-a", agent_type, 400);
-        setup.clock = FixedClock {
-            monotonic: "00000000000000000500",
-            unix: "00000099999999999999",
-        };
-        assert_eq!(
-            live(&setup, provider),
-            vec![running("child-a")],
-            "{provider}"
-        );
-        let facts = facts(&setup, provider);
-        assert_eq!(facts.children.count, 1, "{provider}");
-        assert_eq!(facts.children.coverage, ChildCoverage::Known, "{provider}");
-    }
-}
-
-#[test]
-fn a_child_shows_from_its_start_and_leaves_at_its_stop() {
-    let setup = bound("claude");
-    assert_eq!(
-        apply_claude_child(&setup, "SubagentStart", "child-a", 300).disposition,
-        "applied"
-    );
-    assert_eq!(live(&setup, "claude"), vec![running("child-a")]);
-    apply_claude_child(&setup, "SubagentStop", "child-a", 400);
-    assert!(live(&setup, "claude").is_empty());
-    assert_eq!(facts(&setup, "claude").children.count, 0);
-}
-
-// Claude Code 2.1.283 starts a resumed sub-agent as a new run under the same
-// id.
-#[test]
-fn a_resumed_child_is_counted_again() {
-    let setup = bound("claude");
-    for (name, at) in [
-        ("SubagentStart", 300),
-        ("SubagentStop", 400),
-        ("SubagentStart", 500),
-    ] {
-        apply_claude_child(&setup, name, "child-a", at);
-    }
-    assert_eq!(live(&setup, "claude"), vec![running("child-a")]);
-}
-
-#[test]
-fn an_older_child_event_does_not_overwrite_a_newer_one() {
-    let setup = bound("claude");
-    apply_claude_child(&setup, "PermissionRequest", "child-a", 500);
-    assert_eq!(
-        apply_claude_child(&setup, "PreToolUse", "child-a", 400).disposition,
-        "ignored"
-    );
-    assert_eq!(live(&setup, "claude"), vec![waiting("child-a")]);
-}
-
-// The provider runs agents of its own. In Claude Code 2.1.283 the stop of one
-// carried an empty agent type and no start came before it, and one sent a tool
-// event with an agent id and no type at all. Neither is a sub-agent anyone
-// asked for.
-#[test]
-fn an_agent_the_provider_runs_for_itself_is_not_counted() {
-    let setup = bound("claude");
-    let stop = setup.apply(
-        &child("claude", "SubagentStop", "internal", Some("")),
-        "00000000000000000300",
-    );
-    assert_eq!(stop.disposition, "skipped");
-    assert!(stop.diagnostic.is_none(), "{:?}", stop.diagnostic);
-    assert!(!set_path(&setup, "claude").exists());
-    let tool = setup.apply(
-        &child("claude", "PreToolUse", "internal", None),
-        "00000000000000000400",
-    );
-    assert_eq!(tool.disposition, "skipped");
-    assert_eq!(diagnostic_code(&tool), Some("record_invalid"));
-    assert!(live(&setup, "claude").is_empty());
-}
-
-// Whether a child waits for the user comes only from its permission request,
-// never from the name of its agent type.
-#[test]
-fn a_child_whose_type_is_named_permission_is_not_waiting() {
-    let setup = bound("claude");
-    apply_claude_child(&setup, "PermissionRequest", "child-b", 300);
-    assert_eq!(shown(&setup, "claude"), "notify");
-    apply_claude_child(&setup, "PreToolUse", "child-b", 400);
-    apply_child(&setup, "claude", "PreToolUse", "child-a", "permission", 500);
-    assert_eq!(
-        live(&setup, "claude"),
-        vec![running("child-b"), running("child-a")]
-    );
-    setup.apply(&lead("claude", "PreToolUse"), "00000000000000000600");
-    assert_eq!(shown(&setup, "claude"), "thinking");
-}
-
-#[test]
-fn a_finished_tool_does_not_end_a_childs_wait() {
-    let setup = bound("claude");
-    apply_claude_child(&setup, "PermissionRequest", "child-a", 400);
-    apply_claude_child(&setup, "PostToolUse", "child-a", 450);
-    apply_claude_child(&setup, "SubagentStart", "child-a", 460);
-    assert_eq!(live(&setup, "claude"), vec![waiting("child-a")]);
-    assert_eq!(facts(&setup, "claude").children.waiting, 1);
-}
-
-// Codex's parent stop ends the children it covers. That rests on a Codex
-// parent stopping only once its children have, which Codex at source
-// `985cf47a4` does not enforce (see docs/accepted-limitations.md); a covered
-// child that works again
-// afterwards is counted and reported.
-#[test]
-fn a_codex_parent_stop_ends_the_children_it_covers() {
-    let setup = bound("codex");
-    apply_codex_child(&setup, "PreToolUse", "child-a", 300);
-    assert_eq!(
-        setup
-            .apply(&lead("codex", "Stop"), "00000000000000000400")
-            .disposition,
-        "applied"
-    );
-    apply_codex_child(&setup, "PreToolUse", "child-b", 500);
-    assert_eq!(live(&setup, "codex"), vec![running("child-b")]);
-    let delayed = apply_codex_child(&setup, "PreToolUse", "child-c", 350);
-    assert_eq!(delayed.disposition, "ignored");
-    let again = apply_codex_child(&setup, "PreToolUse", "child-a", 600);
-    assert_eq!(again.disposition, "applied");
-    assert_eq!(
-        diagnostic_code(&again),
-        Some("child_active_after_parent_clear")
-    );
-    assert_eq!(
-        live(&setup, "codex"),
-        vec![running("child-b"), running("child-a")]
-    );
 }
 
 // A lead `Stop` as Claude Code 2.1.284 sends it: `background_tasks` names every
@@ -339,61 +260,158 @@ fn task(id: &str, kind: &str) -> Value {
     json!({"id": id, "type": kind, "status": "running"})
 }
 
+// A child running one long command sends nothing until it finishes. Nothing
+// removes it for being quiet, however late the reader looks.
+#[test]
+fn a_quiet_running_child_stays_counted() {
+    for (provider, agent_type) in CHILD_TYPES {
+        let mut c = Case::new(provider, agent_type);
+        c.start("child-a", 300);
+        c.pre("child-a", 400);
+        c.fx.clock = FixedClock {
+            monotonic: "00000000000000000500",
+            unix: "00000099999999999999",
+        };
+        assert_eq!(c.live(), [running("child-a")], "{provider}");
+        c.assert_children(1, ChildCoverage::Known);
+    }
+}
+
+#[test]
+fn a_child_shows_from_its_start_and_leaves_at_its_stop() {
+    let c = Case::claude();
+    assert_eq!(c.start("child-a", 300).disposition, "applied");
+    assert_eq!(c.live(), [running("child-a")]);
+    c.stop_child("child-a", 400);
+    assert!(c.live().is_empty());
+    assert_eq!(c.facts().children.count, 0);
+}
+
+// Claude Code 2.1.283 starts a resumed sub-agent as a new run under the same
+// id.
+#[test]
+fn a_resumed_child_is_counted_again() {
+    let c = Case::claude();
+    c.start("child-a", 300);
+    c.stop_child("child-a", 400);
+    c.start("child-a", 500);
+    assert_eq!(c.live(), [running("child-a")]);
+}
+
+#[test]
+fn an_older_child_event_does_not_overwrite_a_newer_one() {
+    let c = Case::claude();
+    c.ask("child-a", 500);
+    assert_eq!(c.pre("child-a", 400).disposition, "ignored");
+    assert_eq!(c.live(), [waiting("child-a")]);
+}
+
+// The provider runs agents of its own. In Claude Code 2.1.283 the stop of one
+// carried an empty agent type and no start came before it, and one sent a tool
+// event with an agent id and no type at all. Neither is a sub-agent anyone
+// asked for.
+#[test]
+fn an_agent_the_provider_runs_for_itself_is_not_counted() {
+    let c = Case::claude();
+    let stop = c.child_as("SubagentStop", "internal", Some(""), 300);
+    assert_eq!(stop.disposition, "skipped");
+    assert!(stop.diagnostic.is_none(), "{:?}", stop.diagnostic);
+    assert!(!c.has("children.json"));
+    assert_diag(
+        &c.child_as("PreToolUse", "internal", None, 400),
+        "skipped",
+        "record_invalid",
+    );
+    assert!(c.live().is_empty());
+}
+
+// Whether a child waits for the user comes only from its permission request,
+// never from the name of its agent type.
+#[test]
+fn a_child_whose_type_is_named_permission_is_not_waiting() {
+    let c = Case::claude();
+    c.ask("child-b", 300);
+    assert_eq!(c.shown(), "notify");
+    c.pre("child-b", 400);
+    c.child_as("PreToolUse", "child-a", Some("permission"), 500);
+    assert_eq!(c.live(), [running("child-b"), running("child-a")]);
+    c.lead("PreToolUse", 600);
+    assert_eq!(c.shown(), "thinking");
+}
+
+#[test]
+fn a_finished_tool_does_not_end_a_childs_wait() {
+    let c = Case::claude();
+    c.ask("child-a", 400);
+    c.child("PostToolUse", "child-a", 450);
+    c.start("child-a", 460);
+    assert_eq!(c.live(), [waiting("child-a")]);
+    assert_eq!(c.facts().children.waiting, 1);
+}
+
+// Codex's parent stop ends the children it covers. That rests on a Codex
+// parent stopping only once its children have, which Codex at source
+// `985cf47a4` does not enforce (see docs/accepted-limitations.md); a covered
+// child that works again afterwards is counted and reported.
+#[test]
+fn a_codex_parent_stop_ends_the_children_it_covers() {
+    let c = Case::codex();
+    c.pre("child-a", 300);
+    assert_eq!(c.lead("Stop", 400).disposition, "applied");
+    c.pre("child-b", 500);
+    assert_eq!(c.live(), [running("child-b")]);
+    assert_eq!(c.pre("child-c", 350).disposition, "ignored");
+    assert_diag(
+        &c.pre("child-a", 600),
+        "applied",
+        "child_active_after_parent_clear",
+    );
+    assert_eq!(c.live(), [running("child-b"), running("child-a")]);
+}
+
 // The API can end a sub-agent without a `SubagentStop`. Claude Code then
 // stops listing it, and the lead's next `Stop` is where that shows, including
 // when that `Stop` repeats the lead's earlier one and publishes nothing new.
 #[test]
 fn a_claude_stop_ends_a_child_the_provider_no_longer_lists() {
-    let setup = bound("claude");
-    apply_general_purpose_child(&setup, "SubagentStart", "child-a", 300);
-    apply_general_purpose_child(&setup, "PreToolUse", "child-a", 350);
-    setup.apply(
-        &lead_stop_listing(json!([task("child-a", "subagent")])),
-        "00000000000000000400",
-    );
-    assert_eq!(live(&setup, "claude"), vec![running("child-a")]);
-    setup.apply(&lead_stop_listing(json!([])), "00000000000000000500");
-    assert!(live(&setup, "claude").is_empty());
-    let facts = facts(&setup, "claude");
-    assert_eq!(facts.children.count, 0);
-    assert_eq!(facts.children.coverage, ChildCoverage::Known);
+    let c = Case::claude_gp();
+    c.start("child-a", 300);
+    c.pre("child-a", 350);
+    c.stop_listing(json!([task("child-a", "subagent")]), 400);
+    assert_eq!(c.live(), [running("child-a")]);
+    c.stop_listing(json!([]), 500);
+    assert!(c.live().is_empty());
+    c.assert_children(0, ChildCoverage::Known);
 }
 
 // Whatever the list names is running, whether Claude Code calls it a
 // sub-agent or anything else; the tasks that are no child do no harm.
 #[test]
 fn a_claude_stop_keeps_every_child_the_provider_lists() {
-    let setup = bound("claude");
-    for (agent, at) in [("child-a", 300), ("child-b", 310)] {
-        apply_general_purpose_child(&setup, "SubagentStart", agent, at);
-    }
-    setup.apply(
-        &lead_stop_listing(json!([
-            task("child-a", "teammate"),
-            task("bcsf3njem", "shell")
-        ])),
-        "00000000000000000400",
+    let c = Case::claude_gp();
+    c.start("child-a", 300);
+    c.start("child-b", 310);
+    c.stop_listing(
+        json!([task("child-a", "teammate"), task("bcsf3njem", "shell")]),
+        400,
     );
-    assert_eq!(live(&setup, "claude"), vec![running("child-a")]);
+    assert_eq!(c.live(), [running("child-a")]);
 }
 
 // A list that cannot be read proves nothing about which children ran, so the
 // set keeps them: a count too high is the chosen error.
 #[test]
 fn a_claude_stop_without_a_usable_list_ends_nothing() {
-    let setup = bound("claude");
-    apply_general_purpose_child(&setup, "SubagentStart", "child-a", 300);
-    setup.apply(&lead("claude", "Stop"), &mono(400));
-    for (order, tasks) in [
-        ("00000000000000000500", json!("none")),
-        ("00000000000000000600", json!([{"type": "subagent"}])),
-        (
-            "00000000000000000700",
-            json!([{"id": 7, "type": "subagent"}]),
-        ),
+    let c = Case::claude_gp();
+    c.start("child-a", 300);
+    c.lead("Stop", 400);
+    for (at, tasks) in [
+        (500, json!("none")),
+        (600, json!([{"type": "subagent"}])),
+        (700, json!([{"id": 7, "type": "subagent"}])),
     ] {
-        setup.apply(&lead_stop_listing(tasks), order);
-        assert_eq!(live(&setup, "claude"), vec![running("child-a")], "{order}");
+        c.stop_listing(tasks, at);
+        assert_eq!(c.live(), [running("child-a")], "{at}");
     }
 }
 
@@ -401,13 +419,13 @@ fn a_claude_stop_without_a_usable_list_ends_nothing() {
 // the `Stop` began is not shown by it to have ended.
 #[test]
 fn a_claude_stop_keeps_a_child_that_worked_after_it() {
-    let setup = bound("claude");
-    apply_general_purpose_child(&setup, "SubagentStart", "child-a", 300);
-    apply_general_purpose_child(&setup, "PreToolUse", "child-a", 500);
-    setup.apply(&lead_stop_listing(json!([])), "00000000000000000400");
-    assert_eq!(live(&setup, "claude"), vec![running("child-a")]);
-    setup.apply(&lead_stop_listing(json!([])), "00000000000000000600");
-    assert!(live(&setup, "claude").is_empty());
+    let c = Case::claude_gp();
+    c.start("child-a", 300);
+    c.pre("child-a", 500);
+    c.stop_listing(json!([]), 400);
+    assert_eq!(c.live(), [running("child-a")]);
+    c.stop_listing(json!([]), 600);
+    assert!(c.live().is_empty());
 }
 
 // The binding's end record marks where a lifetime ends. A resumed session
@@ -415,45 +433,34 @@ fn a_claude_stop_keeps_a_child_that_worked_after_it() {
 // before any child write has applied that end to the set.
 #[test]
 fn children_of_an_ended_lifetime_are_never_counted() {
-    let setup = bound("claude");
-    apply_claude_child(&setup, "SubagentStart", "child-a", 300);
-    end_claude_session(&setup, 400);
-    let ended = facts(&setup, "claude");
-    assert_eq!(ended.children.count, 0);
-    assert_eq!(ended.children.coverage, ChildCoverage::Ended);
-    setup.apply(&start_from("claude", SESSION, "resume"), &mono(500));
-    let resumed = facts(&setup, "claude");
-    assert_eq!(resumed.children.count, 0);
-    assert_eq!(resumed.children.coverage, ChildCoverage::Known);
-    apply_claude_child(&setup, "SubagentStart", "child-c", 600);
-    assert_eq!(live(&setup, "claude"), vec![running("child-c")]);
-    assert_eq!(facts(&setup, "claude").children.count, 1);
+    let c = Case::claude();
+    c.start("child-a", 300);
+    c.end(400);
+    c.assert_children(0, ChildCoverage::Ended);
+    c.apply_at(&start_from("claude", SESSION, "resume"), 500);
+    c.assert_children(0, ChildCoverage::Known);
+    c.start("child-c", 600);
+    assert_eq!(c.live(), [running("child-c")]);
+    assert_eq!(c.facts().children.count, 1);
 }
 
 #[test]
 fn a_child_event_after_the_binding_ended_is_ignored() {
-    let setup = bound("claude");
-    apply_claude_child(&setup, "SubagentStart", "child-a", 300);
-    end_claude_session(&setup, 400);
-    let late = apply_claude_child(&setup, "PreToolUse", "child-b", 450);
-    assert_eq!(late.disposition, "ignored");
-    assert!(live(&setup, "claude").is_empty());
+    let c = Case::claude();
+    c.start("child-a", 300);
+    c.end(400);
+    assert_eq!(c.pre("child-b", 450).disposition, "ignored");
+    assert!(c.live().is_empty());
 }
 
 #[test]
 fn an_invalid_child_set_is_moved_aside_and_started_again() {
-    let setup = bound("claude");
-    let path = invalid_set(&setup, "claude");
-    let facts_before = facts(&setup, "claude");
-    assert_eq!(facts_before.children.coverage, ChildCoverage::Invalid);
-    assert_eq!(
-        apply_claude_child(&setup, "SubagentStart", "child-a", 300).disposition,
-        "applied"
-    );
-    assert_eq!(live(&setup, "claude"), vec![running("child-a")]);
-    let aside = moved_aside(&path);
-    assert_eq!(aside.len(), 1);
-    assert_eq!(fs::read(&aside[0]).unwrap(), b"{not json");
+    let c = Case::claude();
+    let path = c.invalid_set();
+    assert_eq!(c.facts().children.coverage, ChildCoverage::Invalid);
+    assert_eq!(c.start("child-a", 300).disposition, "applied");
+    assert_eq!(c.live(), [running("child-a")]);
+    assert_quarantined(&path, Some(b"{not json"));
 }
 
 // A stop for a child the set does not hold changes nothing, yet it still
@@ -461,42 +468,40 @@ fn an_invalid_child_set_is_moved_aside_and_started_again() {
 // reads the new one.
 #[test]
 fn an_event_that_changes_nothing_still_replaces_an_invalid_child_set() {
-    let setup = bound("claude");
-    let path = invalid_set(&setup, "claude");
+    let c = Case::claude();
+    let path = c.invalid_set();
     for (at, reported) in [(300, Some("record_invalid")), (400, None)] {
-        let stop = apply_claude_child(&setup, "SubagentStop", "child-a", at);
+        let stop = c.stop_child("child-a", at);
         assert_eq!(stop.disposition, "skipped", "at {at}");
         assert_eq!(diagnostic_code(&stop), reported, "at {at}");
     }
-    assert!(live(&setup, "claude").is_empty());
-    assert_eq!(moved_aside(&path).len(), 1);
-    assert_eq!(
-        facts(&setup, "claude").children.coverage,
-        ChildCoverage::Known
-    );
+    assert!(c.live().is_empty());
+    assert_quarantined(&path, None);
+    assert_eq!(c.facts().children.coverage, ChildCoverage::Known);
 }
 
 // Whatever the child set's transition says, a hook that started the set again
 // reports the restart instead, and keeps what it replaced.
 #[test]
 fn a_restarted_child_set_is_reported_instead_of_the_events_own_diagnostic() {
-    let setup = bound("claude");
-    end_claude_session(&setup, 300);
-    let path = invalid_set(&setup, "claude");
-    let late = apply_claude_child(&setup, "PreToolUse", "child-a", 400);
-    assert_eq!(late.disposition, "ignored");
-    let diagnostic = late.diagnostic.expect("a diagnostic");
-    assert_eq!(diagnostic.code, DiagnosticCode::RecordInvalid);
-    assert_eq!(diagnostic.context["replaced"]["code"], "binding_conflict");
-    assert_eq!(moved_aside(&path).len(), 1);
+    let c = Case::claude();
+    c.end(300);
+    let path = c.invalid_set();
+    let late = c.pre("child-a", 400);
+    assert_diag(&late, "ignored", "record_invalid");
+    assert_eq!(
+        late.diagnostic.unwrap().context["replaced"]["code"],
+        "binding_conflict"
+    );
+    assert_quarantined(&path, None);
 }
 
 // Moving an invalid set aside moves the file as it stands: a link is moved as
 // a link, and what it points to is neither copied nor changed.
 #[test]
 fn an_invalid_child_set_that_is_a_link_is_moved_aside_as_a_link() {
-    let setup = bound("claude");
-    let path = set_path(&setup, "claude");
+    let c = Case::claude();
+    let path = c.file("children.json");
     let target = path
         .parent()
         .unwrap()
@@ -505,49 +510,12 @@ fn an_invalid_child_set_that_is_a_link_is_moved_aside_as_a_link() {
         .join("elsewhere.json");
     fs::write(&target, b"{not json").unwrap();
     std::os::unix::fs::symlink(&target, &path).unwrap();
-    apply_claude_child(&setup, "SubagentStart", "child-a", 300);
-    assert_eq!(live(&setup, "claude"), vec![running("child-a")]);
-    assert!(
-        !fs::symlink_metadata(&path)
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
-    let aside = moved_aside(&path);
-    assert_eq!(aside.len(), 1);
-    assert!(
-        fs::symlink_metadata(&aside[0])
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
+    c.start("child-a", 300);
+    assert_eq!(c.live(), [running("child-a")]);
+    let is_link = |p: &Path| fs::symlink_metadata(p).unwrap().file_type().is_symlink();
+    assert!(!is_link(&path));
+    assert!(is_link(&assert_quarantined(&path, None)));
     assert_eq!(fs::read(&target).unwrap(), b"{not json");
-}
-
-/// Fill a seeded set until one more child would exceed the record limit.
-pub(super) fn fill_child_set(path: &std::path::Path) -> Vec<u8> {
-    let mut set: Value = read_json_file(path);
-    let entry = set["live"][0].clone();
-    let limit = wezterm_attention::protocol::manifest()
-        .unwrap()
-        .limits
-        .max_json_bytes;
-    let encoded = |set: &Value| serde_json::to_vec(set).unwrap().len() + 1;
-    // Entries of one width, so the count that fits is a division.
-    let named = |index: usize| {
-        let mut next = entry.clone();
-        next["agent_id"] = json!(format!("c{index:06}"));
-        next
-    };
-    set["live"] = json!([named(0)]);
-    let width = serde_json::to_vec(&named(0)).unwrap().len() + 1;
-    let fitting = (limit - encoded(&set)) / width + 1;
-    set["live"] = Value::Array((0..fitting).map(named).collect());
-    assert!(encoded(&set) <= limit && encoded(&set) + width > limit);
-    let mut bytes = serde_json::to_vec(&set).unwrap();
-    bytes.push(b'\n');
-    fs::write(path, &bytes).unwrap();
-    bytes
 }
 
 // Readers refuse a record larger than `max_json_bytes`, so the writer never
@@ -555,26 +523,19 @@ pub(super) fn fill_child_set(path: &std::path::Path) -> Vec<u8> {
 // set stays as it was. A permission request still shows its notify.
 #[test]
 fn a_child_that_would_grow_the_set_past_what_readers_accept_is_refused() {
-    let setup = bound("claude");
-    apply_claude_child(&setup, "SubagentStart", "child-0", 300);
-    let path = set_path(&setup, "claude");
+    let c = Case::claude();
+    c.start("child-0", 300);
+    let path = c.file("children.json");
     let bytes = fill_child_set(&path);
+    assert_eq!(c.facts().children.coverage, ChildCoverage::Known);
+    let big = "n".repeat(200);
     assert_eq!(
-        facts(&setup, "claude").children.coverage,
-        ChildCoverage::Known
+        c.child_err("SubagentStart", &big, 400),
+        DiagnosticCode::RecordInvalid
     );
-    let error = apply_provider_event(
-        &child("claude", "SubagentStart", &"n".repeat(200), Some("Explore")),
-        &setup.env,
-        "00000000000000000400",
-        &setup.ports(),
-    )
-    .expect_err("a set past the bound is refused");
-    assert_eq!(error.diagnostic.code, DiagnosticCode::RecordInvalid);
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    let asking = apply_claude_child(&setup, "PermissionRequest", &"n".repeat(200), 500);
-    assert_eq!(asking.disposition, "partial");
-    assert_eq!(shown(&setup, "claude"), "notify");
+    assert_eq!(c.ask(&big, 500).disposition, "partial");
+    assert_eq!(c.shown(), "notify");
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
@@ -583,19 +544,19 @@ fn a_child_that_would_grow_the_set_past_what_readers_accept_is_refused() {
 #[test]
 fn a_child_back_after_a_codex_parent_stop_is_reported_whichever_event_brings_it() {
     for name in ["PreToolUse", "PermissionRequest"] {
-        let setup = bound("codex");
-        apply_codex_child(&setup, "PreToolUse", "child-a", 300);
-        setup.apply(&lead("codex", "Stop"), "00000000000000000400");
-        let back = apply_codex_child(&setup, name, "child-a", 500);
-        assert_eq!(back.disposition, "applied", "{name}");
+        let c = Case::codex();
+        c.pre("child-a", 300);
+        c.lead("Stop", 400);
+        assert_diag(
+            &c.child(name, "child-a", 500),
+            "applied",
+            "child_active_after_parent_clear",
+        );
         assert_eq!(
-            diagnostic_code(&back),
-            Some("child_active_after_parent_clear"),
+            c.json("children.json")["parent_clear"]["removed"],
+            json!([]),
             "{name}"
         );
-        let set: Value =
-            serde_json::from_slice(&fs::read(set_path(&setup, "codex")).unwrap()).unwrap();
-        assert_eq!(set["parent_clear"]["removed"], json!([]), "{name}");
     }
 }
 
@@ -604,20 +565,20 @@ fn a_child_back_after_a_codex_parent_stop_is_reported_whichever_event_brings_it(
 // write count what it holds.
 #[test]
 fn a_set_written_before_the_end_counts_nothing_after_a_resume() {
-    let setup = bound("claude");
-    apply_claude_child(&setup, "SubagentStart", "child-a", 300);
-    apply_claude_child(&setup, "PreToolUse", "child-b", 450);
-    end_claude_session(&setup, 400);
-    setup.apply(&start_from("claude", SESSION, "resume"), &mono(500));
-    assert_eq!(facts(&setup, "claude").children.count, 0);
+    let c = Case::claude();
+    c.start("child-a", 300);
+    c.pre("child-b", 450);
+    c.end(400);
+    c.apply_at(&start_from("claude", SESSION, "resume"), 500);
+    assert_eq!(c.facts().children.count, 0);
     // A write that changes nothing else applies the end, and the count the
     // readers showed stays what it was.
-    apply_claude_child(&setup, "SubagentStop", "child-z", 550);
-    assert!(live(&setup, "claude").is_empty());
-    assert_eq!(facts(&setup, "claude").children.count, 0);
-    apply_claude_child(&setup, "SubagentStart", "child-c", 600);
-    assert_eq!(live(&setup, "claude"), vec![running("child-c")]);
-    assert_eq!(facts(&setup, "claude").children.count, 1);
+    c.stop_child("child-z", 550);
+    assert!(c.live().is_empty());
+    assert_eq!(c.facts().children.count, 0);
+    c.start("child-c", 600);
+    assert_eq!(c.live(), [running("child-c")]);
+    assert_eq!(c.facts().children.count, 1);
 }
 
 // Both readers hold a set naming another provider than its binding invalid,
@@ -625,25 +586,27 @@ fn a_set_written_before_the_end_counts_nothing_after_a_resume() {
 // relabelling the set and keeping what it held.
 #[test]
 fn a_child_set_naming_another_provider_is_moved_aside_and_started_again() {
-    let setup = bound("claude");
-    apply_claude_child(&setup, "SubagentStart", "foreign-a", 300);
-    let path = set_field(&setup, "claude", "provider", json!("codex"));
-    let start = apply_claude_child(&setup, "SubagentStart", "child-b", 400);
-    assert_eq!(diagnostic_code(&start), Some("record_invalid"));
-    assert_eq!(live(&setup, "claude"), vec![running("child-b")]);
-    assert_eq!(moved_aside(&path).len(), 1);
+    let c = Case::claude();
+    c.start("foreign-a", 300);
+    let path = c.set_field("provider", json!("codex"));
+    assert_eq!(
+        diagnostic_code(&c.start("child-b", 400)),
+        Some("record_invalid")
+    );
+    assert_eq!(c.live(), [running("child-b")]);
+    assert_quarantined(&path, None);
 }
 
 // A waiting child in a set naming another provider holds no notify, since no
 // reader counts that set.
 #[test]
 fn a_set_naming_another_provider_holds_no_notify() {
-    let setup = bound("claude");
-    apply_claude_child(&setup, "PermissionRequest", "child-a", 400);
-    assert_eq!(shown(&setup, "claude"), "notify");
-    set_field(&setup, "claude", "provider", json!("codex"));
-    setup.apply(&lead("claude", "PreToolUse"), "00000000000000000500");
-    assert_eq!(shown(&setup, "claude"), "thinking");
+    let c = Case::claude();
+    c.ask("child-a", 400);
+    assert_eq!(c.shown(), "notify");
+    c.set_field("provider", json!("codex"));
+    c.lead("PreToolUse", 500);
+    assert_eq!(c.shown(), "thinking");
 }
 
 // A child the latest Codex parent stop removed, stopping after that stop,
@@ -651,16 +614,15 @@ fn a_set_naming_another_provider_holds_no_notify() {
 // only arrived late, and says nothing.
 #[test]
 fn a_removed_child_that_stops_after_its_parent_is_reported() {
-    let setup = bound("codex");
-    for (agent, at) in [("child-a", 300), ("child-b", 320)] {
-        apply_codex_child(&setup, "PreToolUse", agent, at);
-    }
-    setup.apply(&lead("codex", "Stop"), &mono(400));
+    let c = Case::codex();
+    c.pre("child-a", 300);
+    c.pre("child-b", 320);
+    c.lead("Stop", 400);
     for (agent, at, reported) in [
         ("child-b", 350, None),
         ("child-a", 500, Some("child_active_after_parent_clear")),
     ] {
-        let stop = apply_codex_child(&setup, "SubagentStop", agent, at);
+        let stop = c.stop_child(agent, at);
         assert_eq!(stop.disposition, "skipped", "{agent}");
         assert_eq!(diagnostic_code(&stop), reported, "{agent}");
     }
@@ -670,14 +632,12 @@ fn a_removed_child_that_stops_after_its_parent_is_reported() {
 // that it moved an invalid set aside and started again.
 #[test]
 fn a_restart_is_reported_when_the_requests_notify_is_ignored() {
-    let setup = bound("claude");
-    setup.apply(&lead("claude", "PreToolUse"), "00000000000000000300");
-    prompt_return(&setup.env, "00000000000000000400").expect("prompt return");
-    let path = invalid_set(&setup, "claude");
-    let asking = apply_claude_child(&setup, "PermissionRequest", "child-a", 350);
-    assert_eq!(asking.disposition, "ignored");
-    assert_eq!(diagnostic_code(&asking), Some("record_invalid"));
-    assert_eq!(moved_aside(&path).len(), 1);
+    let c = Case::claude();
+    c.lead("PreToolUse", 300);
+    prompt_return(&c.env, &mono(400)).expect("prompt return");
+    let path = c.invalid_set();
+    assert_diag(&c.ask("child-a", 350), "ignored", "record_invalid");
+    assert_quarantined(&path, None);
 }
 
 // A set that cannot be moved aside is left as it was: a child's own event is
@@ -686,74 +646,33 @@ fn a_restart_is_reported_when_the_requests_notify_is_ignored() {
 #[cfg(target_os = "macos")]
 #[test]
 fn an_invalid_child_set_that_cannot_be_moved_aside_is_left_as_it_was() {
-    let setup = bound("claude");
-    let path = invalid_set(&setup, "claude");
-    let chflags = |flag: &str| {
-        assert!(
-            Command::new("chflags")
-                .arg(flag)
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
+    let c = Case::claude();
+    let path = c.invalid_set();
+    let (started, asking) = with_immutable_file(&path, || {
+        let started = c.apply_raw(
+            &c.child_ev("SubagentStart", "child-a", Some("Explore")),
+            300,
         );
-    };
-    chflags("uchg");
-    let started = apply_provider_event(
-        &child("claude", "SubagentStart", "child-a", Some("Explore")),
-        &setup.env,
-        "00000000000000000300",
-        &setup.ports(),
-    );
-    let asking = apply_provider_event_with_outcome(
-        &child("claude", "PermissionRequest", "child-a", Some("Explore")),
-        &setup.env,
-        "00000000000000000400",
-        &setup.ports(),
-    );
-    chflags("nouchg");
+        let asking = apply_provider_event_with_outcome(
+            &c.child_ev("PermissionRequest", "child-a", Some("Explore")),
+            &c.env,
+            &mono(400),
+            &c.ports(),
+        );
+        (started, asking)
+    });
     assert_eq!(
-        started
-            .expect_err("a set that cannot be moved aside refuses the event")
-            .diagnostic
-            .code,
+        started.unwrap_err().diagnostic.code,
         DiagnosticCode::ProbeUnavailable
     );
     assert_eq!(asking.persistence.native_state, Persistence::Rejected);
     assert_eq!(
-        asking.result.expect("the request applies").disposition,
+        asking.result.expect("request applies").disposition,
         "partial"
     );
-    assert_eq!(shown(&setup, "claude"), "notify");
+    assert_eq!(c.shown(), "notify");
     assert_eq!(fs::read(&path).unwrap(), b"{not json");
     assert!(moved_aside(&path).is_empty());
-}
-
-#[track_caller]
-fn rejected_tool_name(
-    setup: &Setup,
-    provider: &str,
-    name: &str,
-    agent_type: &str,
-    at: u64,
-) -> Diagnostic {
-    let result = setup.apply(
-        &event(
-            provider,
-            name,
-            SESSION,
-            json!({"agent_id":"child-a","agent_type":agent_type,"tool_name":5}),
-        ),
-        &mono(at),
-    );
-    assert_eq!(result.disposition, "partial", "{provider} {name}");
-    let diagnostic = result.diagnostic.expect("a diagnostic");
-    assert_eq!(
-        (diagnostic.code.as_str(), diagnostic.message.as_str()),
-        ("record_invalid", "tool_name is missing or too long"),
-        "{provider} {name}"
-    );
-    diagnostic
 }
 
 // A hook reports one diagnostic. When the event's lifecycle observation also
@@ -761,29 +680,29 @@ fn rejected_tool_name(
 // reports, over what the child set says, on this path as on a child's own.
 #[test]
 fn a_failed_lifecycle_observation_is_reported_over_the_child_sets_diagnostic() {
-    let setup = bound("codex");
-    apply_codex_child(&setup, "PreToolUse", "child-a", 300);
-    setup.apply(&lead("codex", "Stop"), "00000000000000000400");
-    let diagnostic = rejected_tool_name(&setup, "codex", "PermissionRequest", "worker", 500);
+    let c = Case::codex();
+    c.pre("child-a", 300);
+    c.lead("Stop", 400);
+    let d = c.rejected_tool_name("PermissionRequest", 500);
     assert_eq!(
-        diagnostic.context["replaced"]["code"],
+        d.context["replaced"]["code"],
         "child_active_after_parent_clear"
     );
-    assert_eq!(live(&setup, "codex"), vec![waiting("child-a")]);
+    assert_eq!(c.live(), [waiting("child-a")]);
 }
 
 // The same order holds for a child's own event: a failed lifecycle
 // observation is reported, and the restart it replaced is kept.
 #[test]
 fn a_childs_own_event_reports_a_failed_lifecycle_observation_over_a_restart() {
-    let setup = bound("claude");
-    let path = invalid_set(&setup, "claude");
-    let diagnostic = rejected_tool_name(&setup, "claude", "PreToolUse", "Explore", 300);
+    let c = Case::claude();
+    let path = c.invalid_set();
+    let d = c.rejected_tool_name("PreToolUse", 300);
     assert_eq!(
-        diagnostic.context["replaced"]["message"],
+        d.context["replaced"]["message"],
         "an invalid child presence set was moved aside and started again"
     );
-    assert_eq!(moved_aside(&path).len(), 1);
+    assert_quarantined(&path, None);
 }
 
 // Three reasons in one hook: the activity's own, the child transition's, and
@@ -791,24 +710,21 @@ fn a_childs_own_event_reports_a_failed_lifecycle_observation_over_a_restart() {
 // stay in order in the chain under it.
 #[test]
 fn a_restart_keeps_the_transitions_and_the_activitys_diagnostics_in_order() {
-    let setup = bound("claude");
-    setup.apply(&lead("claude", "PreToolUse"), "00000000000000000300");
-    invalid_set(&setup, "claude");
-    let asking = setup.apply(
-        &child("claude", "PermissionRequest", "child-a", None),
-        "00000000000000000300",
-    );
-    let diagnostic = serde_json::to_value(asking.diagnostic.expect("a diagnostic")).unwrap();
-    let messages: Vec<_> = [
+    let c = Case::claude();
+    c.lead("PreToolUse", 300);
+    c.invalid_set();
+    let asking = c.child_as("PermissionRequest", "child-a", None, 300);
+    let d = serde_json::to_value(asking.diagnostic.expect("a diagnostic")).unwrap();
+    let msgs: Vec<_> = [
         "/message",
         "/context/replaced/message",
         "/context/replaced/context/replaced/message",
     ]
     .iter()
-    .map(|pointer| diagnostic.pointer(pointer).and_then(Value::as_str))
+    .map(|p| d.pointer(p).and_then(Value::as_str))
     .collect();
     assert_eq!(
-        messages,
+        msgs,
         [
             Some("an invalid child presence set was moved aside and started again"),
             Some("child event has no agent type and follows no start"),
@@ -817,65 +733,18 @@ fn a_restart_keeps_the_transitions_and_the_activitys_diagnostics_in_order() {
     );
 }
 
-/// The invalid records moved aside from `path`.
-pub(super) fn moved_aside(path: &std::path::Path) -> Vec<PathBuf> {
-    let prefix = format!(".{}.invalid.", path.file_name().unwrap().to_string_lossy());
-    fs::read_dir(path.parent().unwrap())
-        .unwrap()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .map(|entry| entry.path())
-        .collect()
-}
-
 #[test]
 fn a_child_set_from_a_newer_writer_is_never_overwritten() {
-    let setup = bound("claude");
-    apply_claude_child(&setup, "SubagentStart", "child-a", 300);
-    let path = set_field(&setup, "claude", "schema", json!(999));
+    let c = Case::claude();
+    c.start("child-a", 300);
+    let path = c.set_field("schema", json!(999));
     let before = fs::read(&path).unwrap();
-    let error = apply_provider_event(
-        &child("claude", "PreToolUse", "child-a", Some("Explore")),
-        &setup.env,
-        "00000000000000000400",
-        &setup.ports(),
-    )
-    .expect_err("a newer set is refused");
-    assert_eq!(error.diagnostic.code, DiagnosticCode::FutureSchema);
+    assert_eq!(
+        c.child_err("PreToolUse", "child-a", 400),
+        DiagnosticCode::FutureSchema
+    );
     assert_eq!(fs::read(&path).unwrap(), before);
-    assert_eq!(
-        facts(&setup, "claude").children.coverage,
-        ChildCoverage::Unsupported
-    );
-}
-
-/// Check the lead activity and the child set when a stop cannot update the set.
-#[track_caller]
-fn stop_beside_future_set(
-    setup: &Setup,
-    provider: &str,
-    stop: impl FnOnce() -> ProviderEvent,
-) -> HookOutcome {
-    let path = set_field(setup, provider, "schema", json!(999));
-    let before = fs::read(&path).unwrap();
-    let outcome =
-        apply_provider_event_with_outcome(&stop(), &setup.env, &mono(400), &setup.ports());
-    assert_eq!(
-        outcome.persistence.native_state,
-        Persistence::Rejected,
-        "{provider}"
-    );
-    assert_eq!(
-        outcome.persistence.activity,
-        Persistence::Confirmed,
-        "{provider}"
-    );
-    let stop = outcome.result.as_ref().expect("the stop applies");
-    assert_eq!(stop.disposition, "partial", "{provider}");
-    assert_eq!(diagnostic_code(stop), Some("future_schema"), "{provider}");
-    assert_eq!(shown(setup, provider), "stop", "{provider}");
-    assert_eq!(fs::read(&path).unwrap(), before, "{provider}");
-    outcome
+    assert_eq!(c.facts().children.coverage, ChildCoverage::Unsupported);
 }
 
 // The parent's stop is the lead's own activity. A child set it cannot change
@@ -883,15 +752,12 @@ fn stop_beside_future_set(
 // stop selected was written, so its consumer is not told they were.
 #[test]
 fn a_codex_parent_stop_applies_beside_a_child_set_it_cannot_change() {
-    let setup = bound("codex");
-    apply_codex_child(&setup, "PreToolUse", "child-a", 300);
-    let outcome = stop_beside_future_set(&setup, "codex", || lead("codex", "Stop"));
+    let c = Case::codex();
+    c.pre("child-a", 300);
+    let outcome = c.stop_beside_future_set(lead("codex", "Stop"));
+    use wezterm_attention::hook_content::HookContent::NotRequested;
     assert!(matches!(
-        wezterm_attention::consumer::delivery_bytes(
-            &outcome,
-            wezterm_attention::hook_content::HookContent::NotRequested,
-            wezterm_attention::hook_content::HookContent::NotRequested,
-        ),
+        wezterm_attention::consumer::delivery_bytes(&outcome, NotRequested, NotRequested),
         Err(wezterm_attention::consumer::NotDispatchedReason::NativeStateRejected)
     ));
 }
@@ -901,9 +767,9 @@ fn a_codex_parent_stop_applies_beside_a_child_set_it_cannot_change() {
 // its consumer is not told the stop's native effects were written.
 #[test]
 fn a_claude_stop_applies_beside_a_child_set_it_cannot_change() {
-    let setup = bound("claude");
-    apply_general_purpose_child(&setup, "SubagentStart", "child-a", 300);
-    stop_beside_future_set(&setup, "claude", || lead_stop_listing(json!([])));
+    let c = Case::claude_gp();
+    c.start("child-a", 300);
+    c.stop_beside_future_set(lead_stop_listing(json!([])));
 }
 
 // The real binary, registered as docs/setup.md shows, from a child's start to
@@ -911,26 +777,19 @@ fn a_claude_stop_applies_beside_a_child_set_it_cannot_change() {
 #[test]
 fn the_hook_binary_records_a_child_from_start_to_stop() {
     for (provider, agent_type) in CHILD_TYPES {
-        let setup = bound(provider);
+        let c = Case::new(provider, agent_type);
+        let patch =
+            json!({"agent_id": "child-a", "agent_type": agent_type, "stop_hook_active": false});
         for name in ["SubagentStart", "SubagentStop"] {
-            let output = run_hook(
-                &setup,
-                &["hooks", "event", provider, name, "--strict"],
-                &payload(
-                    provider,
-                    name,
-                    SESSION,
-                    json!({"agent_id":"child-a","agent_type":agent_type,"stop_hook_active":false}),
-                ),
-            );
+            let out = c.run_strict(name, patch.clone());
             assert!(
-                output.status.success(),
+                out.status.success(),
                 "{provider} {name}: {}",
-                String::from_utf8_lossy(&output.stderr)
+                String::from_utf8_lossy(&out.stderr)
             );
             let expected = usize::from(name == "SubagentStart");
-            assert_eq!(live(&setup, provider).len(), expected, "{provider} {name}");
-            assert_eq!(facts(&setup, provider).children.count, expected);
+            assert_eq!(c.live().len(), expected, "{provider} {name}");
+            assert_eq!(c.facts().children.count, expected);
         }
     }
 }

@@ -2,59 +2,40 @@
 //! while it waits on a subprocess that can take 5 s.
 
 use super::*;
+use std::sync::Arc;
 
-/// Lists no panes, and notes every time it was asked while either of the
-/// pane's locks was held.
-pub(super) struct LockCheckingPanes {
-    pub(super) locks: Vec<PathBuf>,
-    pub(super) asked_under_lock: AtomicU64,
-    pub(super) asked: AtomicU64,
-}
-
-impl LockCheckingPanes {
-    pub(super) fn for_setup(setup: &Setup) -> Self {
-        let root = setup.root();
-        let address = setup.address();
-        let launch = launch_dir(&root, &address, &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"]);
-        Self {
-            locks: vec![
-                launch.join(".lock"),
-                pane_dir(&root, &address).join(".claim.lock"),
-            ],
-            asked_under_lock: AtomicU64::new(0),
-            asked: AtomicU64::new(0),
-        }
-    }
-}
-
-impl PaneLister for LockCheckingPanes {
-    fn list(&self, _socket_path: &str) -> wezterm_attention::protocol::Result<Vec<PaneRow>> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
-        let held = self
-            .locks
+/// Returns a pane lister that lists no panes, along with a counter of how many
+/// times it was asked while either of the pane's locks was held.
+pub(super) fn lock_checking_panes(setup: &Setup) -> (StubPanes<'static>, Arc<AtomicUsize>) {
+    let locks = [
+        setup.launch_dir().join(".lock"),
+        setup.pane_dir().join(".claim.lock"),
+    ];
+    let asked_under_lock = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&asked_under_lock);
+    let panes = StubPanes::new(move |_, _| {
+        let held = locks
             .iter()
-            .any(|lock| with_lock(lock, std::time::Duration::ZERO, || Ok(())).is_err());
+            .any(|lock| with_lock(lock, Duration::ZERO, || Ok(())).is_err());
         if held {
-            self.asked_under_lock.fetch_add(1, Ordering::SeqCst);
+            counter.fetch_add(1, Ordering::SeqCst);
         }
         Ok(Vec::new())
-    }
+    });
+    (panes, asked_under_lock)
 }
 
 #[test]
 fn sweep_apply_never_lists_panes_while_holding_a_pane_lock() {
     let setup = Setup::bound();
     setup.processes.set(Presence::Absent);
-    let panes = LockCheckingPanes::for_setup(&setup);
+    let (panes, under_lock) = lock_checking_panes(&setup);
     let (result, _) = setup.sweep_with(true, &panes, Some(&setup.processes));
     assert!(
-        result
-            .details
-            .iter()
-            .any(|detail| detail["action"] == "first_absence"),
+        sweep_actions(&result.details, "absence").contains(&&json!("first_absence")),
         "{:?}",
         result.details
     );
-    assert!(panes.asked.load(Ordering::SeqCst) > 0);
-    assert_eq!(panes.asked_under_lock.load(Ordering::SeqCst), 0);
+    assert!(panes.calls() > 0);
+    assert_eq!(under_lock.load(Ordering::SeqCst), 0);
 }

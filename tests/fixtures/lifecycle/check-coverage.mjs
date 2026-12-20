@@ -38,6 +38,66 @@ for (const row of registry.rows) {
 }
 assert.deepEqual(kinds, new Set(Object.keys(manifest.lifecycle_variants)));
 assert.equal(kinds.size, 14);
-const fixtureKinds = new Set(fixtures.cases.filter((item) => item.expected === "valid").flatMap((item) => Object.values(item.value.pools).flatMap((pool) => pool.observations.map((observation) => observation.kind))));
+const setPath = (root, dotted, replacement) => {
+  const parts = dotted.split(".");
+  let cursor = root;
+  for (const part of parts.slice(0, -1)) {
+    cursor = Array.isArray(cursor) ? cursor[Number(part)] : (cursor[part] ??= {});
+  }
+  const last = parts.at(-1);
+  if (Array.isArray(cursor)) cursor[Number(last)] = structuredClone(replacement);
+  else cursor[last] = structuredClone(replacement);
+};
+
+const removePath = (root, dotted) => {
+  const parts = dotted.split(".");
+  let cursor = root;
+  for (const part of parts.slice(0, -1)) {
+    if (cursor == null || typeof cursor !== "object") return;
+    cursor = Array.isArray(cursor) ? cursor[Number(part)] : cursor[part];
+  }
+  if (cursor && typeof cursor === "object" && !Array.isArray(cursor)) delete cursor[parts.at(-1)];
+};
+
+const expandCases = (fixture) => {
+  const byId = new Map();
+  return fixture.cases.map((item) => {
+    assert(!byId.has(item.id), `duplicate lifecycle fixture ${item.id}`);
+    let value;
+    if (item.base !== undefined) {
+      assert(
+        item.kind === undefined && item.schema === undefined && item.provider === undefined
+          && item.requests === undefined && item.general === undefined,
+        `derived case ${item.id} must not mix base with fresh snapshot fields`,
+      );
+      assert(byId.has(item.base), `missing base lifecycle fixture ${item.base}`);
+      value = structuredClone(byId.get(item.base));
+    } else {
+      value = structuredClone(fixture.snapshot_defaults);
+      for (const field of ["kind", "schema", "provider"]) {
+        if (item[field] !== undefined) value[field] = structuredClone(item[field]);
+      }
+      for (const pool of ["requests", "general"]) {
+        if (item[pool] !== undefined) {
+          value.pools[pool].observations = item[pool].map((obs) => ({
+            ...structuredClone(fixture.observation_defaults),
+            ...structuredClone(obs),
+          }));
+        }
+      }
+    }
+    for (const [dotted, replacement] of Object.entries(item.patch ?? {})) {
+      assert(replacement !== null, `use set_null instead of null patch at ${item.id}.${dotted}`);
+      setPath(value, dotted, replacement);
+    }
+    for (const dotted of item.remove ?? []) removePath(value, dotted);
+    for (const dotted of item.set_null ?? []) setPath(value, dotted, null);
+    byId.set(item.id, value);
+    return { ...item, value };
+  });
+};
+
+const expandedCases = expandCases(fixtures);
+const fixtureKinds = new Set(expandedCases.filter((item) => item.expected === "valid").flatMap((item) => Object.values(item.value.pools).flatMap((pool) => pool.observations.map((observation) => observation.kind))));
 assert.deepEqual(kinds, fixtureKinds);
 console.log(`Lifecycle coverage: ${registry.rows.length} active rows, ${registry.deferred.length} deferred, ${pi} Pi rows, ${count} production-writer cases, ${kinds.size} manifest kinds`);

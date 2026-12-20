@@ -1,55 +1,15 @@
 //! What doctor asks of the machine, and what it says when it could not ask.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::AtomicUsize;
-use wezterm_attention::wezterm::{
-    ControllingTerminal, PaneProcessSet, ProcessFacts, ProcessInspector, ProcessListing,
-    ProcessRead, ProcessStart,
-};
-
-/// Offers one listing of every process, and counts how it is asked. Like the
-/// system probe, it answers whether it is available by taking a listing.
-pub(super) struct CountingListing {
-    pub(super) listings: AtomicUsize,
-    pub(super) single_looks: AtomicUsize,
-}
-
-impl CountingListing {
-    pub(super) fn new() -> Self {
-        Self {
-            listings: AtomicUsize::new(0),
-            single_looks: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl ProcessProbe for CountingListing {
-    fn available(&self) -> bool {
-        !matches!(self.pane_processes(), ProcessListing::Failed)
-    }
-
-    fn presence(&self, _socket_path: &str, _pane_id: &str) -> Presence {
-        self.single_looks.fetch_add(1, Ordering::SeqCst);
-        Presence::Absent
-    }
-
-    fn pane_processes(&self) -> ProcessListing {
-        self.listings.fetch_add(1, Ordering::SeqCst);
-        ProcessListing::Listed(PaneProcessSet::from_process_listing(""))
-    }
-}
+use wezterm_attention::wezterm::{ControllingTerminal, ProcessStart};
 
 /// Copies pane 42's claim to other pane ids, as other claimed panes.
 fn claim_more_panes(setup: &Setup, panes: &[&str]) {
     let root = setup.root();
-    let address = setup.address();
-    let claim = read_json(&pane_dir(&root, &address).join("claim.json"));
+    let claim = read_json(&setup.pane_dir().join("claim.json"));
     for pane in panes {
-        let mut other = address.clone();
-        other.pane_id = (*pane).to_owned();
-        let mut copy = claim.clone();
-        copy["address"] = json!(other);
+        let other = setup.address_for(pane);
+        let copy = merge_json(claim.clone(), json!({"address": other}));
         atomic_replace(&pane_dir(&root, &other).join("claim.json"), &copy).expect("claim copy");
     }
 }
@@ -62,24 +22,10 @@ fn doctor_takes_one_process_listing_however_many_claims() {
     let setup = Setup::bound();
     claim_more_panes(&setup, &["43", "44", "45"]);
     setup.panes.set(Vec::new());
-    let probe = CountingListing::new();
-    setup.doctor_with(
-        &setup.env,
-        &probe,
-        &wezterm_attention::wezterm::SystemProcessInspector,
-    );
-    assert_eq!(probe.single_looks.load(Ordering::SeqCst), 0);
-    assert_eq!(probe.listings.load(Ordering::SeqCst), 1);
-}
-
-fn probe_status(result: &Value, name: &str) -> Value {
-    result["probes"]
-        .as_array()
-        .expect("probes")
-        .iter()
-        .find(|probe| probe["name"] == name)
-        .unwrap_or_else(|| panic!("no {name} probe in {result}"))["status"]
-        .clone()
+    let probe = StubProcessProbe::listed("");
+    setup.doctor_with_probe(&probe);
+    assert_eq!(probe.single_looks(), 0);
+    assert_eq!(probe.listings(), 1);
 }
 
 /// With no state, no claims and no pane around it, doctor checked nothing,
@@ -88,11 +34,9 @@ fn probe_status(result: &Value, name: &str) -> Value {
 #[test]
 fn doctor_on_an_empty_setup_says_what_it_could_not_observe() {
     let setup = Setup::new();
-    let (result, diagnostics) = setup.doctor_with(
-        &BTreeMap::new(),
-        &setup.processes,
-        &wezterm_attention::wezterm::SystemProcessInspector,
-    );
+    let (result, diagnostics) =
+        setup.doctor_with(&BTreeMap::new(), &setup.processes, &SystemProcessInspector);
+    let unobserved = result["unobserved"].as_array().expect("unobserved");
     for name in [
         "permissions",
         "state_files",
@@ -101,55 +45,19 @@ fn doctor_on_an_empty_setup_says_what_it_could_not_observe() {
         "environment",
         "checks",
     ] {
-        assert_eq!(
-            probe_status(&result, name),
-            "unobserved",
-            "{name}: {result}"
-        );
-        assert!(
-            result["unobserved"]
-                .as_array()
-                .expect("unobserved")
-                .contains(&json!(name)),
-            "{name}: {result}"
-        );
+        assert_probe(&result, name, "unobserved");
+        assert!(unobserved.contains(&json!(name)), "{name}: {result}");
     }
-    assert_eq!(probe_status(&result, "versions"), "healthy");
-    let nothing_to_check: Vec<Value> = result["probes"]
+    assert_probe(&result, "versions", "healthy");
+    let nothing: Vec<Value> = result["probes"]
         .as_array()
-        .expect("probes")
+        .unwrap()
         .iter()
-        .filter(|probe| probe["status"] == "unobserved")
-        .map(|probe| probe["name"].clone())
+        .filter(|p| p["status"] == "unobserved")
+        .map(|p| p["name"].clone())
         .collect();
-    assert_eq!(result["unobserved"], json!(nothing_to_check), "{result}");
+    assert_eq!(result["unobserved"], json!(nothing), "{result}");
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-}
-
-/// A platform that does or does not let an agent claim its own pane. Doctor
-/// asks it nothing else.
-struct SelfClaimPlatform(bool);
-
-impl ProcessInspector for SelfClaimPlatform {
-    fn self_claim_supported(&self) -> bool {
-        self.0
-    }
-
-    fn own_pid(&self) -> i32 {
-        0
-    }
-
-    fn process(&self, _pid: i32) -> ProcessRead {
-        ProcessRead::Unknown
-    }
-
-    fn boot_session(&self) -> Option<String> {
-        None
-    }
-
-    fn terminal_device(&self, _path: &str) -> Option<u64> {
-        None
-    }
 }
 
 /// Run inside a pane whose server identity nothing has published, doctor
@@ -161,37 +69,18 @@ impl ProcessInspector for SelfClaimPlatform {
 fn doctor_in_a_pane_nothing_has_published_reports_it_where_no_agent_can_claim() {
     let setup = Setup::new();
     let doctor = |env: &BTreeMap<String, String>, supported: bool| {
-        setup.doctor_with(env, &setup.processes, &SelfClaimPlatform(supported))
+        setup.doctor_with(env, &setup.processes, &StubProcesses::self_claim(supported))
     };
     let mut switched_off = setup.env.clone();
-    switched_off.insert(
-        "WEZTERM_ATTENTION_ENABLE_SELF_CLAIM".to_owned(),
-        "0".to_owned(),
-    );
-    for (label, env, supported) in [
-        ("switched off", &switched_off, true),
-        ("unsupported", &setup.env, false),
-    ] {
+    switched_off.insert("WEZTERM_ATTENTION_ENABLE_SELF_CLAIM".into(), "0".into());
+    for (env, supported) in [(&switched_off, true), (&setup.env, false)] {
         let (result, diagnostics) = doctor(env, supported);
-        assert_eq!(
-            probe_status(&result, "environment"),
-            "finding",
-            "{label}: {result}"
-        );
-        assert!(
-            diagnostics
-                .iter()
-                .any(|d| d.code == DiagnosticCode::IdentityUnpublished),
-            "{label}: {diagnostics:?}"
-        );
+        assert_probe(&result, "environment", "finding");
+        assert_diagnostic(&diagnostics, DiagnosticCode::IdentityUnpublished);
     }
 
     let (result, diagnostics) = doctor(&setup.env, true);
-    assert_eq!(
-        probe_status(&result, "environment"),
-        "unobserved",
-        "{result}"
-    );
+    assert_probe(&result, "environment", "unobserved");
     assert_no_diagnostic(&diagnostics, DiagnosticCode::IdentityUnpublished);
 
     setup.claim_and_bind();
@@ -201,26 +90,16 @@ fn doctor_in_a_pane_nothing_has_published_reports_it_where_no_agent_can_claim() 
         (&setup.env, false),
     ] {
         let (result, diagnostics) = doctor(env, supported);
-        assert_eq!(probe_status(&result, "environment"), "healthy", "{result}");
+        assert_probe(&result, "environment", "healthy");
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 }
 
-/// Offers one listing, parsed from process lines.
-struct ListedProcesses(String);
-
-impl ProcessProbe for ListedProcesses {
-    fn available(&self) -> bool {
-        true
-    }
-
-    fn presence(&self, _socket_path: &str, _pane_id: &str) -> Presence {
-        Presence::Absent
-    }
-
-    fn pane_processes(&self) -> ProcessListing {
-        ProcessListing::Listed(PaneProcessSet::from_process_listing(&self.0))
-    }
+fn codex_daemon(home: &Path) -> String {
+    format!(
+        "codex app-server --listen unix:// --managed-daemon CODEX_HOME={}",
+        home.display()
+    )
 }
 
 /// A Codex session that joins a shared server runs its hooks there, in no
@@ -233,57 +112,34 @@ fn doctor_names_a_codex_shared_server_whose_hooks_call_attention() {
     let setup = Setup::new();
     let homes = setup._scratch.0.join("codex");
     let (calling, other) = (homes.join("calling"), homes.join("other"));
-    for (home, hooks) in [
-        (
-            &calling,
-            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"WEZTERM_ATTENTION_HOST_PID=$PPID exec attention hooks event codex Stop"}]}]}}"#,
-        ),
-        (&other, r#"{"hooks":{}}"#),
-    ] {
-        fs::create_dir_all(home).expect("codex home");
-        fs::write(home.join("hooks.json"), hooks).expect("hooks");
-    }
-    let server = |home: &PathBuf| {
-        format!(
-            "codex app-server --listen unix:// --managed-daemon CODEX_HOME={}",
-            home.display()
-        )
-    };
-    let doctor = |listing: String| {
-        setup.doctor_with(
-            &setup.env,
-            &ListedProcesses(listing),
-            &wezterm_attention::wezterm::SystemProcessInspector,
-        )
-    };
+    write_bytes(
+        &calling.join("hooks.json"),
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"WEZTERM_ATTENTION_HOST_PID=$PPID exec attention hooks event codex Stop"}]}]}}"#,
+    );
+    write_bytes(&other.join("hooks.json"), r#"{"hooks":{}}"#);
+    let doctor = |listing: String| setup.doctor_with_probe(&StubProcessProbe::listed(listing));
 
-    let (result, diagnostics) = doctor(format!("{}\n{}", server(&calling), server(&other)));
-    assert_eq!(probe_status(&result, "codex_server"), "finding", "{result}");
-    let named: Vec<_> = diagnostics
-        .iter()
-        .filter(|d| d.code == DiagnosticCode::SessionDetached)
-        .collect();
-    assert_eq!(named.len(), 1, "{diagnostics:?}");
+    let (result, diagnostics) = doctor(format!(
+        "{}\n{}",
+        codex_daemon(&calling),
+        codex_daemon(&other)
+    ));
+    assert_probe(&result, "codex_server", "finding");
+    let named = assert_single_diagnostic(&diagnostics, DiagnosticCode::SessionDetached);
     assert_eq!(
-        named[0].context.get("codex_home"),
-        Some(&json!(calling.display().to_string())),
-        "{diagnostics:?}"
+        named.context.get("codex_home"),
+        Some(&json!(calling.display().to_string()))
     );
 
     let desktop = format!(
         "codex app-server --analytics-default-enabled CODEX_HOME={}",
         calling.display()
     );
-    let (result, diagnostics) = doctor(format!("{}\n{desktop}", server(&other)));
-    assert_eq!(probe_status(&result, "codex_server"), "healthy", "{result}");
+    let (result, diagnostics) = doctor(format!("{}\n{desktop}", codex_daemon(&other)));
+    assert_probe(&result, "codex_server", "healthy");
     assert_no_diagnostic(&diagnostics, DiagnosticCode::SessionDetached);
 
-    let (result, _) = doctor(desktop);
-    assert_eq!(
-        probe_status(&result, "codex_server"),
-        "unobserved",
-        "{result}"
-    );
+    assert_probe(&doctor(desktop).0, "codex_server", "unobserved");
 }
 
 /// Hooks that exist and cannot be read may call Attention, so their server is
@@ -294,53 +150,21 @@ fn doctor_reports_a_codex_server_it_cannot_rule_out() {
     let setup = Setup::new();
     let unreadable = setup._scratch.0.join("codex-unreadable");
     fs::create_dir_all(unreadable.join("hooks.json")).expect("hooks.json as a directory");
-    let listing = format!(
-        "codex app-server --listen unix:// --managed-daemon CODEX_HOME={}",
-        unreadable.display()
-    );
-    let (result, diagnostics) = setup.doctor_with(
-        &setup.env,
-        &ListedProcesses(listing),
-        &wezterm_attention::wezterm::SystemProcessInspector,
-    );
-    assert_eq!(probe_status(&result, "codex_server"), "finding", "{result}");
+    let (result, diagnostics) =
+        setup.doctor_with_probe(&StubProcessProbe::listed(codex_daemon(&unreadable)));
+    assert_probe(&result, "codex_server", "finding");
     assert_diagnostic(&diagnostics, DiagnosticCode::SessionDetached);
-
-    let (result, _) = setup.doctor_with(
-        &setup.env,
-        &FailedListing,
-        &wezterm_attention::wezterm::SystemProcessInspector,
-    );
-    assert_eq!(
-        probe_status(&result, "codex_server"),
+    assert_probe(
+        &setup.doctor_with_probe(&StubProcessProbe::failed()).0,
+        "codex_server",
         "unavailable",
-        "{result}"
     );
 }
 
-struct FailedListing;
-
-impl ProcessProbe for FailedListing {
-    fn available(&self) -> bool {
-        false
-    }
-
-    fn presence(&self, _socket_path: &str, _pane_id: &str) -> Presence {
-        Presence::Unavailable
-    }
-
-    fn pane_processes(&self) -> ProcessListing {
-        ProcessListing::Failed
-    }
-}
-
-/// The pid, start and boot of the Claude Code process [`OneHost`] runs.
+/// The pid, start and boot of the Claude Code host process.
 const HOST_PID: i32 = 4321;
 const HOST_STARTED_USEC: u32 = 7;
 const BOOT: &str = "0f9a7c3e-51b2-4d6e-8a1b-2c3d4e5f6a7b";
-
-/// The device numbers of the terminals of panes 42 (`/dev/ttys888`) and 43
-/// (`/dev/ttys889`) in [`OneHost`].
 const PANE_DEVICE: u64 = 0x1000_0378;
 const OTHER_PANE_DEVICE: u64 = 0x1000_0379;
 
@@ -361,57 +185,38 @@ fn host_facts() -> ProcessFacts {
     }
 }
 
-/// A process table where only the host at `HOST_PID` can run, with `facts`
-/// while it does.
-struct OneHost {
-    facts: Option<ProcessFacts>,
-}
-
-impl ProcessInspector for OneHost {
-    fn self_claim_supported(&self) -> bool {
-        true
-    }
-
-    fn own_pid(&self) -> i32 {
-        0
-    }
-
-    fn process(&self, pid: i32) -> ProcessRead {
-        match &self.facts {
-            Some(facts) if pid == HOST_PID => ProcessRead::Found(facts.clone()),
-            _ => ProcessRead::Gone,
-        }
-    }
-
-    fn boot_session(&self) -> Option<String> {
-        Some(BOOT.to_owned())
-    }
-
-    fn terminal_device(&self, path: &str) -> Option<u64> {
-        match path {
-            "/dev/ttys888" => Some(PANE_DEVICE),
-            "/dev/ttys889" => Some(OTHER_PANE_DEVICE),
-            _ => None,
-        }
-    }
+fn one_host(facts: Option<ProcessFacts>) -> StubProcesses {
+    StubProcesses::host(
+        HOST_PID,
+        facts,
+        BOOT,
+        vec![
+            ("/dev/ttys888", PANE_DEVICE),
+            ("/dev/ttys889", OTHER_PANE_DEVICE),
+        ],
+    )
 }
 
 /// Records `pid` as the host of `provider`'s binding of `session`, as a prompt
 /// hook that proved it would.
 fn record_host(setup: &Setup, provider: &str, session: &str, pid: i32) {
-    let address = setup.address();
-    let launch = &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
+    let launch = setup.launch_id();
+    let record = binding_record(
+        "host",
+        &setup.address(),
+        launch,
+        &binding_id(provider, session, launch),
+        json!({
+            "owner_pid": pid.to_string(), "owner_started_sec": "1700000000",
+            "owner_started_usec": HOST_STARTED_USEC.to_string(),
+            "owner_boot_session_id": BOOT, "tty_path": "/dev/ttys888",
+            "tty_fingerprint": "f".repeat(64), "source_event": "UserPromptSubmit",
+            "written_at_unix_ns": mono(1_000_000_000)
+        }),
+    );
     atomic_replace(
         &setup.binding_dir_for(provider, session).join("host.json"),
-        &json!({
-            "kind":"host","schema":3,"address":address,"launch_id":launch,
-            "binding_id":binding_id(provider, session, launch),
-            "owner_pid":pid.to_string(),"owner_started_sec":"1700000000",
-            "owner_started_usec":HOST_STARTED_USEC.to_string(),
-            "owner_boot_session_id":BOOT,"tty_path":"/dev/ttys888",
-            "tty_fingerprint":"f".repeat(64),"source_event":"UserPromptSubmit",
-            "written_at_unix_ns":"00000000001000000000"
-        }),
+        &record,
     )
     .expect("host record");
 }
@@ -421,20 +226,25 @@ fn status_file(name: &str) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/claude_status")
         .join(format!("{name}.json"));
-    let mut file = read_json(&path);
-    file["sessionId"] = json!("session-a");
-    file["pid"] = json!(HOST_PID);
-    file
+    merge_json(
+        read_json(&path),
+        json!({"sessionId": "session-a", "pid": HOST_PID}),
+    )
 }
 
 fn write_status(directory: &Path, file: &Value) {
-    let sessions = directory.join("sessions");
-    fs::create_dir_all(&sessions).expect("sessions directory");
-    fs::write(
-        sessions.join(format!("{HOST_PID}.json")),
-        serde_json::to_vec(file).expect("status JSON"),
-    )
-    .expect("status file");
+    write_json(
+        &directory.join("sessions").join(format!("{HOST_PID}.json")),
+        file,
+    );
+}
+
+#[track_caller]
+fn assert_scope_includes(result: &Value, probe: &str) {
+    assert!(
+        result["scope"].as_array().unwrap().contains(&json!(probe)),
+        "{probe} missing from scope: {result}"
+    );
 }
 
 /// Esc reaches the tab only through the status file of a running Claude Code
@@ -443,90 +253,43 @@ fn write_status(directory: &Path, file: &Value) {
 #[test]
 fn doctor_reports_whether_running_claude_sessions_status_files_are_understood() {
     let setup = Setup::bound();
-    let doctor = |running: bool| {
-        setup.doctor_with(
-            &setup.env,
-            &setup.processes,
-            &OneHost {
-                facts: running.then(host_facts),
-            },
-        )
+    let check = |running: bool, expected: &str| {
+        let (result, diagnostics) =
+            setup.doctor_with_inspector(&one_host(running.then(host_facts)));
+        assert_probe(&result, "claude_status", expected);
+        (result, diagnostics)
     };
-    let mismatches = |diagnostics: &[wezterm_attention::protocol::Diagnostic]| {
-        diagnostics
-            .iter()
-            .filter(|d| d.code == DiagnosticCode::IntegrationVersionMismatch)
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let (result, _) = doctor(true);
-    assert_eq!(
-        probe_status(&result, "claude_status"),
-        "unobserved",
-        "no host is recorded: {result}"
-    );
-    assert!(
-        result["scope"]
-            .as_array()
-            .expect("scope")
-            .contains(&json!("claude_status")),
-        "{result}"
-    );
-    record_host(&setup, "claude", "session-a", HOST_PID);
-    let (result, _) = doctor(false);
-    assert_eq!(
-        probe_status(&result, "claude_status"),
-        "unobserved",
-        "the host has exited: {result}"
-    );
+    assert_scope_includes(&check(true, "unobserved").0, "claude_status");
 
-    let (result, diagnostics) = doctor(true);
-    assert_eq!(
-        probe_status(&result, "claude_status"),
-        "finding",
-        "{result}"
-    );
-    let found = mismatches(&diagnostics);
-    assert_eq!(found.len(), 1, "{diagnostics:?}");
-    assert_eq!(found[0].context.get("reason"), Some(&json!("missing")));
+    record_host(&setup, "claude", "session-a", HOST_PID);
+    check(false, "unobserved");
+
+    let (_, diagnostics) = check(true, "finding");
+    let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::IntegrationVersionMismatch);
+    assert_eq!(found.context.get("reason"), Some(&json!("missing")));
 
     let claude = setup._scratch.0.join(".claude");
     for name in ["busy", "waiting-permission", "idle", "shell"] {
         write_status(&claude, &status_file(name));
-        let (result, diagnostics) = doctor(true);
-        assert_eq!(
-            probe_status(&result, "claude_status"),
-            "healthy",
-            "{name}: {result}"
-        );
-        assert!(
-            mismatches(&diagnostics).is_empty(),
-            "{name}: {diagnostics:?}"
+        assert_no_diagnostic(
+            &check(true, "healthy").1,
+            DiagnosticCode::IntegrationVersionMismatch,
         );
     }
 
-    let mut paused = status_file("busy");
-    paused["status"] = json!("paused");
-    write_status(&claude, &paused);
-    let (result, diagnostics) = doctor(true);
-    assert_eq!(
-        probe_status(&result, "claude_status"),
-        "finding",
-        "{result}"
+    write_status(
+        &claude,
+        &merge_json(status_file("busy"), json!({"status": "paused"})),
     );
-    let found = mismatches(&diagnostics);
-    assert_eq!(found.len(), 1, "{diagnostics:?}");
-    assert_eq!(
-        found[0].context.get("reason"),
-        Some(&json!("unknown_status"))
-    );
-    assert_eq!(
-        found[0].context.get("claude_code_version"),
-        Some(&json!("2.1.300"))
-    );
-    assert_eq!(
-        found[0].context.get("provider_session_id"),
-        Some(&json!("session-a"))
+    let (_, diagnostics) = check(true, "finding");
+    let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::IntegrationVersionMismatch);
+    assert_json_subset(
+        &json!(found.context),
+        &json!({
+            "reason": "unknown_status",
+            "claude_code_version": "2.1.300",
+            "provider_session_id": "session-a",
+        }),
     );
     assert!(
         !serde_json::to_string(&diagnostics)
@@ -535,19 +298,13 @@ fn doctor_reports_whether_running_claude_sessions_status_files_are_understood() 
         "the file's own words stay out of the report: {diagnostics:?}"
     );
 
-    let mut other = status_file("busy");
-    other["sessionId"] = json!("session-b");
-    write_status(&claude, &other);
-    let (result, diagnostics) = doctor(true);
-    assert_eq!(
-        probe_status(&result, "claude_status"),
-        "finding",
-        "{result}"
+    write_status(
+        &claude,
+        &merge_json(status_file("busy"), json!({"sessionId": "session-b"})),
     );
-    assert_eq!(
-        mismatches(&diagnostics)[0].context.get("reason"),
-        Some(&json!("other_session"))
-    );
+    let (_, diagnostics) = check(true, "finding");
+    let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::IntegrationVersionMismatch);
+    assert_eq!(found.context.get("reason"), Some(&json!("other_session")));
 }
 
 /// As of Claude Code 2.1.300 a session started with `CLAUDE_CONFIG_DIR` keeps
@@ -557,27 +314,23 @@ fn doctor_reads_a_claude_session_s_file_in_its_configuration_directory() {
     let setup = Setup::new();
     setup.claim();
     let config = setup._scratch.0.join("claude-config");
-    let event = parse_provider_event(
-        "claude",
-        "SessionStart",
-        &json!({"session_id":"session-a","cwd":"/tmp/project",
-                "hook_event_name":"SessionStart","source":"startup"}),
-        &BTreeMap::from([("CLAUDE_CONFIG_DIR".to_owned(), config.display().to_string())]),
-    );
-    apply_provider_event(&event, &setup.env, "00000000000000000200", &setup.ports()).expect("bind");
+    setup
+        .apply_event_in(
+            &setup.env,
+            "claude",
+            "SessionStart",
+            &json!({"session_id": "session-a", "cwd": "/tmp/project",
+                    "hook_event_name": "SessionStart", "source": "startup"}),
+            &BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), config.display().to_string())]),
+            200,
+        )
+        .expect("bind");
     record_host(&setup, "claude", "session-a", HOST_PID);
     write_status(&config, &status_file("idle"));
-    let (result, _) = setup.doctor_with(
-        &setup.env,
-        &setup.processes,
-        &OneHost {
-            facts: Some(host_facts()),
-        },
-    );
-    assert_eq!(
-        probe_status(&result, "claude_status"),
+    assert_probe(
+        &setup.doctor_with_inspector(&one_host(Some(host_facts()))).0,
+        "claude_status",
         "healthy",
-        "{result}"
     );
 }
 
@@ -591,158 +344,79 @@ fn doctor_names_a_running_claude_session_in_a_pane_with_no_current_binding() {
     let setup = Setup::bound();
     let claude = setup._scratch.0.join(".claude");
     let settings = claude.join("settings.json");
-    let calling = r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"WEZTERM_ATTENTION_HOST_PID=$PPID exec attention hooks event claude SessionStart"}]}]}}"#;
-    fs::create_dir_all(&claude).expect("configuration directory");
-    fs::write(&settings, calling).expect("settings");
-    let doctor = |facts: ProcessFacts| {
-        let (result, diagnostics) = setup.doctor_with(
-            &setup.env,
-            &setup.processes,
-            &OneHost { facts: Some(facts) },
-        );
-        let refused: Vec<_> = diagnostics
-            .into_iter()
-            .filter(|d| d.code == DiagnosticCode::ClaimStale)
-            .collect();
-        (probe_status(&result, "claude_sessions"), result, refused)
-    };
-    let unobserved = |label: &str, facts: ProcessFacts| {
-        let (status, result, refused) = doctor(facts);
-        assert_eq!(status, "unobserved", "{label}: {result}");
-        assert!(refused.is_empty(), "{label}: {refused:?}");
-    };
-    unobserved("no status file", host_facts());
-    let (_, result, _) = doctor(host_facts());
-    assert!(
-        result["scope"]
-            .as_array()
-            .expect("scope")
-            .contains(&json!("claude_sessions")),
-        "{result}"
+    write_bytes(
+        &settings,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"WEZTERM_ATTENTION_HOST_PID=$PPID exec attention hooks event claude SessionStart"}]}]}}"#,
     );
+    let check = |facts: ProcessFacts, expected: &str| {
+        let (result, diagnostics) = setup.doctor_with_inspector(&one_host(Some(facts)));
+        assert_probe(&result, "claude_sessions", expected);
+        (result, diagnostics)
+    };
+    let unobserved = |facts: ProcessFacts| {
+        assert_no_diagnostic(&check(facts, "unobserved").1, DiagnosticCode::ClaimStale);
+    };
+
+    let (result, diagnostics) = check(host_facts(), "unobserved");
+    assert_no_diagnostic(&diagnostics, DiagnosticCode::ClaimStale);
+    assert_scope_includes(&result, "claude_sessions");
 
     write_status(&claude, &status_file("idle"));
-    let (status, result, refused) = doctor(host_facts());
-    assert_eq!(status, "healthy", "session-a is bound in pane 42: {result}");
-    assert!(refused.is_empty(), "{refused:?}");
+    assert_no_diagnostic(
+        &check(host_facts(), "healthy").1,
+        DiagnosticCode::ClaimStale,
+    );
+
     // Resumed in another pane, whose start was refused.
     setup.panes.set(vec![
         pane_row("42", "/dev/ttys888"),
         pane_row("43", "/dev/ttys889"),
     ]);
-    let (status, result, refused) = doctor(ProcessFacts {
-        terminal: ControllingTerminal::Device(OTHER_PANE_DEVICE),
-        ..host_facts()
-    });
-    assert_eq!(status, "finding", "session-a in pane 43: {result}");
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    assert_eq!(refused[0].context.get("pane_id"), Some(&json!("43")));
-
-    let mut unbound = status_file("idle");
-    unbound["sessionId"] = json!("session-b");
-    write_status(&claude, &unbound);
-    let (status, result, refused) = doctor(host_facts());
-    assert_eq!(status, "finding", "{result}");
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    assert_eq!(
-        refused[0].context.get("provider_session_id"),
-        Some(&json!("session-b"))
+    let facts_with = |edit: fn(&mut ProcessFacts)| {
+        let mut f = host_facts();
+        edit(&mut f);
+        f
+    };
+    let (_, diagnostics) = check(
+        facts_with(|f| f.terminal = ControllingTerminal::Device(OTHER_PANE_DEVICE)),
+        "finding",
     );
-    assert_eq!(refused[0].context.get("pane_id"), Some(&json!("42")));
+    let refused = assert_single_diagnostic(&diagnostics, DiagnosticCode::ClaimStale);
+    assert_eq!(refused.context.get("pane_id"), Some(&json!("43")));
 
-    let cases = [
-        (
-            "a process started after the file was written",
-            ProcessFacts {
-                start: ProcessStart {
-                    seconds: 1_800_000_000,
-                    microseconds: HOST_STARTED_USEC,
-                },
-                ..host_facts()
-            },
-        ),
-        (
-            "a process that exited and is not yet reaped",
-            ProcessFacts {
-                zombie: true,
-                ..host_facts()
-            },
-        ),
-        (
-            "a process on a terminal no listed pane has",
-            ProcessFacts {
-                terminal: ControllingTerminal::Device(OTHER_PANE_DEVICE + 1),
-                ..host_facts()
-            },
-        ),
-        (
-            "a process with no terminal",
-            ProcessFacts {
-                terminal: ControllingTerminal::Absent,
-                ..host_facts()
-            },
-        ),
-    ];
-    for (label, facts) in cases {
-        unobserved(label, facts);
+    let unbound = merge_json(status_file("idle"), json!({"sessionId": "session-b"}));
+    write_status(&claude, &unbound);
+    let (_, diagnostics) = check(host_facts(), "finding");
+    let refused = assert_single_diagnostic(&diagnostics, DiagnosticCode::ClaimStale);
+    assert_json_subset(
+        &json!(refused.context),
+        &json!({"provider_session_id": "session-b", "pane_id": "42"}),
+    );
+
+    for edit in [
+        (|f: &mut ProcessFacts| f.start.seconds = 1_800_000_000) as fn(&mut ProcessFacts),
+        |f| f.zombie = true,
+        |f| f.terminal = ControllingTerminal::Device(OTHER_PANE_DEVICE + 1),
+        |f| f.terminal = ControllingTerminal::Absent,
+    ] {
+        unobserved(facts_with(edit));
     }
-    let mut printed = unbound.clone();
-    printed["kind"] = json!("print");
-    write_status(&claude, &printed);
-    unobserved("a session that is not interactive", host_facts());
+    write_status(
+        &claude,
+        &merge_json(unbound.clone(), json!({"kind": "print"})),
+    );
+    unobserved(host_facts());
 
     write_status(&claude, &unbound);
     fs::write(&settings, "{}").expect("settings");
-    unobserved("settings that do not call Attention", host_facts());
+    unobserved(host_facts());
     fs::remove_file(&settings).expect("settings removed");
-    unobserved("no settings", host_facts());
-}
-
-/// A process table where only the Codex process at `pid` runs, while
-/// `running`, as the host [`host_facts`] describes. Its open files are the
-/// kernel's list for `files_of`, and cannot be listed without one.
-#[cfg(target_os = "macos")]
-struct CodexHost {
-    pid: i32,
-    running: bool,
-    files_of: Option<i32>,
-}
-
-#[cfg(target_os = "macos")]
-impl ProcessInspector for CodexHost {
-    fn self_claim_supported(&self) -> bool {
-        true
-    }
-
-    fn own_pid(&self) -> i32 {
-        0
-    }
-
-    fn process(&self, pid: i32) -> ProcessRead {
-        if self.running && pid == self.pid {
-            ProcessRead::Found(host_facts())
-        } else {
-            ProcessRead::Gone
-        }
-    }
-
-    fn boot_session(&self) -> Option<String> {
-        Some(BOOT.to_owned())
-    }
-
-    fn terminal_device(&self, _path: &str) -> Option<u64> {
-        Some(PANE_DEVICE)
-    }
-
-    fn open_files(&self, _pid: i32) -> Option<Vec<wezterm_attention::wezterm::OpenFile>> {
-        wezterm_attention::wezterm::SystemProcessInspector.open_files(self.files_of?)
-    }
+    unobserved(host_facts());
 }
 
 /// A child process that holds files open for append until dropped.
 #[cfg(target_os = "macos")]
 struct Holder(std::process::Child);
-
 #[cfg(target_os = "macos")]
 impl Drop for Holder {
     fn drop(&mut self) {
@@ -768,17 +442,20 @@ fn doctor_reports_a_codex_session_writing_a_rollout_replaced_at_its_path() {
         .0
         .join(format!("rollout-2026-10-28T00-00-00-{session}.jsonl"));
     fs::write(&rollout, "{\"type\":\"session_meta\"}\n").expect("rollout");
-    let event = parse_provider_event(
-        "codex",
-        "SessionStart",
-        &json!({"session_id":session,"transcript_path":rollout.display().to_string(),
-                "cwd":"/tmp/project","hook_event_name":"SessionStart","source":"startup",
-                "model":"model-a"}),
-        &BTreeMap::new(),
-    );
-    apply_provider_event(&event, &setup.env, "00000000000000000200", &setup.ports()).expect("bind");
+    setup
+        .apply_event_in(
+            &setup.env,
+            "codex",
+            "SessionStart",
+            &json!({"session_id": session, "transcript_path": rollout.display().to_string(),
+                    "cwd": "/tmp/project", "hook_event_name": "SessionStart", "source": "startup",
+                    "model": "model-a"}),
+            &BTreeMap::new(),
+            200,
+        )
+        .expect("bind");
     // A second file it holds is not the rollout, whatever its inode.
-    let mut child = std::process::Command::new("/bin/sh")
+    let mut child = Command::new("/bin/sh")
         .args([
             "-c",
             "exec 3>>\"$0\" 4>>\"$1\" && echo held && exec sleep 60",
@@ -789,91 +466,47 @@ fn doctor_reports_a_codex_session_writing_a_rollout_replaced_at_its_path() {
         .spawn()
         .expect("holder");
     let mut held = String::new();
-    std::io::BufReader::new(child.stdout.take().expect("stdout"))
+    std::io::BufReader::new(child.stdout.take().unwrap())
         .read_line(&mut held)
-        .expect("holder ready");
+        .unwrap();
     let holder = Holder(child);
     let pid = i32::try_from(holder.0.id()).expect("pid");
-    let doctor = |running: bool, files_of: Option<i32>| {
-        setup.doctor_with(
-            &setup.env,
-            &setup.processes,
-            &CodexHost {
-                pid,
-                running,
-                files_of,
-            },
+    let check = |running: bool, files_of: Option<i32>, expected: &str| {
+        let host = StubProcesses::host(
+            pid,
+            running.then(host_facts),
+            BOOT,
+            vec![("/dev/ttys888", PANE_DEVICE)],
         )
-    };
-    let replaced = |diagnostics: &[wezterm_attention::protocol::Diagnostic]| {
-        diagnostics
-            .iter()
-            .filter(|d| d.code == DiagnosticCode::TranscriptReplaced)
-            .cloned()
-            .collect::<Vec<_>>()
+        .with_open_files(files_of);
+        let (result, diagnostics) = setup.doctor_with_inspector(&host);
+        assert_probe(&result, "codex_rollout", expected);
+        (result, diagnostics)
     };
 
-    let (result, _) = doctor(true, Some(pid));
-    assert_eq!(
-        probe_status(&result, "codex_rollout"),
-        "unobserved",
-        "no host is recorded: {result}"
-    );
-    assert!(
-        result["scope"]
-            .as_array()
-            .expect("scope")
-            .contains(&json!("codex_rollout")),
-        "{result}"
-    );
+    assert_scope_includes(&check(true, Some(pid), "unobserved").0, "codex_rollout");
     record_host(&setup, "codex", session, pid);
-    let (result, diagnostics) = doctor(true, Some(pid));
-    assert_eq!(
-        probe_status(&result, "codex_rollout"),
-        "healthy",
-        "{result}"
+    assert_no_diagnostic(
+        &check(true, Some(pid), "healthy").1,
+        DiagnosticCode::TranscriptReplaced,
     );
-    assert!(replaced(&diagnostics).is_empty(), "{diagnostics:?}");
-    let own = i32::try_from(std::process::id()).expect("pid");
-    let (result, _) = doctor(true, Some(own));
-    assert_eq!(
-        probe_status(&result, "codex_rollout"),
+    check(
+        true,
+        Some(i32::try_from(std::process::id()).unwrap()),
         "unobserved",
-        "a host that holds nothing under the path: {result}"
     );
-    let (result, _) = doctor(true, None);
-    assert_eq!(
-        probe_status(&result, "codex_rollout"),
-        "unavailable",
-        "{result}"
-    );
+    check(true, None, "unavailable");
 
     let copy = rollout.with_extension("copy");
     fs::copy(&rollout, &copy).expect("copy");
     fs::rename(&copy, &rollout).expect("rename over the rollout");
-    let (result, diagnostics) = doctor(true, Some(pid));
-    assert_eq!(
-        probe_status(&result, "codex_rollout"),
-        "finding",
-        "{result}"
+    let (_, diagnostics) = check(true, Some(pid), "finding");
+    let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::TranscriptReplaced);
+    assert_json_subset(
+        &json!(found.context),
+        &json!({"provider_session_id": session, "pane_id": setup.address().pane_id}),
     );
-    let found = replaced(&diagnostics);
-    assert_eq!(found.len(), 1, "{diagnostics:?}");
-    assert_eq!(
-        found[0].context.get("provider_session_id"),
-        Some(&json!(session))
-    );
-    let address = setup.address();
-    assert_eq!(
-        found[0].context.get("pane_id"),
-        Some(&json!(address.pane_id))
-    );
-    let (result, _) = doctor(false, Some(pid));
-    assert_eq!(
-        probe_status(&result, "codex_rollout"),
-        "unobserved",
-        "the host has exited: {result}"
-    );
+    check(false, Some(pid), "unobserved");
 }
 
 /// Doctor names the checks `checks.json` registers, since no hook line shows
@@ -882,33 +515,25 @@ fn doctor_reports_a_codex_session_writing_a_rollout_replaced_at_its_path() {
 fn doctor_lists_the_checks_registered_in_checks_json() {
     let setup = Setup::new();
     let (result, _) = setup.doctor();
-    assert_eq!(probe_status(&result, "checks"), "unobserved");
+    assert_probe(&result, "checks", "unobserved");
     assert_eq!(result["checks"], json!([]));
 
     let root = setup.root();
-    fs::create_dir_all(&root).expect("state root");
     let path = root.join("checks.json");
-    let entry = json!({"provider":"codex", "event":"PreToolUse", "kind":"quiet",
-        "name":"wezpup", "time_ms":300, "executable":"/opt/wezpup/consume"});
-    fs::write(&path, json!({"schema":1, "checks":[entry]}).to_string()).expect("write");
+    let entry = json!({
+        "provider": "codex", "event": "PreToolUse", "kind": "quiet",
+        "name": "wezpup", "time_ms": 300, "executable": "/opt/wezpup/consume"
+    });
+    write_json(&path, &json!({"schema": 1, "checks": [entry]}));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("mode");
     let (result, diagnostics) = setup.doctor();
-    assert_eq!(probe_status(&result, "checks"), "healthy");
+    assert_probe(&result, "checks", "healthy");
     assert_eq!(result["checks"], json!([entry]));
-    assert!(
-        !diagnostics
-            .iter()
-            .any(|item| item.context.get("path") == Some(&json!("checks.json"))),
-        "{diagnostics:?}"
-    );
+    assert_no_path_diagnostic(&diagnostics, &root, &path);
 
     fs::write(&path, "{").expect("write");
     let (result, diagnostics) = setup.doctor();
-    assert_eq!(probe_status(&result, "checks"), "finding");
+    assert_probe(&result, "checks", "finding");
     assert_eq!(result["checks"], json!([]));
-    let finding = diagnostics
-        .iter()
-        .find(|item| item.context.get("path") == Some(&json!("checks.json")))
-        .expect("a checks.json diagnostic");
-    assert_eq!(finding.code, DiagnosticCode::RecordInvalid);
+    assert_diagnostic_at(&diagnostics, DiagnosticCode::RecordInvalid, &root, &path);
 }

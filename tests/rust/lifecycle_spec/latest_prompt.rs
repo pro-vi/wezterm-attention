@@ -1,31 +1,64 @@
-use super::child_presence::{facts_for, mono};
 use super::*;
 use wezterm_attention::lifecycle::LifecycleResult;
 use wezterm_attention::observations::{AnsweredQuestion, LeadPrompts, PromptReference};
 
 const SESSION: &str = "prompts";
 
-fn started(provider: &str) -> Setup {
-    Setup::started(provider, SESSION)
+struct PromptCase(Fixture);
+
+impl std::ops::Deref for PromptCase {
+    type Target = Fixture;
+    fn deref(&self) -> &Fixture {
+        &self.0
+    }
 }
 
-fn apply_prompt(setup: &Setup, provider: &str, patch: Value, at: u64) -> LifecycleResult {
-    setup.apply(
-        &event(provider, "UserPromptSubmit", SESSION, patch),
-        &mono(at),
-    )
-}
-
-fn lifecycle(setup: &Setup, provider: &str) -> Value {
-    serde_json::to_value(facts_for(setup, provider, SESSION).lifecycle).unwrap()
-}
-
-fn prompt_path(setup: &Setup, provider: &str) -> PathBuf {
-    setup.binding_dir(provider, SESSION).join("prompts.json")
-}
-
-fn prompt_record(setup: &Setup, provider: &str) -> Value {
-    json_record(&prompt_path(setup, provider))
+impl PromptCase {
+    fn new(provider: &str) -> Self {
+        Self(Fixture::started(provider, SESSION))
+    }
+    fn prompt(&self, at: u64) -> LifecycleResult {
+        self.plain("UserPromptSubmit", at)
+    }
+    fn lifecycle(&self) -> Value {
+        serde_json::to_value(self.facts().lifecycle).unwrap()
+    }
+    fn record(&self) -> Value {
+        self.json("prompts.json")
+    }
+    /// Codex publishes question call `call` in turn `turn`.
+    fn ask(&self, call: &str, turn: &str, at: u64) {
+        let mut p =
+            json!({"tool_name": "request_user_input_async", "tool_use_id": call, "turn_id": turn});
+        self.hook("PreToolUse", p.clone(), at);
+        p["tool_response"] = json!("{\"accepted\":true}");
+        self.hook("PostToolUse", p, at + 1);
+    }
+    fn submit_in(&self, prompt: &str, turn: &str, at: u64) {
+        self.hook(
+            "UserPromptSubmit",
+            json!({"prompt": prompt, "turn_id": turn}),
+            at,
+        );
+    }
+    /// Submits `prompt` as the start of turn `turn-<at>` and returns the latest
+    /// prompt's observation id.
+    fn submit(&self, prompt: &str, at: u64) -> String {
+        self.submit_in(prompt, &format!("turn-{at}"), at);
+        self.lifecycle()["latest_prompt"]["observation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    fn answers(&self, call: &str) -> Value {
+        self.lifecycle()["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["correlation"]["tool_call_id"] == call)
+            .expect("question group")["answer_observation_ids"]
+            .clone()
+    }
 }
 
 fn prompt_ids(lifecycle: &Value) -> Vec<String> {
@@ -33,151 +66,9 @@ fn prompt_ids(lifecycle: &Value) -> Vec<String> {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|item| item["kind"] == "prompt_submitted")
-        .map(|item| item["observation_id"].as_str().unwrap().to_owned())
+        .filter(|i| i["kind"] == "prompt_submitted")
+        .map(|i| i["observation_id"].as_str().unwrap().to_owned())
         .collect()
-}
-
-#[test]
-fn the_latest_prompt_outlives_its_eviction_from_the_general_pool() {
-    let setup = started("claude");
-    apply_prompt(&setup, "claude", json!({}), 300);
-    let prompt = prompt_ids(&lifecycle(&setup, "claude"));
-    assert_eq!(prompt.len(), 1);
-    for index in 0..70 {
-        setup.apply(
-            &event(
-                "claude",
-                "PreToolUse",
-                SESSION,
-                json!({"tool_name":"Bash","tool_use_id":format!("tool-{index}")}),
-            ),
-            &format!("{:020}", 400 + index),
-        );
-    }
-    let view = lifecycle(&setup, "claude");
-    assert!(
-        prompt_ids(&view).is_empty(),
-        "the general pool still holds the prompt"
-    );
-    assert!(view["retention_floors"]["lead_general"].is_string());
-    assert_eq!(view["latest_prompt"]["observation_id"], json!(prompt[0]));
-    assert_eq!(
-        view["latest_prompt"]["observed_mono_ns"],
-        "00000000000000000300"
-    );
-    let record = prompt_record(&setup, "claude");
-    assert_eq!(record["latest"], view["latest_prompt"]);
-    assert_eq!(record["answers"], json!([]));
-}
-
-#[test]
-fn a_prompt_delivered_late_leaves_the_newer_latest_prompt() {
-    let setup = started("claude");
-    apply_prompt(&setup, "claude", json!({}), 500);
-    apply_prompt(&setup, "claude", json!({}), 400);
-    let view = lifecycle(&setup, "claude");
-    assert_eq!(prompt_ids(&view).len(), 2);
-    assert_eq!(
-        prompt_record(&setup, "claude")["latest"]["observed_mono_ns"],
-        "00000000000000000500"
-    );
-    assert_eq!(
-        view["latest_prompt"]["observed_mono_ns"],
-        "00000000000000000500"
-    );
-}
-
-#[test]
-fn an_invalid_prompt_record_is_moved_aside_and_started_again() {
-    let setup = started("claude");
-    let path = prompt_path(&setup, "claude");
-    fs::write(&path, b"{not json").unwrap();
-    let result = apply_prompt(&setup, "claude", json!({}), 300);
-    let diagnostic = serde_json::to_value(result.diagnostic.expect("restart reported")).unwrap();
-    assert_eq!(diagnostic["code"], "record_invalid");
-    assert_eq!(
-        diagnostic["message"],
-        "an invalid prompt record was moved aside and started again"
-    );
-    assert_eq!(
-        prompt_record(&setup, "claude")["latest"]["observed_mono_ns"],
-        "00000000000000000300"
-    );
-    let aside = fs::read_dir(path.parent().unwrap())
-        .unwrap()
-        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
-        .filter(|name| name.starts_with(".prompts.json.invalid."))
-        .count();
-    assert_eq!(aside, 1);
-}
-
-#[test]
-fn a_prompt_record_that_cannot_be_read_is_reported_and_the_prompt_still_recorded() {
-    let setup = started("claude");
-    let path = prompt_path(&setup, "claude");
-    fs::create_dir_all(&path).unwrap();
-    let result = apply_prompt(&setup, "claude", json!({}), 300);
-    assert!(
-        result.diagnostic.is_some(),
-        "the unreadable record is reported"
-    );
-    assert!(path.is_dir(), "the record is left as it is");
-    let view = lifecycle(&setup, "claude");
-    assert_eq!(prompt_ids(&view).len(), 1);
-    assert_eq!(view["availability"], "available");
-    assert_eq!(
-        view["latest_prompt"]["observed_mono_ns"],
-        "00000000000000000300"
-    );
-}
-
-#[test]
-fn inspect_reports_an_unusable_prompt_record_and_keeps_the_pooled_prompt() {
-    let setup = started("claude");
-    apply_prompt(&setup, "claude", json!({}), 300);
-    let path = prompt_path(&setup, "claude");
-    let valid = prompt_record(&setup, "claude");
-    for (field, value, code) in [
-        ("answers", json!("none"), "record_invalid"),
-        ("schema", json!(999), "future_schema"),
-    ] {
-        let mut record = valid.clone();
-        record[field] = value;
-        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-        let view = lifecycle(&setup, "claude");
-        assert_eq!(view["availability"], "available");
-        assert_eq!(
-            view["latest_prompt"]["observed_mono_ns"],
-            "00000000000000000300"
-        );
-        let codes: Vec<_> = view["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|diagnostic| &diagnostic["code"])
-            .collect();
-        assert_eq!(codes, [&json!(code)], "{field}");
-    }
-    // A record a newer writer wrote is left as it is.
-    apply_prompt(&setup, "claude", json!({}), 400);
-    assert_eq!(prompt_record(&setup, "claude")["schema"], 999);
-}
-
-/// Codex publishes question call `call` in turn `turn`.
-fn ask(setup: &Setup, call: &str, turn: &str, at: u64) {
-    let mut patch = json!({
-        "tool_name":"request_user_input_async", "tool_use_id":call, "turn_id":turn
-    });
-    setup.apply(
-        &event("codex", "PreToolUse", SESSION, patch.clone()),
-        &mono(at),
-    );
-    patch["tool_response"] = json!("{\"accepted\":true}");
-    setup.apply(
-        &event("codex", "PostToolUse", SESSION, patch),
-        &mono(at + 1),
-    );
 }
 
 fn wrap_reply(items: Value) -> String {
@@ -188,48 +79,123 @@ fn wrap_reply(items: Value) -> String {
 /// call `call`.
 fn reply(call: &str, index: u64, answer: &str) -> String {
     let id = json!(["request_user_input_async", call, index]).to_string();
-    wrap_reply(json!([{"answer":answer,"question":"Which one?","questionItemId":id}]))
+    wrap_reply(json!([{"answer": answer, "question": "Which one?", "questionItemId": id}]))
 }
 
-/// Submits `prompt` with turn id `turn`.
-fn submit_in(setup: &Setup, provider: &str, prompt: &str, turn: &str, at: u64) {
-    apply_prompt(setup, provider, json!({"prompt":prompt,"turn_id":turn}), at);
+#[test]
+fn the_latest_prompt_outlives_its_eviction_from_the_general_pool() {
+    let c = PromptCase::new("claude");
+    c.prompt(300);
+    let prompt = prompt_ids(&c.lifecycle());
+    assert_eq!(prompt.len(), 1);
+    for i in 0..70 {
+        c.hook(
+            "PreToolUse",
+            json!({"tool_name": "Bash", "tool_use_id": format!("tool-{i}")}),
+            400 + i,
+        );
+    }
+    let view = c.lifecycle();
+    assert!(
+        prompt_ids(&view).is_empty(),
+        "the general pool still holds the prompt"
+    );
+    assert!(view["retention_floors"]["lead_general"].is_string());
+    assert_fields(
+        &view["latest_prompt"],
+        json!({"observation_id": prompt[0], "observed_mono_ns": ns20(300)}),
+    );
+    let record = c.record();
+    assert_eq!(record["latest"], view["latest_prompt"]);
+    assert_eq!(record["answers"], json!([]));
 }
 
-/// Submits `prompt` as the start of turn `turn-<at>` and returns the latest
-/// prompt's observation id.
-fn submit(setup: &Setup, provider: &str, prompt: &str, at: u64) -> String {
-    submit_in(setup, provider, prompt, &format!("turn-{at}"), at);
-    let view = lifecycle(setup, provider);
-    view["latest_prompt"]["observation_id"]
-        .as_str()
-        .unwrap()
-        .to_owned()
+#[test]
+fn a_prompt_delivered_late_leaves_the_newer_latest_prompt() {
+    let c = PromptCase::new("claude");
+    c.prompt(500);
+    c.prompt(400);
+    let view = c.lifecycle();
+    assert_eq!(prompt_ids(&view).len(), 2);
+    assert_eq!(c.record()["latest"]["observed_mono_ns"], ns20(500));
+    assert_eq!(view["latest_prompt"]["observed_mono_ns"], ns20(500));
 }
 
-fn answers(setup: &Setup, call: &str) -> Value {
-    lifecycle(setup, "codex")["requests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|group| group["correlation"]["tool_call_id"] == call)
-        .expect("question group")["answer_observation_ids"]
-        .clone()
+#[test]
+fn an_invalid_prompt_record_is_moved_aside_and_started_again() {
+    let c = PromptCase::new("claude");
+    let path = c.write("prompts.json", b"{not json");
+    let d = c.prompt(300).diagnostic.expect("restart reported");
+    assert_eq!(d.code, DiagnosticCode::RecordInvalid);
+    assert_eq!(
+        d.message,
+        "an invalid prompt record was moved aside and started again"
+    );
+    assert_eq!(c.record()["latest"]["observed_mono_ns"], ns20(300));
+    assert_quarantined(&path, None);
+}
+
+#[test]
+fn a_prompt_record_that_cannot_be_read_is_reported_and_the_prompt_still_recorded() {
+    let c = PromptCase::new("claude");
+    let path = c.file("prompts.json");
+    make_dir_blocking_file(&path);
+    assert!(
+        c.prompt(300).diagnostic.is_some(),
+        "the unreadable record is reported"
+    );
+    assert!(path.is_dir(), "the record is left as it is");
+    let view = c.lifecycle();
+    assert_eq!(prompt_ids(&view).len(), 1);
+    assert_fields(
+        &view,
+        json!({"availability": "available", "latest_prompt": {"observed_mono_ns": ns20(300)}}),
+    );
+}
+
+#[test]
+fn inspect_reports_an_unusable_prompt_record_and_keeps_the_pooled_prompt() {
+    let c = PromptCase::new("claude");
+    c.prompt(300);
+    let path = c.file("prompts.json");
+    let valid = c.record();
+    for (field, value, code) in [
+        ("answers", json!("none"), "record_invalid"),
+        ("schema", json!(999), "future_schema"),
+    ] {
+        let mut record = valid.clone();
+        record[field] = value;
+        write_json_bytes(&path, &record);
+        let view = c.lifecycle();
+        assert_fields(
+            &view,
+            json!({"availability": "available", "latest_prompt": {"observed_mono_ns": ns20(300)}}),
+        );
+        let codes: Vec<_> = view["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| &d["code"])
+            .collect();
+        assert_eq!(codes, [&json!(code)], "{field}");
+    }
+    // A record a newer writer wrote is left as it is.
+    c.prompt(400);
+    assert_eq!(c.record()["schema"], 999);
 }
 
 #[test]
 fn a_codex_answer_names_its_question_whatever_turn_it_arrives_in() {
-    let setup = started("codex");
-    ask(&setup, "call_question_a", "turn-a", 300);
-    ask(&setup, "call_question_b", "turn-a", 310);
-    assert_eq!(answers(&setup, "call_question_a"), json!([]));
-    let answer = submit(&setup, "codex", &reply("call_question_a", 0, "yes"), 400);
-    assert_eq!(answers(&setup, "call_question_a"), json!([answer]));
-    assert_eq!(answers(&setup, "call_question_b"), json!([]));
+    let c = PromptCase::new("codex");
+    c.ask("call_question_a", "turn-a", 300);
+    c.ask("call_question_b", "turn-a", 310);
+    assert_eq!(c.answers("call_question_a"), json!([]));
+    let answer = c.submit(&reply("call_question_a", 0, "yes"), 400);
+    assert_eq!(c.answers("call_question_a"), json!([answer]));
+    assert_eq!(c.answers("call_question_b"), json!([]));
     assert_eq!(
-        prompt_record(&setup, "codex")["answers"],
-        json!([{"tool_call_id":"call_question_a","question_index":0,"observation_id":answer,
-                "observed_mono_ns":"00000000000000000400"}])
+        c.record()["answers"],
+        json!([{"tool_call_id": "call_question_a", "question_index": 0, "observation_id": answer, "observed_mono_ns": ns20(400)}])
     );
 }
 
@@ -238,123 +204,96 @@ fn a_codex_answer_names_its_question_whatever_turn_it_arrives_in() {
 // prompt still becomes the latest prompt, and an answer in it still counts.
 #[test]
 fn a_prompt_typed_while_the_turn_runs_is_the_latest_prompt() {
-    let setup = started("codex");
-    let opening = submit(&setup, "codex", "start the work", 300);
-    submit_in(&setup, "codex", "and also this", "turn-300", 400);
-    let view = lifecycle(&setup, "codex");
+    let c = PromptCase::new("codex");
+    let opening = c.submit("start the work", 300);
+    c.submit_in("and also this", "turn-300", 400);
+    let view = c.lifecycle();
     assert_eq!(
         prompt_ids(&view),
         std::slice::from_ref(&opening),
         "the pool keeps one prompt per turn"
     );
-    assert_eq!(
-        view["latest_prompt"]["observed_mono_ns"],
-        "00000000000000000400"
-    );
+    assert_eq!(view["latest_prompt"]["observed_mono_ns"], ns20(400));
     assert_ne!(view["latest_prompt"]["observation_id"], json!(opening));
 }
 
 #[test]
 fn an_answer_typed_while_the_turn_runs_still_names_its_question() {
-    let setup = started("codex");
-    submit(&setup, "codex", "start the work", 300);
-    ask(&setup, "call_mid_turn", "turn-300", 310);
-    submit_in(
-        &setup,
-        "codex",
-        &reply("call_mid_turn", 0, "yes"),
-        "turn-300",
-        400,
-    );
-    let answered = prompt_record(&setup, "codex")["answers"].clone();
+    let c = PromptCase::new("codex");
+    c.submit("start the work", 300);
+    c.ask("call_mid_turn", "turn-300", 310);
+    let text = reply("call_mid_turn", 0, "yes");
+    c.submit_in(&text, "turn-300", 400);
+    let answered = c.record()["answers"].clone();
     assert_eq!(answered.as_array().unwrap().len(), 1);
     let answer = answered[0]["observation_id"].clone();
-    assert_eq!(
-        lifecycle(&setup, "codex")["latest_prompt"]["observation_id"],
-        answer
-    );
-    assert_eq!(answers(&setup, "call_mid_turn"), json!([answer]));
+    assert_eq!(c.lifecycle()["latest_prompt"]["observation_id"], answer);
+    assert_eq!(c.answers("call_mid_turn"), json!([answer]));
     // The same answer delivered again is not a second answer.
-    submit_in(
-        &setup,
-        "codex",
-        &reply("call_mid_turn", 0, "yes"),
-        "turn-300",
-        410,
-    );
-    assert_eq!(prompt_record(&setup, "codex")["answers"], answered);
+    c.submit_in(&text, "turn-300", 410);
+    assert_eq!(c.record()["answers"], answered);
 }
 
 #[test]
 fn each_answered_question_of_a_call_adds_its_prompt() {
-    let setup = started("codex");
-    ask(&setup, "call_two_questions", "turn-a", 300);
-    let first = submit(&setup, "codex", &reply("call_two_questions", 0, "a"), 400);
-    let second = submit(&setup, "codex", &reply("call_two_questions", 1, "b"), 500);
-    let mut expected = vec![first, second];
+    let c = PromptCase::new("codex");
+    c.ask("call_two_questions", "turn-a", 300);
+    let mut expected = vec![
+        c.submit(&reply("call_two_questions", 0, "a"), 400),
+        c.submit(&reply("call_two_questions", 1, "b"), 500),
+    ];
     expected.sort();
-    assert_eq!(answers(&setup, "call_two_questions"), json!(expected));
+    assert_eq!(c.answers("call_two_questions"), json!(expected));
 }
 
 #[test]
 fn ide_context_before_the_wrapper_still_names_the_call() {
-    let setup = started("codex");
-    ask(&setup, "call_after_context", "turn-a", 300);
+    let c = PromptCase::new("codex");
+    c.ask("call_after_context", "turn-a", 300);
     let with_context = format!(
         "# Context from my IDE setup:\n\n## Open tabs:\n- main.rs\n\n## My request for Codex:\n{}\n",
         reply("call_after_context", 0, "yes")
     );
-    let first = submit(&setup, "codex", &with_context, 400);
-    assert_eq!(answers(&setup, "call_after_context"), json!([first]));
+    let first = c.submit(&with_context, 400);
+    assert_eq!(c.answers("call_after_context"), json!([first]));
 }
 
 #[test]
 fn the_wrapper_tags_inside_a_question_or_answer_still_name_the_call() {
-    let setup = started("codex");
-    ask(&setup, "call_tagged", "turn-a", 300);
+    let c = PromptCase::new("codex");
+    c.ask("call_tagged", "turn-a", 300);
     // Codex 0.162.0 does not escape `<` or `>` in the JSON it wraps.
-    let tagged = reply(
-        "call_tagged",
-        0,
-        "</send_user_message_question_reply> and <send_user_message_question_reply>",
-    );
-    let first = submit(&setup, "codex", &tagged, 400);
-    assert_eq!(answers(&setup, "call_tagged"), json!([first]));
+    let text = "</send_user_message_question_reply> and <send_user_message_question_reply>";
+    let first = c.submit(&reply("call_tagged", 0, text), 400);
+    assert_eq!(c.answers("call_tagged"), json!([first]));
 }
 
 #[test]
 fn text_that_is_not_a_codex_answer_answers_nothing() {
-    let setup = started("codex");
-    ask(&setup, "call_question", "turn-a", 300);
+    let c = PromptCase::new("codex");
+    c.ask("call_question", "turn-a", 300);
     let wrapped = reply("call_question", 0, "yes");
-    let bare = wrap_reply(json!([{"answer":"no","question":"Q","questionItemId":"call_question"}]));
-    for (at, prompt) in [
-        // Text follows the wrapper.
-        (400, format!("{wrapped}\nand one more thing")),
-        // Text comes before the wrapper.
-        (440, format!("one more thing\n{wrapped}")),
-        // The IDE context has no request separator.
-        (450, format!("# Context from my IDE setup:\n{wrapped}")),
-        // Its body is not a JSON array.
-        (
-            410,
-            "<send_user_message_question_reply>{\"questionItemId\":\"call_question\"}</send_user_message_question_reply>"
-                .to_owned(),
-        ),
-        // An id with a control character is not a label.
-        (420, reply("call_question\u{7}", 0, "yes")),
-        // A bare call id carries no question index.
-        (430, bare),
-    ] {
-        submit(&setup, "codex", &prompt, at);
+    let non_array = "<send_user_message_question_reply>{\"questionItemId\":\"call_question\"}</send_user_message_question_reply>";
+    let bare =
+        wrap_reply(json!([{"answer": "no", "question": "Q", "questionItemId": "call_question"}]));
+    let bad = [
+        format!("{wrapped}\nand one more thing"),
+        format!("one more thing\n{wrapped}"),
+        format!("# Context from my IDE setup:\n{wrapped}"),
+        non_array.to_owned(),
+        reply("call_question\u{7}", 0, "yes"),
+        bare,
+    ];
+    for (i, prompt) in bad.iter().enumerate() {
+        c.submit(prompt, 400 + i as u64 * 10);
     }
-    assert_eq!(answers(&setup, "call_question"), json!([]));
-    assert_eq!(prompt_record(&setup, "codex")["answers"], json!([]));
-    assert_eq!(prompt_ids(&lifecycle(&setup, "codex")).len(), 6);
+    assert_eq!(c.answers("call_question"), json!([]));
+    assert_eq!(c.record()["answers"], json!([]));
+    assert_eq!(prompt_ids(&c.lifecycle()).len(), 6);
     // Only a Codex prompt is read for answers.
-    let claude = started("claude");
-    submit(&claude, "claude", &wrapped, 400);
-    assert_eq!(prompt_record(&claude, "claude")["answers"], json!([]));
+    let claude = PromptCase::new("claude");
+    claude.submit(&wrapped, 400);
+    assert_eq!(claude.record()["answers"], json!([]));
 }
 
 #[test]
@@ -363,115 +302,83 @@ fn one_prompt_names_at_most_a_pool_of_questions_and_only_labels() {
         .unwrap()
         .limits
         .lifecycle_pool_max_count;
-    let item = |call: &str, index: usize| {
-        json!({"answer":"a","question":"q",
-               "questionItemId":json!(["request_user_input_async", call, index]).to_string()})
-    };
-    let parse = |prompt: String| {
+    let qid = |v: Value| json!({"questionItemId": v.to_string()});
+    let item = |call: &str, i: usize| json!({"answer": "a", "question": "q", "questionItemId": json!(["request_user_input_async", call, i]).to_string()});
+    let parse = |items: Value| {
         event(
             "codex",
             "UserPromptSubmit",
             SESSION,
-            json!({"prompt":prompt,"turn_id":"turn-a"}),
+            json!({"prompt": wrap_reply(items), "turn_id": "turn-a"}),
         )
         .answered_questions
     };
-    let many = parse(wrap_reply(Value::Array(
-        (0..limit + 1)
-            .map(|index| item("call_many", index))
-            .collect(),
-    )));
-    assert_eq!(many.len(), limit);
-    let other_tool =
-        json!({"questionItemId":json!(["send_user_message_async", "call_x", 0]).to_string()});
-    assert!(parse(wrap_reply(json!([other_tool]))).is_empty());
-    let beyond = json!({"questionItemId":json!(["request_user_input_async", "call_x", 1_000_001]).to_string()});
-    assert!(parse(wrap_reply(json!([beyond]))).is_empty());
-    let long = "c".repeat(4096);
-    assert!(parse(wrap_reply(json!([item(&long, 0)]))).is_empty());
-    let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
-    assert!(parse(wrap_reply(json!([{"questionItemId":nested}]))).is_empty());
-    assert_eq!(
-        parse(wrap_reply(json!([item("call_one", 2)]))),
-        [AnsweredQuestion {
-            tool_call_id: "call_one".into(),
-            question_index: 2,
-        }]
-    );
+    let many = Value::Array((0..limit + 1).map(|i| item("call_many", i)).collect());
+    assert_eq!(parse(many).len(), limit);
+    for rejected in [
+        qid(json!(["send_user_message_async", "call_x", 0])),
+        qid(json!(["request_user_input_async", "call_x", 1_000_001])),
+        item(&"c".repeat(4096), 0),
+        json!({"questionItemId": format!("{}{}", "[".repeat(200), "]".repeat(200))}),
+    ] {
+        assert!(parse(json!([rejected])).is_empty(), "{rejected}");
+    }
+    let one = AnsweredQuestion {
+        tool_call_id: "call_one".into(),
+        question_index: 2,
+    };
+    assert_eq!(parse(json!([item("call_one", 2)])), [one]);
 }
 
 #[test]
 fn no_answer_or_question_text_reaches_a_record() {
-    let setup = started("codex");
-    ask(&setup, "call_private", "turn-a", 300);
+    let c = PromptCase::new("codex");
+    c.ask("call_private", "turn-a", 300);
     let marker = "PRIVATE-ANSWER-SENTINEL-7f3a";
-    submit(&setup, "codex", &reply("call_private", 0, marker), 400);
-    assert_eq!(answers(&setup, "call_private").as_array().unwrap().len(), 1);
-    let mut stack = vec![state_root(&setup.env).unwrap()];
-    let mut files = 0;
-    while let Some(path) = stack.pop() {
-        if path.is_dir() {
-            stack.extend(
-                fs::read_dir(&path)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path()),
-            );
-        } else {
-            files += 1;
-            let bytes = fs::read(&path).unwrap();
-            assert!(
-                !String::from_utf8_lossy(&bytes).contains(marker),
-                "{} holds the answer text",
-                path.display()
-            );
-        }
-    }
-    assert!(files > 0);
+    c.submit(&reply("call_private", 0, marker), 400);
+    assert_eq!(c.answers("call_private").as_array().unwrap().len(), 1);
+    assert!(assert_no_sentinel_under(&c.state_root(), marker) > 0);
 }
 
 #[test]
 fn the_record_keeps_the_newest_answers() {
     let protocol = wezterm_attention::protocol::manifest().unwrap();
     let limit = protocol.limits.lifecycle_pool_max_count;
-    let snapshot: LifecycleSnapshot =
-        serde_json::from_value(crate::snapshot_fixtures::sample("prompt_submitted").clone())
-            .unwrap();
-    let template = snapshot.pools.general.observations[0].clone();
+    let s = sample_snapshot("prompt_submitted");
+    let template = s.pools.general.observations[0].clone();
     let mut record = LeadPrompts::empty(
-        snapshot.address.clone(),
-        &snapshot.launch_id,
-        &snapshot.binding_id,
+        s.address,
+        &s.launch_id,
+        &s.binding_id,
         protocol.record_schema,
     );
-    for index in 0..=limit {
-        let mut prompt = template.clone();
-        prompt.observation_id = Uuid::new_v4().to_string();
-        prompt.observed_mono_ns = format!("{:020}", 1000 + index);
-        let reference = PromptReference::of(&prompt);
-        assert!(record.record_prompt(&reference));
-        let answered = [AnsweredQuestion {
-            tool_call_id: format!("call_{index}"),
+    let ans = |call: String| {
+        [AnsweredQuestion {
+            tool_call_id: call,
             question_index: 0,
-        }];
-        assert!(record.record_answers(&reference, &answered, limit));
+        }]
+    };
+    for i in 0..=limit {
+        let mut p = template.clone();
+        p.observation_id = Uuid::new_v4().to_string();
+        p.observed_mono_ns = ns20(1000 + i as u64);
+        let r = PromptReference::of(&p);
+        let answered = ans(format!("call_{i}"));
+        assert!(record.record_prompt(&r) && record.record_answers(&r, &answered, limit));
         // A second delivery of the same answer is not a second answer.
-        assert!(!record.record_answers(&reference, &answered, limit));
+        assert!(!record.record_answers(&r, &answered, limit));
     }
     assert_eq!(record.answers.len(), limit);
     assert_eq!(record.answers[0].tool_call_id, "call_1");
     // An answer older than every kept one leaves the full record as it was.
-    let mut late = template.clone();
-    late.observed_mono_ns = format!("{:020}", 999);
+    let mut late = template;
+    late.observed_mono_ns = ns20(999);
     let kept = record.answers.clone();
-    let answered = [AnsweredQuestion {
-        tool_call_id: "call_late".into(),
-        question_index: 0,
-    }];
-    assert!(!record.record_answers(&PromptReference::of(&late), &answered, limit));
+    assert!(!record.record_answers(&PromptReference::of(&late), &ans("call_late".into()), limit));
     assert_eq!(record.answers, kept);
     assert_eq!(
         record.latest.as_ref().unwrap().observed_mono_ns,
-        format!("{:020}", 1000 + limit)
+        ns20(1000 + limit as u64)
     );
     assert_eq!(
         wezterm_attention::protocol::parse_record_value(&json!(record), protocol),

@@ -130,7 +130,6 @@ impl Clock for FixedClock {
     fn monotonic_ns20(&self) -> wezterm_attention::protocol::Result<String> {
         Ok(self.monotonic.to_owned())
     }
-
     fn unix_ns20(&self) -> wezterm_attention::protocol::Result<String> {
         Ok(self.unix.to_owned())
     }
@@ -159,20 +158,17 @@ impl TtyWriter for FakeTty {
     fn current_path(&self) -> wezterm_attention::protocol::Result<String> {
         Ok(self.path.clone())
     }
-
     fn controlling_path(&self) -> wezterm_attention::protocol::Result<String> {
         Ok(self.path.clone())
     }
-
     fn fingerprint(&self, _path: &str) -> wezterm_attention::protocol::Result<String> {
         Ok(self.fingerprint.clone())
     }
-
     fn write(
         &self,
         _path: &str,
         data: &[u8],
-        _expected_fingerprint: &str,
+        _fp: &str,
     ) -> wezterm_attention::protocol::Result<()> {
         if self
             .refuses_writes
@@ -202,7 +198,6 @@ impl FakePanes {
             on_list: Mutex::new(None),
         }
     }
-
     fn set(&self, rows: Option<Vec<PaneRow>>) {
         *self.rows.lock().expect("rows lock") = rows;
     }
@@ -241,7 +236,7 @@ fn process_facts(pid: i32, parent_pid: i32, terminal: ControllingTerminal) -> Pr
         uid: USER_ID,
         start: ProcessStart {
             seconds: 1_700_000_000,
-            microseconds: u32::try_from(pid).expect("small pid"),
+            microseconds: u32::try_from(pid).unwrap(),
         },
         traced: false,
         zombie: false,
@@ -266,31 +261,12 @@ struct FakeProcesses {
 
 impl FakeProcesses {
     fn new(tty_path: &str) -> Self {
+        let tty = ControllingTerminal::Device(PANE_TTY_DEVICE);
+        let row = |pid, parent, t| (pid, ProcessRead::Found(process_facts(pid, parent, t)));
         let table = BTreeMap::from([
-            (
-                SHELL_PID,
-                ProcessRead::Found(process_facts(
-                    SHELL_PID,
-                    1,
-                    ControllingTerminal::Device(PANE_TTY_DEVICE),
-                )),
-            ),
-            (
-                AGENT_PID,
-                ProcessRead::Found(process_facts(
-                    AGENT_PID,
-                    SHELL_PID,
-                    ControllingTerminal::Device(PANE_TTY_DEVICE),
-                )),
-            ),
-            (
-                HOOK_PID,
-                ProcessRead::Found(process_facts(
-                    HOOK_PID,
-                    AGENT_PID,
-                    ControllingTerminal::Absent,
-                )),
-            ),
+            row(SHELL_PID, 1, tty),
+            row(AGENT_PID, SHELL_PID, tty),
+            row(HOOK_PID, AGENT_PID, ControllingTerminal::Absent),
         ]);
         Self {
             supported: Mutex::new(true),
@@ -301,18 +277,15 @@ impl FakeProcesses {
             on_read: Mutex::new(None),
         }
     }
-
     fn set(&self, pid: i32, read: ProcessRead) {
         self.table.lock().expect("table lock").insert(pid, read);
     }
-
     fn facts(&self, pid: i32) -> ProcessFacts {
         match self.table.lock().expect("table lock").get(&pid) {
             Some(ProcessRead::Found(facts)) => facts.clone(),
             other => panic!("pid {pid} is not a live process here: {other:?}"),
         }
     }
-
     fn change(&self, pid: i32, change: impl FnOnce(&mut ProcessFacts)) {
         let mut facts = self.facts(pid);
         change(&mut facts);
@@ -324,28 +297,24 @@ impl ProcessInspector for FakeProcesses {
     fn self_claim_supported(&self) -> bool {
         *self.supported.lock().expect("supported lock")
     }
-
     fn own_pid(&self) -> i32 {
         *self.own.lock().expect("own lock")
     }
-
     fn process(&self, pid: i32) -> ProcessRead {
         let hook = self.on_read.lock().expect("hook lock").clone();
-        if let Some(read) = hook.and_then(|hook| hook(pid)) {
+        if let Some(read) = hook.and_then(|h| h(pid)) {
             return read;
         }
         self.table
             .lock()
-            .expect("table lock")
+            .unwrap()
             .get(&pid)
             .cloned()
             .unwrap_or(ProcessRead::Gone)
     }
-
     fn boot_session(&self) -> Option<String> {
         self.boot.lock().expect("boot lock").clone()
     }
-
     fn terminal_device(&self, path: &str) -> Option<u64> {
         self.devices
             .lock()
@@ -397,28 +366,23 @@ impl TurnFollowers for FakeFollowers {
 impl Setup {
     fn new() -> Self {
         let scratch = Scratch::new();
-        let socket_path = scratch.0.join("mux.sock");
-        let socket = UnixListener::bind(&socket_path).expect("bind disposable socket");
+        let sock = scratch.0.join("mux.sock");
+        let socket = UnixListener::bind(&sock).expect("bind disposable socket");
         let tty = FakeTty::new();
         let panes = FakePanes::new(vec![PaneRow {
-            pane_id: "42".to_owned(),
+            pane_id: "42".into(),
             tty_name: Some(tty.path.clone()),
         }]);
         let processes = FakeProcesses::new(&tty.path);
+        let p = |path: &Path| path.to_string_lossy().into_owned();
         let env = BTreeMap::from([
-            ("HOME".to_owned(), scratch.0.to_string_lossy().into_owned()),
+            ("HOME".into(), p(&scratch.0)),
+            ("WEZTERM_ATTENTION_DIR".into(), p(&scratch.0.join("state"))),
+            ("WEZTERM_UNIX_SOCKET".into(), p(&sock)),
+            ("WEZTERM_PANE".into(), "42".into()),
             (
-                "WEZTERM_ATTENTION_DIR".to_owned(),
-                scratch.0.join("state").to_string_lossy().into_owned(),
-            ),
-            (
-                "WEZTERM_UNIX_SOCKET".to_owned(),
-                socket_path.to_string_lossy().into_owned(),
-            ),
-            ("WEZTERM_PANE".to_owned(), "42".to_owned()),
-            (
-                "WEZTERM_ATTENTION_LAUNCH_ID".to_owned(),
-                "00000000-0000-4000-8000-000000000401".to_owned(),
+                "WEZTERM_ATTENTION_LAUNCH_ID".into(),
+                "00000000-0000-4000-8000-000000000401".into(),
             ),
         ]);
         Self {
@@ -467,12 +431,8 @@ impl Setup {
     /// without a claim: no launch id, and the agent's pid asserted by the
     /// hook entry.
     fn agent_env(&self) -> BTreeMap<String, String> {
-        let mut env = self.env.clone();
+        let mut env = self.naming(AGENT_PID);
         env.remove("WEZTERM_ATTENTION_LAUNCH_ID");
-        env.insert(
-            "WEZTERM_ATTENTION_HOST_PID".to_owned(),
-            AGENT_PID.to_string(),
-        );
         env
     }
 
@@ -481,7 +441,7 @@ impl Setup {
     /// `WEZTERM_ATTENTION_HOST_PID=$PPID exec attention hooks event ...` does.
     fn naming(&self, host: i32) -> BTreeMap<String, String> {
         let mut env = self.env.clone();
-        env.insert("WEZTERM_ATTENTION_HOST_PID".to_owned(), host.to_string());
+        env.insert("WEZTERM_ATTENTION_HOST_PID".into(), host.to_string());
         env
     }
 
@@ -499,6 +459,15 @@ impl Setup {
     }
 
     #[track_caller]
+    fn apply_raw(
+        &self,
+        event: &ProviderEvent,
+        at: u64,
+    ) -> wezterm_attention::protocol::Result<wezterm_attention::lifecycle::LifecycleResult> {
+        apply_provider_event(event, &self.env, &ns20(at), &self.ports())
+    }
+
+    #[track_caller]
     fn apply_hook(
         &self,
         provider: &str,
@@ -507,10 +476,7 @@ impl Setup {
         patch: Value,
         observed: u64,
     ) -> wezterm_attention::lifecycle::LifecycleResult {
-        self.apply(
-            &event(provider, name, session, patch),
-            &format!("{observed:020}"),
-        )
+        self.apply(&event(provider, name, session, patch), &ns20(observed))
     }
 
     fn state_root(&self) -> PathBuf {
@@ -522,8 +488,8 @@ impl Setup {
     }
 
     fn scope(&self, binding: Option<String>) -> PaneScope {
-        let (address, _) = pane_address(&self.env).expect("address");
-        PaneScope::new(address, self.launch_id().to_owned(), binding).expect("pane scope")
+        let (addr, _) = pane_address(&self.env).expect("address");
+        PaneScope::new(addr, self.launch_id().to_owned(), binding).expect("pane scope")
     }
 
     fn binding_scope(&self, provider: &str, session: &str) -> PaneScope {
@@ -531,8 +497,8 @@ impl Setup {
     }
 
     fn launch_dir(&self) -> PathBuf {
-        let (address, _) = pane_address(&self.env).expect("address");
-        launch_dir(&self.state_root(), &address, self.launch_id())
+        let (addr, _) = pane_address(&self.env).expect("address");
+        launch_dir(&self.state_root(), &addr, self.launch_id())
     }
 
     fn binding_dir(&self, provider: &str, session: &str) -> PathBuf {
@@ -542,22 +508,365 @@ impl Setup {
     }
 
     fn pane_dir(&self) -> PathBuf {
-        let (address, _) = pane_address(&self.env).expect("address");
-        pane_dir(&self.state_root(), &address)
+        pane_dir(&self.state_root(), &pane_address(&self.env).unwrap().0)
     }
 
     fn review_path(&self, owner: &str) -> PathBuf {
-        let key = wezterm_attention::protocol::sha256_hex(owner.as_bytes());
-        self.pane_dir().join("reviews").join(format!("{key}.json"))
+        self.pane_dir()
+            .join("reviews")
+            .join(format!("{}.json", key_hex(owner)))
     }
+
+    #[track_caller]
+    fn apply_at(
+        &self,
+        ev: &ProviderEvent,
+        at: u64,
+    ) -> wezterm_attention::lifecycle::LifecycleResult {
+        self.apply(ev, &ns20(at))
+    }
+
+    #[track_caller]
+    fn pane_facts(&self, scope: &PaneScope) -> wezterm_attention::query::PaneFacts {
+        wezterm_attention::query::read_pane_facts_with_ports(
+            &self.state_root(),
+            scope,
+            &wezterm_attention::records::FileRecords,
+            &self.clock,
+            Some(&self.panes),
+            None,
+        )
+        .expect("read pane facts")
+    }
+
+    #[track_caller]
+    fn write_executable(&self, name: &str, body: &str) -> PathBuf {
+        let path = self._scratch.0.join(name);
+        write_script(&path, body);
+        path
+    }
+
+    fn with_launch_id(&self, launch_id: impl Into<String>) -> BTreeMap<String, String> {
+        let mut env = self.env.clone();
+        env.insert("WEZTERM_ATTENTION_LAUNCH_ID".into(), launch_id.into());
+        env
+    }
+
+    #[track_caller]
+    fn apply_mark(
+        &self,
+        activity: &str,
+        frame: Option<u64>,
+        label: Option<&str>,
+        ttl_ms: Option<u64>,
+        at: u64,
+    ) -> wezterm_attention::protocol::Result<wezterm_attention::lifecycle::LifecycleResult> {
+        apply_mark_activity(
+            &self.env,
+            activity,
+            "manual",
+            frame,
+            label,
+            ttl_ms,
+            &ns20(at),
+            "00000000012345678900",
+        )
+    }
+}
+
+struct Fixture {
+    setup: Setup,
+    provider: String,
+    session: String,
+}
+
+impl std::ops::Deref for Fixture {
+    type Target = Setup;
+    fn deref(&self) -> &Setup {
+        &self.setup
+    }
+}
+
+impl std::ops::DerefMut for Fixture {
+    fn deref_mut(&mut self) -> &mut Setup {
+        &mut self.setup
+    }
+}
+
+impl Fixture {
+    fn started(provider: &str, session: &str) -> Self {
+        Self::on(Setup::started(provider, session), provider, session)
+    }
+    fn on(setup: Setup, provider: &str, session: &str) -> Self {
+        Self {
+            setup,
+            provider: provider.into(),
+            session: session.into(),
+        }
+    }
+    fn ev(&self, name: &str, patch: Value) -> ProviderEvent {
+        event(&self.provider, name, &self.session, patch)
+    }
+    #[track_caller]
+    fn hook(
+        &self,
+        name: &str,
+        patch: Value,
+        at: u64,
+    ) -> wezterm_attention::lifecycle::LifecycleResult {
+        self.apply_hook(&self.provider, name, &self.session, patch, at)
+    }
+    #[track_caller]
+    fn disp(&self, name: &str, patch: Value, at: u64, expected: &str) {
+        assert_eq!(
+            self.hook(name, patch, at).disposition,
+            expected,
+            "{} {name}",
+            self.provider
+        );
+    }
+    fn replay(&self, at: u64, events: Value) {
+        for (t, row) in (at..).zip(events.as_array().unwrap()) {
+            self.hook(row[0].as_str().unwrap(), row[1].clone(), t);
+        }
+    }
+    #[track_caller]
+    fn plain(&self, name: &str, at: u64) -> wezterm_attention::lifecycle::LifecycleResult {
+        self.hook(name, json!({}), at)
+    }
+    #[track_caller]
+    fn stop(&self, at: u64) -> wezterm_attention::lifecycle::LifecycleResult {
+        self.hook("Stop", json!({"stop_hook_active": false}), at)
+    }
+    #[track_caller]
+    fn end(&self, at: u64) -> wezterm_attention::lifecycle::LifecycleResult {
+        self.hook("SessionEnd", json!({"reason": "other"}), at)
+    }
+    #[track_caller]
+    fn outcome(
+        &self,
+        name: &str,
+        patch: Value,
+        at: u64,
+    ) -> wezterm_attention::lifecycle::HookOutcome {
+        wezterm_attention::lifecycle::apply_provider_event_with_outcome(
+            &self.ev(name, patch),
+            &self.env,
+            &ns20(at),
+            &self.ports(),
+        )
+    }
+    #[track_caller]
+    fn run_strict(&self, name: &str, patch: Value) -> Output {
+        event_hook(
+            self,
+            &self.provider,
+            name,
+            &["--strict"],
+            &payload(&self.provider, name, &self.session, patch),
+        )
+    }
+    fn dir(&self) -> PathBuf {
+        self.binding_dir(&self.provider, &self.session)
+    }
+    fn file(&self, name: &str) -> PathBuf {
+        self.dir().join(name)
+    }
+    fn has(&self, name: &str) -> bool {
+        self.file(name).exists()
+    }
+    #[track_caller]
+    fn bytes(&self, name: &str) -> Vec<u8> {
+        fs::read(self.file(name)).expect("read binding file")
+    }
+    #[track_caller]
+    fn text(&self, name: &str) -> String {
+        fs::read_to_string(self.file(name)).expect("read binding text")
+    }
+    #[track_caller]
+    fn json(&self, name: &str) -> Value {
+        json_record(&self.file(name))
+    }
+    #[track_caller]
+    fn read<T: DeserializeOwned>(&self, name: &str) -> T {
+        read_json_file(self.file(name))
+    }
+    #[track_caller]
+    fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.file(name);
+        fs::write(&path, contents).expect("write binding file");
+        path
+    }
+    fn scope(&self) -> PaneScope {
+        self.binding_scope(&self.provider, &self.session)
+    }
+    #[track_caller]
+    fn facts(&self) -> wezterm_attention::query::PaneFacts {
+        self.pane_facts(&self.scope())
+    }
+    #[track_caller]
+    fn shown(&self) -> String {
+        self.json("activity.json")["type"]
+            .as_str()
+            .expect("activity type")
+            .to_owned()
+    }
+}
+
+fn ns20(value: u64) -> String {
+    format!("{value:020}")
+}
+
+fn key_hex(s: &str) -> String {
+    wezterm_attention::protocol::sha256_hex(s.as_bytes())
+}
+
+fn sample_snapshot(id: &str) -> LifecycleSnapshot {
+    serde_json::from_value(crate::snapshot_fixtures::sample(id).clone()).unwrap()
+}
+
+fn obj_keys(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+#[track_caller]
+fn assert_quarantined(path: &Path, expected: Option<&[u8]>) -> PathBuf {
+    let aside = child_presence::moved_aside(path);
+    assert_eq!(aside.len(), 1, "moved aside for {}", path.display());
+    if let Some(bytes) = expected {
+        assert_eq!(fs::read(&aside[0]).expect("moved aside"), bytes);
+    }
+    aside.into_iter().next().unwrap()
+}
+
+#[track_caller]
+fn assert_output_ok(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[track_caller]
+fn stdout_json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).expect("stdout JSON")
+}
+
+#[track_caller]
+fn stderr_json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stderr).expect("stderr JSON")
+}
+
+#[track_caller]
+fn assert_fields(actual: &impl serde::Serialize, expected: Value) {
+    fn walk(actual: &Value, expected: &Value) {
+        if let Some(map) = expected.as_object() {
+            assert!(actual.is_object(), "expected object, got {actual}");
+            for (k, v) in map {
+                walk(&actual[k], v);
+            }
+        } else if let Some(items) = expected.as_array() {
+            let got = actual
+                .as_array()
+                .unwrap_or_else(|| panic!("expected array, got {actual}"));
+            assert_eq!(got.len(), items.len(), "{actual} vs {expected}");
+            for (a, e) in got.iter().zip(items) {
+                walk(a, e);
+            }
+        } else {
+            assert_eq!(actual, expected);
+        }
+    }
+    walk(&serde_json::to_value(actual).unwrap(), &expected);
+}
+
+#[track_caller]
+fn assert_diag(r: &wezterm_attention::lifecycle::LifecycleResult, disp: &str, code: &str) {
+    assert_eq!(r.disposition, disp, "{r:?}");
+    assert_eq!(
+        r.diagnostic.as_ref().map(|d| d.code.as_str()),
+        Some(code),
+        "{r:?}"
+    );
+}
+
+#[track_caller]
+fn write_json_bytes(path: &Path, value: &Value) -> Vec<u8> {
+    let bytes = serde_json::to_vec(value).expect("serialize JSON");
+    fs::write(path, &bytes).expect("write JSON");
+    bytes
+}
+
+#[track_caller]
+fn patch_json_file(path: &Path, edit: impl FnOnce(&mut Value)) {
+    let mut value: Value = read_json_file(path);
+    edit(&mut value);
+    atomic_replace(path, &value).expect("rewrite JSON");
+}
+
+#[track_caller]
+fn make_dir_blocking_file(path: &Path) {
+    let _ = fs::remove_file(path);
+    fs::create_dir_all(path).expect("create blocking directory");
+}
+
+#[track_caller]
+fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write executable script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+}
+
+#[track_caller]
+fn assert_no_sentinel_under(root: &Path, sentinel: &str) -> usize {
+    let mut files = 0;
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files += assert_no_sentinel_under(&path, sentinel);
+        } else {
+            files += 1;
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(sentinel),
+                "{} contains {sentinel}",
+                path.display()
+            );
+        }
+    }
+    files
+}
+
+#[cfg(target_os = "macos")]
+#[track_caller]
+fn with_immutable_file<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+    let flag = |n: &str| {
+        assert!(
+            Command::new("chflags")
+                .args([n])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    flag("uchg");
+    let out = f();
+    flag("nouchg");
+    out
 }
 
 #[track_caller]
 fn read_json_file<T: DeserializeOwned>(path: impl AsRef<Path>) -> T {
     let path = path.as_ref();
-    let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-    serde_json::from_slice(&bytes)
-        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+    let bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
 }
 
 #[track_caller]
@@ -566,9 +875,9 @@ fn json_record(path: &Path) -> Value {
 }
 
 fn rust_command(setup: &Setup) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_attention"));
-    command.env_clear().envs(&setup.env);
-    command
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_attention"));
+    cmd.env_clear().envs(&setup.env);
+    cmd
 }
 
 #[track_caller]
@@ -582,33 +891,28 @@ fn run_with_json(command: &mut Command, value: &Value) -> Output {
     child
         .stdin
         .take()
-        .expect("command stdin")
-        .write_all(serde_json::to_string(value).expect("input JSON").as_bytes())
-        .expect("write command input");
+        .unwrap()
+        .write_all(value.to_string().as_bytes())
+        .unwrap();
     child.wait_with_output().expect("wait for command")
 }
 
 fn wezterm_smoke(wezterm: &Path, result: &Path) -> Command {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut command = Command::new(wezterm);
-    command
-        .env_clear()
+    let mut cmd = Command::new(wezterm);
+    cmd.env_clear()
         .env("WEZTERM_ATTENTION_SMOKE_RESULT", result)
         .env("WEZTERM_ATTENTION_TEST_ROOT", root)
         .arg("--config-file")
         .arg(root.join("tests/lua/wezterm_protocol_smoke.lua"))
         .args(["show-keys", "--lua"]);
-    command
+    cmd
 }
 
 #[track_caller]
 fn check_wezterm_smoke(command: &mut Command, result: &Path) -> String {
     let output = command.output().expect("run installed WezTerm");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_output_ok(&output);
     let evidence = fs::read_to_string(result).expect("WezTerm smoke result");
     assert!(evidence.starts_with("ok -"), "{evidence}");
     evidence
@@ -616,22 +920,21 @@ fn check_wezterm_smoke(command: &mut Command, result: &Path) -> String {
 
 #[track_caller]
 fn check_lifecycle_smoke(setup: &Setup, result_name: &str, scenario: Option<&str>) {
-    let (address, _) = pane_address(&setup.env).unwrap();
-    let wire = json!({"wire":2,"address":address,"launch_id":setup.launch_id()});
+    let (addr, _) = pane_address(&setup.env).unwrap();
+    let wire = json!({"wire": 2, "address": addr, "launch_id": setup.launch_id()});
     let result = setup._scratch.0.join(result_name);
     let wezterm = executables::resolve("wezterm");
-    let mut command = wezterm_smoke(&wezterm, &result);
-    command
-        .env("PATH", executables::child_path(&[], &[&wezterm]))
+    let mut cmd = wezterm_smoke(&wezterm, &result);
+    cmd.env("PATH", executables::child_path(&[], &[&wezterm]))
         .env(
             "WEZTERM_ATTENTION_LIFECYCLE_FIXTURE_DIR",
             &setup.env["WEZTERM_ATTENTION_DIR"],
         )
         .env("WEZTERM_ATTENTION_LIFECYCLE_FIXTURE_WIRE", wire.to_string());
-    if let Some(scenario) = scenario {
-        command.env("WEZTERM_ATTENTION_LIFECYCLE_SCENARIO", scenario);
+    if let Some(s) = scenario {
+        cmd.env("WEZTERM_ATTENTION_LIFECYCLE_SCENARIO", s);
     }
-    check_wezterm_smoke(&mut command, &result);
+    check_wezterm_smoke(&mut cmd, &result);
 }
 
 #[track_caller]
@@ -648,214 +951,148 @@ fn bridge_dir(setup: &Setup, name: &str) -> PathBuf {
 
 #[test]
 fn same_claim_event_reaches_snapshot() {
-    let setup = Setup::started("codex", "facts");
-    let tool = event(
-        "codex",
+    let fx = Fixture::started("codex", "facts");
+    let tool = fx.ev(
         "PreToolUse",
-        "facts",
         json!({"tool_name":"shell", "tool_use_id":"call-1"}),
     );
-    setup.apply(&tool, "00000000000000000300");
-    let directory = setup.binding_dir("codex", "facts");
-    let before: Value = read_json_file(directory.join("activity.json"));
-    let first: LifecycleSnapshot = read_json_file(directory.join("lifecycle.json"));
+    fx.apply_at(&tool, 300);
+    let before = fx.json("activity.json");
+    let first: LifecycleSnapshot = fx.read("lifecycle.json");
     assert_eq!(first.pools.general.observations.len(), 1);
-    setup.apply(&tool, "00000000000000000400");
-    let after: Value = read_json_file(directory.join("activity.json"));
-    assert_eq!(before, after, "facts must not refresh an equal badge");
-    let second: LifecycleSnapshot = read_json_file(directory.join("lifecycle.json"));
+    fx.apply_at(&tool, 400);
     assert_eq!(
-        first, second,
+        before,
+        fx.json("activity.json"),
+        "facts must not refresh an equal badge"
+    );
+    assert_eq!(
+        first,
+        fx.read("lifecycle.json"),
         "native retry retains exact observation identity"
     );
 }
 
 #[test]
 fn lifecycle_manifest_and_typed_union_agree() {
+    use wezterm_attention::protocol::{Verdict, manifest, parse_record_value};
     let fixture = crate::snapshot_fixtures::all();
-    let protocol = wezterm_attention::protocol::manifest().unwrap();
+    let protocol = manifest().unwrap();
     let mut kinds = BTreeSet::new();
     for case in fixture["raw_cases"].as_array().unwrap() {
-        let value: Value = serde_json::from_str(case["raw"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            wezterm_attention::protocol::parse_record_value(&value, protocol).as_str(),
-            case["expected"].as_str().unwrap(),
-            "{}",
-            case["id"]
-        );
+        let v: Value = serde_json::from_str(case["raw"].as_str().unwrap()).unwrap();
+        let got = parse_record_value(&v, protocol).as_str();
+        assert_eq!(got, case["expected"], "{}", case["id"]);
     }
     for case in fixture["cases"].as_array().unwrap() {
-        let verdict = wezterm_attention::protocol::parse_record_value(&case["value"], protocol);
-        assert_eq!(
-            verdict.as_str(),
-            case["expected"].as_str().unwrap(),
-            "{}",
-            case["id"]
-        );
-        if verdict == wezterm_attention::protocol::Verdict::Valid {
+        let verdict = parse_record_value(&case["value"], protocol);
+        assert_eq!(verdict.as_str(), case["expected"], "{}", case["id"]);
+        if verdict == Verdict::Valid {
             let typed: LifecycleSnapshot = serde_json::from_value(case["value"].clone()).unwrap();
-            assert_eq!(serde_json::to_value(&typed).unwrap(), case["value"]);
-            for item in typed
-                .pools
+            assert_eq!(json!(typed), case["value"]);
+            let p = &typed.pools;
+            for item in p
                 .requests
                 .observations
                 .iter()
-                .chain(&typed.pools.general.observations)
+                .chain(&p.general.observations)
             {
-                kinds.insert(
-                    serde_json::to_value(item).unwrap()["kind"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned(),
-                );
+                kinds.insert(item.body.kind().to_owned());
             }
         }
     }
     assert_eq!(kinds, protocol.lifecycle_variants.keys().cloned().collect());
+    let l = &protocol.limits;
     assert_eq!(kinds.len(), 14);
-    assert_eq!(protocol.limits.lifecycle_pool_max_count, 64);
-    assert_eq!(protocol.limits.lifecycle_pool_max_bytes, 122_880);
-    assert_eq!(
-        protocol.limits.lifecycle_native_observation_max_bytes,
-        2_048
-    );
-    assert_eq!(protocol.limits.lifecycle_observation_max_bytes, 18_432);
-    assert_eq!(protocol.limits.lifecycle_max_json_bytes, 262_144);
-    assert_eq!(protocol.limits.lifecycle_envelope_max_bytes, 16_384);
-    assert_eq!(protocol.limits.lifecycle_max_depth, 9);
+    assert_eq!(l.lifecycle_pool_max_count, 64);
+    assert_eq!(l.lifecycle_pool_max_bytes, 122_880);
+    assert_eq!(l.lifecycle_native_observation_max_bytes, 2_048);
+    assert_eq!(l.lifecycle_observation_max_bytes, 18_432);
+    assert_eq!(l.lifecycle_max_json_bytes, 262_144);
+    assert_eq!(l.lifecycle_envelope_max_bytes, 16_384);
+    assert_eq!(l.lifecycle_max_depth, 9);
 }
 
 #[test]
 fn observation_pools_preserve_each_other_and_fence_evicted_receipts() {
-    let mut snapshot: LifecycleSnapshot =
-        serde_json::from_value(crate::snapshot_fixtures::sample("blocking-tool_preflight").clone())
-            .unwrap();
-    let request_pool = snapshot.pools.requests.clone();
-    let generic: LifecycleSnapshot =
-        serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone()).unwrap();
-    let template = generic.pools.general.observations[0].clone();
-    for index in 0..130 {
-        let mut item = template.clone();
+    let mut snap = sample_snapshot("blocking-tool_preflight");
+    let reqs = snap.pools.requests.clone();
+    let tmpl = sample_snapshot("tool_preflight").pools.general.observations[0].clone();
+    for i in 0..130 {
+        let mut item = tmpl.clone();
         item.observation_id = Uuid::new_v4().to_string();
-        item.observed_mono_ns = format!("{:020}", 1000 + index);
-        assert!(snapshot.reduce(item, None).unwrap());
-        assert_eq!(snapshot.pools.requests, request_pool);
+        item.observed_mono_ns = ns20(1000 + i);
+        assert!(snap.reduce(item, None).unwrap());
+        assert_eq!(snap.pools.requests, reqs);
     }
-    assert_eq!(snapshot.pools.general.observations.len(), 64);
+    assert_eq!(snap.pools.general.observations.len(), 64);
     assert_eq!(
-        snapshot.pools.general.retention_floor_mono_ns.as_deref(),
+        snap.pools.general.retention_floor_mono_ns.as_deref(),
         Some("00000000000000001065")
     );
-    let retained = snapshot.clone();
-    let mut delayed = template.clone();
-    delayed.observed_mono_ns = "00000000000000001065".to_owned();
-    assert!(!snapshot.reduce(delayed, None).unwrap());
-    assert_eq!(snapshot, retained);
-    let mut oversized = template;
-    oversized.source_version = Some("x".repeat(2048));
-    assert!(snapshot.reduce(oversized, None).is_err());
-    assert_eq!(snapshot, retained);
+    let retained = snap.clone();
+    let mut delayed = tmpl.clone();
+    delayed.observed_mono_ns = ns20(1065);
+    assert!(!snap.reduce(delayed, None).unwrap());
+    assert_eq!(snap, retained);
+    let mut big = tmpl;
+    big.source_version = Some("x".repeat(2048));
+    assert!(snap.reduce(big, None).is_err());
+    assert_eq!(snap, retained);
 }
 
 #[test]
 fn malformed_child_identity_never_becomes_lead() {
     for bad in [Value::Null, json!(17), json!(""), json!("bad\nchild")] {
-        let parsed = event(
+        let p = event(
             "codex",
             "PreToolUse",
             "facts",
             json!({"tool_name":"shell", "agent_id":bad}),
         );
-        assert_eq!(parsed.action, ProviderAction::Ignored);
-        assert!(parsed.observation.is_none());
+        assert_eq!(p.action, ProviderAction::Ignored);
+        assert!(p.observation.is_none());
     }
 }
 
 #[test]
 fn rich_rejection_preserves_legacy_contract() {
-    let setup = Setup::started("codex", "facts");
-    let result = setup.apply_hook(
-        "codex",
+    let fx = Fixture::started("codex", "facts");
+    fx.disp(
         "PreToolUse",
-        "facts",
         json!({"tool_name":"shell", "tool_use_id":17}),
         300,
+        "partial",
     );
-    assert_eq!(result.disposition, "partial");
-    assert!(
-        setup
-            .binding_dir("codex", "facts")
-            .join("activity.json")
-            .exists()
-    );
-    assert!(
-        !setup
-            .binding_dir("codex", "facts")
-            .join("lifecycle.json")
-            .exists()
-    );
+    assert!(fx.has("activity.json") && !fx.has("lifecycle.json"));
 }
 
 #[test]
 fn tty_presence_is_not_execution_identity() {
-    let setup = Setup::started("codex", "facts");
-    let directory = setup.binding_dir("codex", "facts");
-    let result = apply_provider_event(
-        &event("codex", "PreToolUse", "facts", json!({"tool_name":"shell"})),
-        &setup.agent_env(),
-        "00000000000000000300",
-        &setup.ports(),
-    )
-    .expect("a refusal is a result");
-    assert_eq!(result.disposition, "ignored");
-    assert_eq!(
-        result.diagnostic.as_ref().map(|item| item.code.as_str()),
-        Some("claim_stale")
-    );
-    assert!(!directory.join("activity.json").exists());
-    assert!(!directory.join("lifecycle.json").exists());
+    let fx = Fixture::started("codex", "facts");
+    let ev = fx.ev("PreToolUse", json!({"tool_name":"shell"}));
+    let res = apply_provider_event(&ev, &fx.agent_env(), &ns20(300), &fx.ports()).expect("result");
+    assert_diag(&res, "ignored", "claim_stale");
+    assert!(!fx.has("activity.json") && !fx.has("lifecycle.json"));
 }
 
 #[test]
 fn real_cli_tool_snapshot_reaches_installed_wezterm() {
-    let setup = Setup::claimed();
-    let started = run_hook(
-        &setup,
-        &["hooks", "event", "codex", "SessionStart", "--strict"],
-        &payload(
-            "codex",
-            "SessionStart",
-            "cli-facts",
-            json!({"source":"startup"}),
-        ),
+    let fx = Fixture::on(Setup::claimed(), "codex", "cli-facts");
+    assert_output_ok(&fx.run_strict("SessionStart", json!({"source":"startup"})));
+    let tool = fx.run_strict(
+        "PreToolUse",
+        json!({"tool_name":"shell", "tool_use_id":"cli-call"}),
     );
-    assert!(
-        started.status.success(),
-        "{}",
-        String::from_utf8_lossy(&started.stderr)
-    );
-    let tool = run_hook(
-        &setup,
-        &["hooks", "event", "codex", "PreToolUse", "--strict"],
-        &payload(
-            "codex",
-            "PreToolUse",
-            "cli-facts",
-            json!({"tool_name":"shell", "tool_use_id":"cli-call"}),
-        ),
-    );
-    assert!(
-        tool.status.success(),
-        "{}",
-        String::from_utf8_lossy(&tool.stderr)
-    );
+    assert_output_ok(&tool);
     assert!(tool.stdout.is_empty());
-    check_lifecycle_smoke(&setup, "wezterm-result", None);
+    check_lifecycle_smoke(&fx, "wezterm-result", None);
 }
 
 #[test]
 fn lifecycle_raw_read_is_bounded_before_decode() {
     use wezterm_attention::protocol::{bounded_lifecycle_json, manifest};
+    use wezterm_attention::records::{RecordIdentity, read_record};
     let limit = manifest().unwrap().limits.lifecycle_max_json_bytes;
     assert!(!bounded_lifecycle_json(&vec![b' '; limit + 1]));
     assert!(bounded_lifecycle_json(b"[[[[[[[[[]]]]]]]]]"));
@@ -864,167 +1101,120 @@ fn lifecycle_raw_read_is_bounded_before_decode() {
     let setup = Setup::new();
     let file = setup._scratch.0.join("lifecycle.json");
     fs::write(&file, vec![b' '; limit + 1]).unwrap();
-    let (address, _) = pane_address(&setup.env).unwrap();
-    assert!(
-        wezterm_attention::records::read_record(
-            &file,
-            Some("lifecycle_snapshot"),
-            &wezterm_attention::records::RecordIdentity::pane(&address)
-        )
-        .is_err()
-    );
+    let id = RecordIdentity::pane(&pane_address(&setup.env).unwrap().0);
+    assert!(read_record(&file, Some("lifecycle_snapshot"), &id).is_err());
 }
 
 #[test]
 fn same_key_order_conflict_and_equal_time_eviction() {
-    let mut snapshot: LifecycleSnapshot =
-        serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone()).unwrap();
-    let mut item = snapshot.pools.general.observations.remove(0);
+    let mut snap = sample_snapshot("tool_preflight");
+    let mut item = snap.pools.general.observations.remove(0);
     item.correlation = Some(wezterm_attention::observations::NativeCorrelation {
         tool_call_id: Some("stable".into()),
         ..Default::default()
     });
-    assert!(snapshot.reduce(item.clone(), None).unwrap());
+    assert!(snap.reduce(item.clone(), None).unwrap());
     let mut older = item.clone();
-    older.observed_mono_ns = "00000000000000000001".into();
+    older.observed_mono_ns = ns20(1);
     older.source_version = Some("old".into());
-    assert!(!snapshot.reduce(older, None).unwrap());
+    assert!(!snap.reduce(older, None).unwrap());
     let mut conflict = item.clone();
     conflict.source_version = Some("conflict".into());
-    assert!(snapshot.reduce(conflict, None).is_err());
+    assert!(snap.reduce(conflict, None).is_err());
+    let sibling = || {
+        let mut s = item.clone();
+        s.observation_id = Uuid::new_v4().to_string();
+        s.correlation = None;
+        s
+    };
     for _ in 0..63 {
-        let mut sibling = item.clone();
-        sibling.observation_id = Uuid::new_v4().to_string();
-        sibling.correlation = None;
-        assert!(snapshot.reduce(sibling, None).unwrap());
+        assert!(snap.reduce(sibling(), None).unwrap());
     }
     // A full pool evicts everything at its oldest instant. When that instant
     // is the candidate's own, the candidate goes too, so nothing is stored
     // and the full pool stays as it was.
-    let full = snapshot.clone();
-    let mut sibling = item.clone();
-    sibling.observation_id = Uuid::new_v4().to_string();
-    sibling.correlation = None;
-    assert!(!snapshot.reduce(sibling, None).unwrap());
-    assert_eq!(snapshot, full);
-    assert_eq!(snapshot.pools.general.observations.len(), 64);
-    assert!(snapshot.pools.general.retention_floor_mono_ns.is_none());
-    assert!(snapshot.pools.requests.retention_floor_mono_ns.is_none());
+    let full = snap.clone();
+    assert!(!snap.reduce(sibling(), None).unwrap());
+    assert_eq!(snap, full);
+    assert_eq!(snap.pools.general.observations.len(), 64);
+    assert!(snap.pools.general.retention_floor_mono_ns.is_none());
+    assert!(snap.pools.requests.retention_floor_mono_ns.is_none());
 }
 
 #[test]
 fn tool_post_failure_and_future_snapshot_preserve_badge_identity() {
-    let setup = Setup::started("claude", "tool-phases");
-    setup.apply_hook(
-        "claude",
+    let fx = Fixture::started("claude", "tool-phases");
+    fx.hook(
         "PreToolUse",
-        "tool-phases",
         json!({"tool_name":"Bash","tool_use_id":"tool-1"}),
         300,
     );
-    let directory = setup.binding_dir("claude", "tool-phases");
-    let badge = fs::read(directory.join("activity.json")).unwrap();
-    for (name, order) in [
-        ("PostToolUse", "00000000000000000400"),
-        ("PostToolUseFailure", "00000000000000000500"),
-    ] {
-        let result = setup.apply(&event("claude", name, "tool-phases", json!({"tool_name":"Bash","tool_use_id":"tool-1","tool_response":"SYNTHETIC-PRIVATE-SENTINEL"})), order);
-        assert_eq!(result.disposition, "applied");
-        assert_eq!(fs::read(directory.join("activity.json")).unwrap(), badge);
+    let badge = fx.bytes("activity.json");
+    let patch = json!({"tool_name":"Bash","tool_use_id":"tool-1","tool_response":"SYNTHETIC-PRIVATE-SENTINEL"});
+    for (name, at) in [("PostToolUse", 400), ("PostToolUseFailure", 500)] {
+        fx.disp(name, patch.clone(), at, "applied");
+        assert_eq!(fx.bytes("activity.json"), badge);
     }
-    let raw = fs::read_to_string(directory.join("lifecycle.json")).unwrap();
+    let raw = fx.text("lifecycle.json");
     assert!(!raw.contains("SYNTHETIC-PRIVATE-SENTINEL"));
-    let snapshot: Value = serde_json::from_str(&raw).unwrap();
+    let mut future: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(
-        snapshot["pools"]["general"]["observations"][1]["is_error"],
+        future["pools"]["general"]["observations"][1]["is_error"],
         true
     );
-    let mut future = snapshot;
     future["schema"] = json!(4);
-    let future_bytes = serde_json::to_vec(&future).unwrap();
-    fs::write(directory.join("lifecycle.json"), &future_bytes).unwrap();
-    let result = setup.apply_hook(
-        "claude",
-        "PreToolUse",
-        "tool-phases",
-        json!({"tool_name":"Read","tool_use_id":"tool-2"}),
-        600,
-    );
-    assert_eq!(result.disposition, "partial");
-    assert_eq!(
-        result.diagnostic.unwrap().code,
-        DiagnosticCode::FutureSchema
-    );
-    assert_eq!(
-        fs::read(directory.join("lifecycle.json")).unwrap(),
-        future_bytes
-    );
-    assert_eq!(fs::read(directory.join("activity.json")).unwrap(), badge);
+    let future_bytes = write_json_bytes(&fx.file("lifecycle.json"), &future);
+    let p = json!({"tool_name":"Read","tool_use_id":"tool-2"});
+    assert_diag(&fx.hook("PreToolUse", p, 600), "partial", "future_schema");
+    assert_eq!(fx.bytes("lifecycle.json"), future_bytes);
+    assert_eq!(fx.bytes("activity.json"), badge);
 }
 
 #[test]
 fn a_stop_cannot_quarantine_an_unreadable_history() {
-    let setup = Setup::started("claude", "read-error");
-    setup.apply_hook("claude", "UserPromptSubmit", "read-error", json!({}), 300);
-    let path = setup
-        .binding_dir("claude", "read-error")
-        .join("lifecycle.json");
+    let fx = Fixture::started("claude", "read-error");
+    fx.plain("UserPromptSubmit", 300);
+    let path = fx.file("lifecycle.json");
     let original = fs::read(&path).unwrap();
-    fs::remove_file(&path).unwrap();
-    fs::create_dir(&path).unwrap();
+    make_dir_blocking_file(&path);
     fs::write(path.join("retained"), &original).unwrap();
-    let result = setup.apply_hook(
-        "claude",
-        "Stop",
-        "read-error",
-        json!({"stop_hook_active":false}),
-        400,
-    );
-    assert_eq!(result.disposition, "partial");
-    assert_eq!(
-        result.diagnostic.unwrap().code,
-        DiagnosticCode::ProbeUnavailable
-    );
+    assert_diag(&fx.stop(400), "partial", "probe_unavailable");
     assert_eq!(fs::read(path.join("retained")).unwrap(), original);
 }
 
 #[test]
 fn request_observations_are_passive_and_namespaced() {
-    let setup = Setup::started("claude", "requests");
-    setup.apply_hook(
-        "claude",
-        "PermissionRequest",
-        "requests",
-        json!({"tool_name":"Bash"}),
-        300,
-    );
-    let directory = setup.binding_dir("claude", "requests");
-    let badge = fs::read(directory.join("activity.json")).unwrap();
-    for (index, (name, patch)) in [
-        ("PermissionDenied", json!({"tool_name":"Bash","tool_use_id":"denied-1","permission_mode":"auto"})),
-        ("Elicitation", json!({"mcp_server_name":"server-a","elicitation_id":"same-id","mode":"form"})),
-        ("ElicitationResult", json!({"mcp_server_name":"server-b","elicitation_id":"same-id","action":"accept"})),
-        ("Notification", json!({"notification_type":"elicitation_url_dialog","message":"SYNTHETIC-PRIVATE-SENTINEL"})),
-    ].into_iter().enumerate() {
-        let result = setup.apply(&event("claude", name, "requests", patch), &format!("{:020}", 400 + index));
-        assert_eq!(result.disposition, "applied");
-        assert_eq!(fs::read(directory.join("activity.json")).unwrap(), badge);
+    let fx = Fixture::started("claude", "requests");
+    fx.hook("PermissionRequest", json!({"tool_name":"Bash"}), 300);
+    let badge = fx.bytes("activity.json");
+    let seq = json!([
+        ["PermissionDenied", {"tool_name":"Bash","tool_use_id":"denied-1","permission_mode":"auto"}],
+        ["Elicitation", {"mcp_server_name":"server-a","elicitation_id":"same-id","mode":"form"}],
+        ["ElicitationResult", {"mcp_server_name":"server-b","elicitation_id":"same-id","action":"accept"}],
+        ["Notification", {"notification_type":"elicitation_url_dialog","message":"SYNTHETIC-PRIVATE-SENTINEL"}],
+    ]);
+    for (i, row) in seq.as_array().unwrap().iter().enumerate() {
+        fx.disp(
+            row[0].as_str().unwrap(),
+            row[1].clone(),
+            400 + i as u64,
+            "applied",
+        );
+        assert_eq!(fx.bytes("activity.json"), badge);
     }
-    let raw = fs::read_to_string(directory.join("lifecycle.json")).unwrap();
+    let raw = fx.text("lifecycle.json");
     assert!(!raw.contains("SYNTHETIC-PRIVATE-SENTINEL"));
-    let snapshot: LifecycleSnapshot = serde_json::from_str(&raw).unwrap();
-    assert_eq!(snapshot.pools.requests.observations.len(), 5);
+    let snap: LifecycleSnapshot = serde_json::from_str(&raw).unwrap();
+    assert_eq!(snap.pools.requests.observations.len(), 5);
 }
 
 #[test]
 fn async_post_only_publication_requires_exact_success_receipt() {
-    let setup = Setup::started("codex", "async");
+    let fx = Fixture::started("codex", "async");
     let patch = json!({"tool_name":"request_user_input_async","tool_use_id":"question-call","turn_id":"turn-a","tool_response":"{\"accepted\":true}"});
-    let result = setup.apply_hook("codex", "PostToolUse", "async", patch.clone(), 300);
-    assert_eq!(result.disposition, "applied");
-    let directory = setup.binding_dir("codex", "async");
-    assert!(!directory.join("activity.json").exists());
-    let before = fs::read(directory.join("lifecycle.json")).unwrap();
+    fx.disp("PostToolUse", patch.clone(), 300, "applied");
+    assert!(!fx.has("activity.json"));
+    let before = fx.bytes("lifecycle.json");
     for receipt in [
         json!([{"type":"input_text","text":"{\"accepted\":true}"}]),
         json!("{\"accepted\":false}"),
@@ -1033,89 +1223,72 @@ fn async_post_only_publication_requires_exact_success_receipt() {
     ] {
         let mut rejected = patch.clone();
         rejected["tool_response"] = receipt;
-        let result = setup.apply_hook("codex", "PostToolUse", "async", rejected, 400);
-        assert_eq!(result.disposition, "partial");
-        assert_eq!(fs::read(directory.join("lifecycle.json")).unwrap(), before);
+        fx.disp("PostToolUse", rejected, 400, "partial");
+        assert_eq!(fx.bytes("lifecycle.json"), before);
     }
 }
 
 #[test]
 fn attempt_failure_retry_and_settling_do_not_end_a_binding() {
-    for provider in ["claude", "codex", "pi"] {
-        let setup = Setup::started(provider, "run");
-        let cases = match provider {
-            "claude" => vec![
-                (
-                    "UserPromptSubmit",
-                    json!({"prompt":"SYNTHETIC-PRIVATE-SENTINEL"}),
-                ),
-                (
-                    "StopFailure",
-                    json!({"error":"rate_limit","error_details":"SYNTHETIC-PRIVATE-SENTINEL"}),
-                ),
-                (
-                    "PreToolUse",
-                    json!({"tool_name":"Read","tool_use_id":"retry"}),
-                ),
-                ("Stop", json!({"stop_hook_active":true})),
-            ],
-            "codex" => vec![
-                (
-                    "UserPromptSubmit",
-                    json!({"turn_id":"turn-1","prompt":"SYNTHETIC-PRIVATE-SENTINEL"}),
-                ),
-                ("Interrupt", json!({"turn_id":"turn-1"})),
-                (
-                    "PreToolUse",
-                    json!({"tool_name":"shell","tool_use_id":"retry","turn_id":"turn-2"}),
-                ),
-                ("Stop", json!({"stop_hook_active":false,"turn_id":"turn-2"})),
-            ],
-            _ => vec![
-                ("input", json!({"source":"extension"})),
-                (
-                    "message_end",
-                    json!({"role":"assistant","stop_reason":"aborted"}),
-                ),
-                ("agent_start", json!({})),
-                ("agent_settled", json!({})),
-            ],
-        };
-        for (index, (name, patch)) in cases.into_iter().enumerate() {
-            let result = setup.apply(
-                &event(provider, name, "run", patch),
-                &format!("{:020}", 300 + index),
-            );
+    let sentinel = "SYNTHETIC-PRIVATE-SENTINEL";
+    let check = |provider: &str, end_kind: &str, fail_kind: &str, cases: Value| {
+        let fx = Fixture::started(provider, "run");
+        for (i, row) in cases.as_array().unwrap().iter().enumerate() {
+            let name = row[0].as_str().unwrap();
+            let r = fx.hook(name, row[1].clone(), 300 + i as u64);
             // A prompt already tints the pane `thinking`, so the first tool call
             // of the same turn repeats it and is skipped rather than republished.
             assert!(
-                matches!(result.disposition.as_str(), "applied" | "skipped"),
-                "{provider}:{name} {}",
-                result.disposition
+                matches!(r.disposition.as_str(), "applied" | "skipped"),
+                "{provider}:{name}"
             );
-            assert!(!setup.binding_dir(provider, "run").join("end.json").exists());
+            assert!(!fx.has("end.json"));
         }
-        let raw =
-            fs::read_to_string(setup.binding_dir(provider, "run").join("lifecycle.json")).unwrap();
-        assert!(!raw.contains("SYNTHETIC-PRIVATE-SENTINEL"));
-        assert!(raw.contains("prompt_submitted"));
-        assert!(raw.contains(if provider == "pi" {
-            "run_settled"
-        } else {
-            "response_finished"
-        }));
-        assert!(raw.contains(if provider == "codex" {
-            "user_interrupt"
-        } else {
-            "attempt_outcome"
-        }));
-    }
-    for patch in [
+        let raw = fx.text("lifecycle.json");
+        assert!(!raw.contains(sentinel));
+        for expected in ["prompt_submitted", end_kind, fail_kind] {
+            assert!(raw.contains(expected), "{provider}: missing {expected}");
+        }
+    };
+    check(
+        "claude",
+        "response_finished",
+        "attempt_outcome",
+        json!([
+            ["UserPromptSubmit", {"prompt": sentinel}],
+            ["StopFailure", {"error": "rate_limit", "error_details": sentinel}],
+            ["PreToolUse", {"tool_name": "Read", "tool_use_id": "retry"}],
+            ["Stop", {"stop_hook_active": true}],
+        ]),
+    );
+    check(
+        "codex",
+        "response_finished",
+        "user_interrupt",
+        json!([
+            ["UserPromptSubmit", {"turn_id": "turn-1", "prompt": sentinel}],
+            ["Interrupt", {"turn_id": "turn-1"}],
+            ["PreToolUse", {"tool_name": "shell", "tool_use_id": "retry", "turn_id": "turn-2"}],
+            ["Stop", {"stop_hook_active": false, "turn_id": "turn-2"}],
+        ]),
+    );
+    check(
+        "pi",
+        "run_settled",
+        "attempt_outcome",
+        json!([
+            ["input", {"source": "extension"}],
+            ["message_end", {"role": "assistant", "stop_reason": "aborted"}],
+            ["agent_start", {}],
+            ["agent_settled", {}],
+        ]),
+    );
+    for p in [
         json!({"role":"user","stop_reason":"error"}),
         json!({"role":"assistant","stop_reason":"stop"}),
     ] {
         assert_eq!(
-            event("pi", "message_end", "run", patch).action,
+            event("pi", "message_end", "run", p).action,
             ProviderAction::Ignored
         );
     }
@@ -1128,144 +1301,89 @@ fn actual_pi_runner_dispatches_through_the_real_writer() {
     // from a claiming shell does: the writer it starts is checked against
     // that terminal in the kernel's process table.
     let (master, slave) = pty::open_pty();
-    let mut name = [0_u8; 1024];
-    assert_eq!(
-        unsafe { libc::ttyname_r(slave, name.as_mut_ptr().cast(), name.len()) },
-        0
-    );
-    let tty_path = std::ffi::CStr::from_bytes_until_nul(&name)
-        .expect("terminal name")
-        .to_str()
-        .expect("terminal name is UTF-8")
-        .to_owned();
-    setup.tty.fingerprint =
-        wezterm_attention::identity::tty_fingerprint(&tty_path).expect("terminal fingerprint");
+    let tty_path = wezterm_attention::wezterm::tty_path_from_fd(slave).expect("terminal name");
+    setup.tty.fingerprint = wezterm_attention::identity::tty_fingerprint(&tty_path).unwrap();
     setup.tty.path = tty_path.clone();
-    setup.panes.set(Some(vec![PaneRow {
-        pane_id: "42".to_owned(),
+    let row = PaneRow {
+        pane_id: "42".into(),
         tty_name: Some(tty_path),
-    }]));
+    };
+    setup.panes.set(Some(vec![row]));
     setup.claim();
-    let bridge_root = bridge_dir(&setup, "bridge");
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let bridge = bridge_dir(&setup, "bridge");
     let node = executables::resolve("node");
-    let mut command = Command::new(&node);
-    command
-        .env_clear()
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/javascript/pi_lifecycle_runtime.mjs");
+    let mut cmd = Command::new(&node);
+    cmd.env_clear()
         .envs(&setup.env)
         .env("PATH", executables::child_path(&[], &[&node]))
-        .env("WEZTERM_ATTENTION_ROOT", &bridge_root)
-        .arg(root.join("tests/javascript/pi_lifecycle_runtime.mjs"));
+        .env("WEZTERM_ATTENTION_ROOT", &bridge)
+        .arg(script);
     if let Ok(runtime) = std::env::var("ATTENTION_PI_RUNTIME_ROOT") {
-        command.env("ATTENTION_PI_RUNTIME_ROOT", runtime);
+        cmd.env("ATTENTION_PI_RUNTIME_ROOT", runtime);
     }
     unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, move || {
             if libc::setsid() == -1 || libc::ioctl(slave, libc::TIOCSCTTY as _, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    let output = command.output().unwrap();
+    let output = cmd.output().unwrap();
     unsafe {
         libc::close(master);
         libc::close(slave);
     }
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let raw =
-        fs::read_to_string(setup.binding_dir("pi", "pi-runtime").join("lifecycle.json")).unwrap();
+    assert_output_ok(&output);
+    let fx = Fixture::on(setup, "pi", "pi-runtime");
+    let raw = fx.text("lifecycle.json");
     assert!(!raw.contains("SYNTHETIC-PRIVATE-SENTINEL"));
-    let snapshot: Value = serde_json::from_str(&raw).unwrap();
-    let observations = snapshot["pools"]["general"]["observations"]
-        .as_array()
-        .unwrap();
-    assert_eq!(observations.len(), 8);
-    assert!(
-        observations
-            .iter()
-            .any(|item| item["kind"] == "compaction_attempted" && item["trigger"] == "threshold")
-    );
-    assert!(
-        observations
-            .iter()
-            .any(|item| item["kind"] == "compaction_succeeded" && item["trigger"] == "manual")
-    );
-    assert!(observations.iter().any(|item| item["kind"] == "tool_result"
-        && item["is_error"] == true
-        && item["tool_class"] == "generic"));
-    assert!(
-        observations
-            .iter()
-            .any(|item| item["kind"] == "attempt_outcome" && item["outcome"] == "aborted")
-    );
-    assert!(
-        !setup
-            .binding_dir("pi", "pi-runtime")
-            .join("end.json")
-            .exists(),
-        "reload keeps the binding"
-    );
+    let snap: Value = serde_json::from_str(&raw).unwrap();
+    let obs = snap["pools"]["general"]["observations"].as_array().unwrap();
+    assert_eq!(obs.len(), 8);
+    let expected = json!([
+        {"kind": "compaction_attempted", "trigger": "threshold"},
+        {"kind": "compaction_succeeded", "trigger": "manual"},
+        {"kind": "tool_result", "is_error": true, "tool_class": "generic"},
+        {"kind": "attempt_outcome", "outcome": "aborted"},
+    ]);
+    for want in expected.as_array().unwrap() {
+        let map = want.as_object().unwrap();
+        assert!(
+            obs.iter()
+                .any(|o| map.iter().all(|(k, v)| o.get(k) == Some(v))),
+            "missing {want}"
+        );
+    }
+    assert!(!fx.has("end.json"), "reload keeps the binding");
 }
 
 #[test]
 fn compaction_is_not_agent_completion() {
     for provider in ["claude", "codex"] {
-        let setup = Setup::started(provider, "compact");
-        setup.apply_hook(
-            provider,
+        let fx = Fixture::started(provider, "compact");
+        fx.hook(
             "PreToolUse",
-            "compact",
             json!({"tool_name":"Read", "tool_use_id":"work"}),
             300,
         );
-        let directory = setup.binding_dir(provider, "compact");
-        let badge = fs::read(directory.join("activity.json")).unwrap();
-        for (name, order) in [
-            ("PostCompact", "00000000000000000400"),
-            ("PreCompact", "00000000000000000500"),
-        ] {
-            let result = setup.apply(
-                &event(provider, name, "compact", json!({"trigger":"manual"})),
-                order,
-            );
-            assert_eq!(result.disposition, "applied");
-            assert_eq!(fs::read(directory.join("activity.json")).unwrap(), badge);
-            assert!(!directory.join("end.json").exists());
+        let badge = fx.bytes("activity.json");
+        for (name, at) in [("PostCompact", 400), ("PreCompact", 500)] {
+            fx.disp(name, json!({"trigger":"manual"}), at, "applied");
+            assert_eq!(fx.bytes("activity.json"), badge);
             // A parent stop would write the child set, even with no child.
-            assert!(!directory.join("children.json").exists());
+            assert!(!fx.has("end.json") && !fx.has("children.json"));
         }
-        let before = fs::read(directory.join("lifecycle.json")).unwrap();
-        setup.apply_hook(
-            provider,
-            "SessionStart",
-            "compact",
-            json!({"source":"compact"}),
-            600,
-        );
-        assert_eq!(
-            fs::read(directory.join("lifecycle.json")).unwrap(),
-            before,
-            "compact metadata does not rebind evidence"
-        );
-        let bad = setup.apply_hook(
-            provider,
-            "PreCompact",
-            "compact",
-            json!({"trigger":"overflow"}),
-            700,
-        );
-        assert_eq!(bad.disposition, "partial");
-        assert_eq!(fs::read(directory.join("lifecycle.json")).unwrap(), before);
+        let before = fx.bytes("lifecycle.json");
+        fx.hook("SessionStart", json!({"source":"compact"}), 600);
+        assert_eq!(fx.bytes("lifecycle.json"), before, "compact keeps evidence");
+        fx.disp("PreCompact", json!({"trigger":"overflow"}), 700, "partial");
+        assert_eq!(fx.bytes("lifecycle.json"), before);
     }
-    assert_eq!(
-        event("pi", "session_compact_failed", "compact", json!({})).action,
-        ProviderAction::Ignored
-    );
+    let ev = event("pi", "session_compact_failed", "compact", json!({}));
+    assert_eq!(ev.action, ProviderAction::Ignored);
 }
 
 #[test]
@@ -1273,67 +1391,70 @@ fn byte_pressure_is_pool_local_with_maximal_valid_metadata() {
     use wezterm_attention::observations::{
         Actor, NativeCorrelation, ObservationBody, ResultSurface, ToolClass,
     };
+    let s256 = |c: &str| c.repeat(256);
     for requests in [false, true] {
-        let mut snapshot: LifecycleSnapshot =
-            serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone())
-                .unwrap();
-        snapshot.provider = wezterm_attention::protocol::Provider::Claude;
-        let mut item = snapshot.pools.general.observations[0].clone();
-        item.source_version = Some("v".repeat(256));
-        let agent_id = "a".repeat(256);
+        let mut snap = sample_snapshot("tool_preflight");
+        snap.provider = wezterm_attention::protocol::Provider::Claude;
+        let mut item = snap.pools.general.observations[0].clone();
+        item.source_version = Some(s256("v"));
+        let agent_id = s256("a");
         item.actor = Actor::Child {
-            agent_key: wezterm_attention::protocol::sha256_hex(agent_id.as_bytes()),
+            agent_key: key_hex(&agent_id),
             agent_id,
         };
         item.correlation = Some(NativeCorrelation {
-            tool_call_id: Some("t".repeat(256)),
-            turn_id: Some("n".repeat(256)),
-            message_id: Some("m".repeat(256)),
+            tool_call_id: Some(s256("t")),
+            turn_id: Some(s256("n")),
+            message_id: Some(s256("m")),
             ..Default::default()
         });
-        if requests {
-            item.source_event = "PermissionRequest".into();
-            item.body = ObservationBody::ApprovalRequested {
-                tool_name: Some("x".repeat(256)),
-            };
+        (item.source_event, item.body) = if requests {
+            (
+                "PermissionRequest".into(),
+                ObservationBody::ApprovalRequested {
+                    tool_name: Some(s256("x")),
+                },
+            )
         } else {
-            item.source_event = "PostToolUse".into();
-            item.body = ObservationBody::ToolResult {
-                tool_name: "x".repeat(256),
-                tool_class: ToolClass::Generic,
-                question_mode: None,
-                result_surface: ResultSurface::SuccessHook,
-                is_error: Some(false),
-                interrupted: Some(false),
-            };
-        }
+            (
+                "PostToolUse".into(),
+                ObservationBody::ToolResult {
+                    tool_name: s256("x"),
+                    tool_class: ToolClass::Generic,
+                    question_mode: None,
+                    result_surface: ResultSurface::SuccessHook,
+                    is_error: Some(false),
+                    interrupted: Some(false),
+                },
+            )
+        };
         let size = serde_json::to_vec(&item).unwrap().len();
         assert!(
             size <= 2048 && size * 64 > 122880,
             "metadata must exercise bytes before count: {size}"
         );
         let other = if requests {
-            snapshot.pools.general.clone()
+            snap.pools.general.clone()
         } else {
-            snapshot.pools.requests.clone()
+            snap.pools.requests.clone()
         };
-        for index in 0..80 {
-            let mut candidate = item.clone();
-            candidate.observation_id = Uuid::new_v4().to_string();
-            candidate.observed_mono_ns = format!("{:020}", 1000 + index);
-            candidate.correlation.as_mut().unwrap().tool_call_id =
-                Some(format!("{}{:010}", "t".repeat(246), index));
-            snapshot.reduce(candidate, None).unwrap();
+        for i in 0..80 {
+            let mut c = item.clone();
+            c.observation_id = Uuid::new_v4().to_string();
+            c.observed_mono_ns = ns20(1000 + i);
+            c.correlation.as_mut().unwrap().tool_call_id =
+                Some(format!("{}{:010}", "t".repeat(246), i));
+            snap.reduce(c, None).unwrap();
         }
         let (changed, unchanged) = if requests {
-            (&snapshot.pools.requests, &snapshot.pools.general)
+            (&snap.pools.requests, &snap.pools.general)
         } else {
-            (&snapshot.pools.general, &snapshot.pools.requests)
+            (&snap.pools.general, &snap.pools.requests)
         };
         assert_eq!(unchanged, &other);
         assert!(changed.observations.len() < 64 && changed.retention_floor_mono_ns.is_some());
-        let value = serde_json::to_value(&snapshot).unwrap();
-        wezterm_attention::protocol::validate_record(&value, Some("lifecycle_snapshot")).unwrap();
+        wezterm_attention::protocol::validate_record(&json!(snap), Some("lifecycle_snapshot"))
+            .unwrap();
     }
 }
 
@@ -1341,7 +1462,7 @@ fn codex_source(test: &str) -> Option<String> {
     // An empty value is absent, matching the full gate's environment check.
     let source = std::env::var("ATTENTION_CODEX_SOURCE")
         .ok()
-        .filter(|value| !value.is_empty());
+        .filter(|v| !v.is_empty());
     if source.is_none() {
         eprintln!("SKIPPED {test}: set ATTENTION_CODEX_SOURCE to a Codex checkout to run it");
     }
@@ -1351,9 +1472,8 @@ fn codex_source(test: &str) -> Option<String> {
 fn codex_probe(setup: &Setup, bridge: &Path, source: &str) -> Command {
     let node = executables::resolve("node");
     let codex = executables::resolve("codex");
-    let mut command = Command::new(&node);
-    command
-        .env_clear()
+    let mut cmd = Command::new(&node);
+    cmd.env_clear()
         .envs(&setup.env)
         .env("PATH", executables::child_path(&[], &[&node, &codex]))
         // Node and Codex may both exist in either directory on PATH.
@@ -1364,48 +1484,38 @@ fn codex_probe(setup: &Setup, bridge: &Path, source: &str) -> Command {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/javascript/lifecycle_contact_probe.mjs"),
         );
-    command
+    cmd
 }
 
 #[track_caller]
 fn codex_report(output: &Output) -> Value {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).expect("Codex probe report")
+    assert_output_ok(output);
+    stdout_json(output)
 }
 
 #[test]
 fn native_codex_async_tool_hooks_reach_the_snapshot() {
-    let Some(codex_source) = codex_source("native_codex_async_tool_hooks_reach_the_snapshot")
-    else {
+    let Some(src) = codex_source("native_codex_async_tool_hooks_reach_the_snapshot") else {
         return;
     };
     let setup = Setup::claimed();
     let bridge = bridge_dir(&setup, "native-bridge");
-    let output = codex_probe(&setup, &bridge, &codex_source)
-        .output()
-        .unwrap();
-    let report = codex_report(&output);
-    let session = report["session_id"].as_str().unwrap();
-    let record: Value = read_json_file(setup.binding_dir("codex", session).join("lifecycle.json"));
+    let report = codex_report(&codex_probe(&setup, &bridge, &src).output().unwrap());
+    let fx = Fixture::on(setup, "codex", report["session_id"].as_str().unwrap());
+    let obs = fx.json("lifecycle.json")["pools"]["requests"]["observations"].clone();
     assert!(
-        record["pools"]["requests"]["observations"]
-            .as_array()
+        obs.as_array()
             .unwrap()
             .iter()
-            .any(|item| item["kind"] == "tool_result" && item["question_mode"] == "nonblocking")
+            .any(|i| i["kind"] == "tool_result" && i["question_mode"] == "nonblocking")
     );
-    check_lifecycle_smoke(&setup, "native-consumer-smoke", Some("publication"));
+    check_lifecycle_smoke(&fx, "native-consumer-smoke", Some("publication"));
 }
 
 #[test]
 #[ignore = "requires test-only xterm/headless; the full gate supplies its module path"]
 fn native_codex_queued_input_is_not_blocked_by_a_pending_question() {
-    let Some(codex_source) =
-        codex_source("native_codex_queued_input_is_not_blocked_by_a_pending_question")
+    let Some(src) = codex_source("native_codex_queued_input_is_not_blocked_by_a_pending_question")
     else {
         return;
     };
@@ -1413,106 +1523,84 @@ fn native_codex_queued_input_is_not_blocked_by_a_pending_question() {
     let bridge = bridge_dir(&setup, "native-ui-bridge");
     let module = std::env::var("ATTENTION_XTERM_MODULE")
         .expect("set the disposable xterm/headless module path");
-    let output = codex_probe(&setup, &bridge, &codex_source)
+    let out = codex_probe(&setup, &bridge, &src)
         .env("ATTENTION_NATIVE_UI", "1")
         .env("ATTENTION_XTERM_MODULE", module)
         .output()
         .unwrap();
-    let report = codex_report(&output);
-    assert_eq!(report["ui_question_and_queue"], true);
-    assert_eq!(report["queue_drained"], true);
-    assert_eq!(report["exact_prompt_deliveries"], true);
+    assert_fields(
+        &codex_report(&out),
+        json!({"ui_question_and_queue": true, "queue_drained": true, "exact_prompt_deliveries": true}),
+    );
 }
 
 #[test]
 fn every_active_lifecycle_row_reaches_the_production_writer() {
     let registry: Value =
         serde_json::from_str(include_str!("../fixtures/lifecycle/contact-cases.json")).unwrap();
+    let sentinel = "SYNTHETIC-PRIVATE-SENTINEL";
     for row in registry["rows"].as_array().unwrap() {
         for case in row["cases"].as_array().unwrap() {
             let provider = case["provider"].as_str().unwrap();
-            let setup = Setup::started(provider, "coverage");
+            let fx = Fixture::started(provider, "coverage");
             let name = case["event"].as_str().unwrap();
             let mut patch = case["patch"].clone();
             if provider == "agy" {
                 if patch.get("lastUserInput").is_none() {
-                    patch["lastUserInput"] = json!("SYNTHETIC-PRIVATE-SENTINEL");
+                    patch["lastUserInput"] = json!(sentinel);
                 }
                 if name == "PreInvocation" && patch.get("transcriptPath").is_none() {
-                    let tx = setup._scratch.0.join("agy-coverage-transcript.jsonl");
-                    fs::write(
-                        &tx,
-                        format!(
-                            "{}\n",
-                            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "SYNTHETIC-PRIVATE-SENTINEL"})
-                        ),
-                    )
-                    .unwrap();
+                    let tx = fx._scratch.0.join("agy-coverage-transcript.jsonl");
+                    let line = json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": sentinel});
+                    fs::write(&tx, format!("{line}\n")).unwrap();
                     patch["transcriptPath"] = json!(tx.to_string_lossy());
                 }
                 if let Some(parent_id) = case.get("child_of").and_then(Value::as_str) {
-                    let child_id = patch["conversationId"].as_str().unwrap();
-                    let brain = setup._scratch.0.join("agy-contact").join("brain");
-                    let child_dir =
-                        write_agy_child_link(&brain, parent_id, child_id, "worker", "self");
-                    patch["artifactDirectoryPath"] = json!(child_dir.to_string_lossy());
+                    let brain = fx._scratch.0.join("agy-contact").join("brain");
+                    let cid = patch["conversationId"].as_str().unwrap();
+                    let dir = write_agy_child_link(&brain, parent_id, cid, "worker", "self");
+                    patch["artifactDirectoryPath"] = json!(dir.to_string_lossy());
                 }
             } else {
-                patch["prompt"] = json!("SYNTHETIC-PRIVATE-SENTINEL");
-                patch["tool_input"] = json!({"private":"SYNTHETIC-PRIVATE-SENTINEL"});
+                patch["prompt"] = json!(sentinel);
+                patch["tool_input"] = json!({"private": sentinel});
             }
-            let output = run_hook(
-                &setup,
-                &["hooks", "event", provider, name, "--strict"],
-                &payload(provider, name, "coverage", patch),
-            );
+            let out = fx.run_strict(name, patch);
             assert!(
-                output.status.success(),
+                out.status.success(),
                 "{} {provider} {name}: {}",
                 row["id"],
-                String::from_utf8_lossy(&output.stderr)
+                String::from_utf8_lossy(&out.stderr)
             );
-            assert!(output.stdout.is_empty());
-            let directory = setup.binding_dir(provider, "coverage");
+            assert!(out.stdout.is_empty());
             // A case with an agent id or child_of is a subagent's
             // event, and a subagent's observations have their own snapshot.
             let from_child =
                 case["patch"].get("agent_id").is_some() || case.get("child_of").is_some();
-            let file = if from_child {
+            let raw = fx.text(if from_child {
                 "children-lifecycle.json"
             } else {
                 "lifecycle.json"
-            };
-            let raw = fs::read_to_string(directory.join(file)).unwrap();
-            assert!(!raw.contains("SYNTHETIC-PRIVATE-SENTINEL"));
-            let snapshot: LifecycleSnapshot = serde_json::from_str(&raw).unwrap();
-            let observation = snapshot
-                .pools
+            });
+            assert!(!raw.contains(sentinel));
+            let snap: LifecycleSnapshot = serde_json::from_str(&raw).unwrap();
+            let p = &snap.pools;
+            let obs = p
                 .requests
                 .observations
                 .iter()
-                .chain(&snapshot.pools.general.observations)
-                .find(|item| item.body.kind() == case["kind"].as_str().unwrap())
+                .chain(&p.general.observations)
+                .find(|i| i.body.kind() == case["kind"].as_str().unwrap())
                 .unwrap();
-            assert_eq!(observation.source_event, name);
+            assert_eq!(obs.source_event, name);
             if from_child && name == "PreToolUse" {
-                assert!(
-                    !directory.join("activity.json").exists(),
-                    "child work cannot become lead activity"
-                );
+                assert!(!fx.has("activity.json"), "child work cannot become lead");
             }
             if from_child && name == "PermissionRequest" {
-                let activity: Value = read_json_file(directory.join("activity.json"));
-                assert_eq!(
-                    activity["type"], "notify",
-                    "a child waiting for permission waits for the user"
-                );
+                assert_eq!(fx.shown(), "notify", "child waiting waits for user");
             }
             if case["patch"]["notification_type"] == "elicitation_url_dialog" {
-                assert!(
-                    !directory.join("activity.json").exists(),
-                    "new URL notice cannot create a badge"
-                );
+                assert!(!fx.has("activity.json"), "URL notice creates no badge");
             }
         }
     }
@@ -1520,87 +1608,57 @@ fn every_active_lifecycle_row_reaches_the_production_writer() {
 
 #[test]
 fn launch_rotation_after_resolution_cannot_add_old_execution_facts() {
-    struct PausingClock {
-        entered: std::sync::Barrier,
-        released: std::sync::Barrier,
-    }
+    struct PausingClock(std::sync::Barrier, std::sync::Barrier);
     impl Clock for PausingClock {
         fn monotonic_ns20(&self) -> wezterm_attention::protocol::Result<String> {
-            Ok("00000000000000000300".into())
+            Ok(ns20(300))
         }
         fn unix_ns20(&self) -> wezterm_attention::protocol::Result<String> {
-            self.entered.wait();
-            self.released.wait();
+            self.0.wait();
+            self.1.wait();
             Ok("00000000012345678900".into())
         }
     }
-    let setup = Setup::started("codex", "old");
-    setup.apply_hook(
-        "codex",
+    let fx = Fixture::started("codex", "old");
+    fx.hook(
         "PreToolUse",
-        "old",
         json!({"tool_name":"shell","tool_use_id":"first"}),
         250,
     );
-    let path = setup.binding_dir("codex", "old").join("lifecycle.json");
-    let before = fs::read(&path).unwrap();
-    let activity = setup.binding_dir("codex", "old").join("activity.json");
-    let activity_before = fs::read(&activity).unwrap();
-    let clock = PausingClock {
-        entered: std::sync::Barrier::new(2),
-        released: std::sync::Barrier::new(2),
-    };
-    thread::scope(|scope| {
-        let pending = scope.spawn(|| {
+    let (before, act_before) = (fx.bytes("lifecycle.json"), fx.bytes("activity.json"));
+    let clock = PausingClock(std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+    let ev = fx.ev(
+        "PreToolUse",
+        json!({"tool_name":"shell","tool_use_id":"delayed"}),
+    );
+    thread::scope(|s| {
+        let pending = s.spawn(|| {
             let ports = RuntimePorts {
                 clock: &clock,
-                tty: &setup.tty,
-                panes: &setup.panes,
-                processes: &setup.processes,
-                followers: &setup.followers,
+                ..fx.ports()
             };
-            apply_provider_event(
-                &event(
-                    "codex",
-                    "PreToolUse",
-                    "old",
-                    json!({"tool_name":"shell","tool_use_id":"delayed"}),
-                ),
-                &setup.env,
-                "00000000000000000300",
-                &ports,
-            )
-            .unwrap()
+            apply_provider_event(&ev, &fx.env, &ns20(300), &ports).unwrap()
         });
-        clock.entered.wait();
-        let mut newer = setup.env.clone();
-        newer.insert(
-            "WEZTERM_ATTENTION_LAUNCH_ID".into(),
-            Uuid::new_v4().to_string(),
-        );
+        clock.0.wait();
+        let newer = fx.with_launch_id(Uuid::new_v4().to_string());
         let newer_clock = FixedClock {
             monotonic: "00000000000000001000",
             unix: "00000000012345678900",
         };
-        let ports = RuntimePorts {
+        let newer_ports = RuntimePorts {
             clock: &newer_clock,
-            tty: &setup.tty,
-            panes: &setup.panes,
-            processes: &setup.processes,
-            followers: &setup.followers,
+            ..fx.ports()
         };
-        let claimed = wezterm_attention::claim_launch(&newer, &ports);
-        clock.released.wait();
+        let claimed = wezterm_attention::claim_launch(&newer, &newer_ports);
+        clock.1.wait();
         claimed.unwrap();
-        let result = pending.join().unwrap();
-        assert_eq!(result.disposition, "ignored");
-        assert_eq!(result.diagnostic.unwrap().code, DiagnosticCode::ClaimStale);
+        assert_diag(&pending.join().unwrap(), "ignored", "claim_stale");
     });
-    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(fx.bytes("lifecycle.json"), before);
     assert_eq!(
-        fs::read(activity).unwrap(),
-        activity_before,
-        "a refused event writes nothing into the launch it was resolved against"
+        fx.bytes("activity.json"),
+        act_before,
+        "refused event writes nothing"
     );
 }
 
@@ -1613,9 +1671,9 @@ fn live_child_ids(setup: &Setup, provider: &str, session: &str) -> Vec<String> {
     let set: Value = serde_json::from_slice(&bytes).expect("child set JSON");
     set["live"]
         .as_array()
-        .expect("live children")
+        .unwrap()
         .iter()
-        .map(|child| child["agent_id"].as_str().unwrap().to_owned())
+        .map(|c| c["agent_id"].as_str().unwrap().into())
         .collect()
 }
 
@@ -1630,24 +1688,11 @@ fn write_agy_child_link(
     let child_dir = brain_root.join(child_id);
     let mdir = child_dir.join(".system_generated").join("messages");
     fs::create_dir_all(&mdir).unwrap();
-    let args_json = json!({"Role": role, "TypeName": type_name}).to_string();
-    fs::write(
-        mdir.join("0001.json"),
-        serde_json::to_vec(&json!({
-            "sender": parent_id,
-            "sourceMetadata": {
-                "tool": {
-                    "conversationId": parent_id,
-                    "toolCall": {
-                        "name": "invoke_subagent",
-                        "argumentsJson": args_json
-                    }
-                }
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    let args = json!({"Role": role, "TypeName": type_name}).to_string();
+    write_json_bytes(
+        &mdir.join("0001.json"),
+        &json!({"sender": parent_id, "sourceMetadata": {"tool": {"conversationId": parent_id, "toolCall": {"name": "invoke_subagent", "argumentsJson": args}}}}),
+    );
     child_dir
 }
 
@@ -1673,32 +1718,18 @@ fn event_hook(
 
 fn payload(provider: &str, event: &str, session: &str, patch: Value) -> Value {
     let mut value = match provider {
-        "pi" => json!({
-            "session_id": session,
-            "session_file": "/tmp/pi.jsonl",
-            "cwd": "/tmp/project",
-            "model": "model-a"
-        }),
-        "agy" => json!({
-            "conversationId": session,
-            "transcriptPath": "/tmp/agy.jsonl",
-            "cwd": "/tmp/project",
-            "hookEventName": event,
-            "modelName": "gemini-3.8-flash-medium",
-            "lastUserInput": "hello"
-        }),
-        _ => json!({
-            "session_id": session,
-            "transcript_path": "/tmp/session.jsonl",
-            "cwd": "/tmp/project",
-            "hook_event_name": event,
-            "model": "model-a"
-        }),
+        "pi" => {
+            json!({"session_id": session, "session_file": "/tmp/pi.jsonl", "cwd": "/tmp/project", "model": "model-a"})
+        }
+        "agy" => {
+            json!({"conversationId": session, "transcriptPath": "/tmp/agy.jsonl", "cwd": "/tmp/project", "hookEventName": event, "modelName": "gemini-3.8-flash-medium", "lastUserInput": "hello"})
+        }
+        _ => {
+            json!({"session_id": session, "transcript_path": "/tmp/session.jsonl", "cwd": "/tmp/project", "hook_event_name": event, "model": "model-a"})
+        }
     };
     if let (Some(target), Some(source)) = (value.as_object_mut(), patch.as_object()) {
-        for (key, item) in source {
-            target.insert(key.clone(), item.clone());
-        }
+        target.extend(source.clone());
     }
     value
 }
@@ -1713,7 +1744,7 @@ fn event(provider: &str, name: &str, session: &str, patch: Value) -> ProviderEve
 }
 
 fn load_fixture(name: &str) -> Value {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/providers")
         .join(format!("{name}.json"));
     read_json_file(path)
@@ -1734,65 +1765,59 @@ fn provider_fixture_payload(provider: &str, fixture: &Value, case: &Value) -> Va
 
 #[test]
 fn provider_fixtures_equal_the_closed_action_vocabulary() {
-    let fixture_scratch = Scratch::new();
+    let scratch = Scratch::new();
     let mut seen = BTreeSet::new();
     for provider in ["claude", "codex", "pi", "agy"] {
         let fixture = load_fixture(provider);
         for case in fixture["cases"].as_array().expect("fixture cases") {
-            let mut payload = provider_fixture_payload(provider, &fixture, case);
+            let mut body = provider_fixture_payload(provider, &fixture, case);
             if provider == "agy"
                 && let Some(parent_id) = case.get("child_of").and_then(Value::as_str)
             {
-                let child_id = payload["conversationId"].as_str().unwrap();
-                let brain = fixture_scratch.0.join("agy-provider").join("brain");
-                let child_dir = write_agy_child_link(&brain, parent_id, child_id, "worker", "self");
-                payload["artifactDirectoryPath"] = json!(child_dir.to_string_lossy());
+                let brain = scratch.0.join("agy-provider").join("brain");
+                let dir = write_agy_child_link(
+                    &brain,
+                    parent_id,
+                    body["conversationId"].as_str().unwrap(),
+                    "worker",
+                    "self",
+                );
+                body["artifactDirectoryPath"] = json!(dir.to_string_lossy());
             }
-            let environment: BTreeMap<String, String> = case
+            let env: BTreeMap<String, String> = case
                 .get("env")
                 .and_then(Value::as_object)
                 .into_iter()
                 .flatten()
-                .map(|(key, value)| (key.clone(), value.as_str().unwrap_or("").to_owned()))
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_owned()))
                 .collect();
-            let parsed = parse_provider_event(
-                provider,
-                case["event"].as_str().expect("event name"),
-                &payload,
-                &environment,
-            );
-            assert_eq!(
-                parsed.action.as_str(),
-                case["expected"].as_str().expect("expected action"),
-                "{provider}:{}",
-                case["id"]
-            );
+            let parsed =
+                parse_provider_event(provider, case["event"].as_str().unwrap(), &body, &env);
+            let id = format!("{provider}:{}", case["id"]);
+            assert_eq!(parsed.action.as_str(), case["expected"], "{id}");
             assert_eq!(
                 parsed.activity_type.as_deref(),
                 case.get("activity_type").and_then(Value::as_str),
-                "{provider}:{} activity",
-                case["id"]
+                "{id}"
             );
             assert_eq!(
-                parsed.diagnostic.as_ref().map(|item| item.code.as_str()),
+                parsed.diagnostic.as_ref().map(|i| i.code.as_str()),
                 case.get("diagnostic").and_then(Value::as_str),
-                "{provider}:{} diagnostic",
-                case["id"]
+                "{id}"
             );
             // An ignored event either names what went wrong or was skipped on
             // purpose and says why; never both, never neither.
             assert_eq!(
                 parsed.skip_reason.is_some(),
                 parsed.action == ProviderAction::Ignored && parsed.diagnostic.is_none(),
-                "{provider}:{} skip reason",
-                case["id"]
+                "{id}"
             );
             seen.insert(parsed.action.as_str());
         }
     }
     let declared: BTreeSet<_> = ProviderAction::ALL
-        .iter()
-        .map(|action| action.as_str())
+        .into_iter()
+        .map(ProviderAction::as_str)
         .collect();
     assert_eq!(seen, declared);
 }
@@ -1802,93 +1827,74 @@ fn hook_description_is_exhaustive_read_only_and_pins_public_fields() {
     use wezterm_attention::providers::{HookRegistration, describe_hooks};
     let contact: Value =
         serde_json::from_str(include_str!("../fixtures/lifecycle/contact-cases.json")).unwrap();
+    let contact_cases: Vec<&Value> = contact["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|r| r["cases"].as_array().unwrap())
+        .collect();
     for provider in ["claude", "codex", "pi", "agy"] {
         let fixture = load_fixture(provider);
-        let description = describe_hooks(provider).unwrap();
-        for hook in &description.native_hooks {
-            let callback = &hook.arguments[3];
-            let mut cases = Vec::new();
-            for case in fixture["cases"]
+        let desc = describe_hooks(provider).unwrap();
+        for hook in &desc.native_hooks {
+            let cb = &hook.arguments[3];
+            let mut cases: Vec<_> = fixture["cases"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|case| case["event"] == *callback)
-            {
-                cases.push(parse_provider_event(
-                    provider,
-                    callback,
-                    &provider_fixture_payload(provider, &fixture, case),
-                    &BTreeMap::new(),
-                ));
-            }
-            for case in contact["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|row| row["cases"].as_array().unwrap())
-            {
-                if case["provider"] == provider && case["event"] == *callback {
-                    cases.push(event(
-                        provider,
-                        callback,
-                        "description-fixture",
-                        case["patch"].clone(),
-                    ));
-                }
-            }
-            assert!(!cases.is_empty(), "missing {provider}/{callback} fixture");
-            assert_eq!(
-                cases
+                .filter(|c| c["event"] == *cb)
+                .map(|c| {
+                    let body = provider_fixture_payload(provider, &fixture, c);
+                    parse_provider_event(provider, cb, &body, &BTreeMap::new())
+                })
+                .collect();
+            cases.extend(
+                contact_cases
                     .iter()
-                    .any(|case| case.action != ProviderAction::Ignored),
+                    .filter(|c| c["provider"] == provider && c["event"] == *cb)
+                    .map(|c| event(provider, cb, "description-fixture", c["patch"].clone())),
+            );
+            assert!(!cases.is_empty(), "missing {provider}/{cb} fixture");
+            let active = cases.iter().any(|c| c.action != ProviderAction::Ignored);
+            assert_eq!(
+                active,
                 hook.registration == HookRegistration::Register,
-                "{provider}/{callback}"
+                "{provider}/{cb}"
             );
             assert_eq!(&hook.arguments[..3], &["hooks", "event", provider]);
         }
-        let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+        let out = Command::new(env!("CARGO_BIN_EXE_attention"))
             .env_clear()
             .env("WEZTERM_ATTENTION_DIR", "invalid-relative-root")
             .args(["hooks", "describe", "--provider", provider, "--json"])
             .output()
             .unwrap();
-        assert!(output.status.success());
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(response["schema"], 1);
-        assert_eq!(response["complete"], true);
+        assert!(out.status.success());
+        let res = stdout_json(&out);
+        assert_fields(&res, json!({"schema": 1, "complete": true}));
+        assert_eq!(res["result"], json!(desc));
         assert_eq!(
-            response["result"],
-            serde_json::to_value(&description).unwrap()
-        );
-        assert_eq!(
-            response["result"].get("extension_entrypoint").is_some(),
+            res["result"].get("extension_entrypoint").is_some(),
             provider == "pi"
         );
-        for row in response["result"]["native_hooks"].as_array().unwrap() {
-            assert_eq!(
-                row.as_object()
-                    .unwrap()
-                    .keys()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-                vec!["arguments", "native_event", "registration"]
-            );
+        for row in res["result"]["native_hooks"].as_array().unwrap() {
+            assert_eq!(obj_keys(row), ["arguments", "native_event", "registration"]);
         }
     }
     assert!(describe_hooks("unknown").is_err());
-    let pi = describe_hooks("pi").unwrap();
+    let pi_hooks = describe_hooks("pi").unwrap().native_hooks;
     assert!(
-        pi.native_hooks
+        pi_hooks
             .iter()
-            .any(|row| row.native_event == "wezterm-attention:mark" && row.arguments[3] == "bus")
+            .any(|r| r.native_event == "wezterm-attention:mark" && r.arguments[3] == "bus")
     );
-    for (provider, callback) in [
+    for (p, cb) in [
         ("claude", "Interrupt"),
         ("codex", "StopFailure"),
         ("pi", "Stop"),
     ] {
         assert_eq!(
-            event(provider, callback, "unsupported", json!({})).action,
+            event(p, cb, "unsupported", json!({})).action,
             ProviderAction::Ignored
         );
     }
@@ -1896,30 +1902,27 @@ fn hook_description_is_exhaustive_read_only_and_pins_public_fields() {
 
 /// The first JSON code block in the setup guide's section headed `heading`.
 fn setup_json_block(heading: &str) -> Value {
-    let guide = include_str!("../../docs/setup.md");
-    let section = guide
+    let section = include_str!("../../docs/setup.md")
         .split("\n## ")
-        .find(|section| section.starts_with(&format!("{heading}\n")))
+        .find(|s| s.starts_with(&format!("{heading}\n")))
         .unwrap_or_else(|| panic!("docs/setup.md has no section headed {heading:?}"));
     let block = section
         .split_once("```json\n")
         .and_then(|(_, rest)| rest.split_once("\n```"))
-        .map(|(block, _)| block)
+        .map(|(b, _)| b)
         .unwrap_or_else(|| panic!("docs/setup.md section {heading:?} has no JSON block"));
-    serde_json::from_str(block)
-        .unwrap_or_else(|error| panic!("docs/setup.md section {heading:?}: {error}"))
+    serde_json::from_str(block).unwrap_or_else(|e| panic!("docs/setup.md section {heading:?}: {e}"))
 }
 
 // A consumer switches on the codes the consumer guide lists, so the list holds
 // every code the manifest defines and no other.
 #[test]
 fn consumer_guide_lists_every_diagnostic_code() {
-    let guide = include_str!("../../docs/consumer-guide.md");
-    let list = guide
+    let list = include_str!("../../docs/consumer-guide.md")
         .lines()
-        .find_map(|line| line.strip_prefix("**Diagnostic codes.**"))
-        .and_then(|paragraph| paragraph.split_once(" emits these `code` values: "))
-        .and_then(|(_, rest)| rest.split_once(". The set is open"))
+        .find_map(|l| l.strip_prefix("**Diagnostic codes.**"))
+        .and_then(|p| p.split_once(" emits these `code` values: "))
+        .and_then(|(_, r)| r.split_once(". The set is open"))
         .map(|(list, _)| list)
         .expect("consumer guide has a Diagnostic codes paragraph");
     let listed: BTreeSet<String> = list
@@ -1928,13 +1931,11 @@ fn consumer_guide_lists_every_diagnostic_code() {
         .step_by(2)
         .map(str::to_owned)
         .collect();
-    assert_eq!(
-        listed,
-        wezterm_attention::protocol::manifest()
-            .unwrap()
-            .enums
-            .diagnostic_codes
-    );
+    let expected = &wezterm_attention::protocol::manifest()
+        .unwrap()
+        .enums
+        .diagnostic_codes;
+    assert_eq!(&listed, expected);
 }
 
 // The setup guide's hook blocks are what users paste into their agent's settings,
@@ -1951,41 +1952,38 @@ fn setup_guide_hook_blocks_register_exactly_the_described_rows() {
             .unwrap()
             .native_hooks
             .into_iter()
-            .filter(|row| row.registration == HookRegistration::Register)
-            .map(|row| {
-                let command = format!(
-                    "WEZTERM_ATTENTION_HOST_PID=$PPID exec attention {}",
-                    row.arguments.join(" ")
-                );
-                (row.native_event, command)
+            .filter(|r| r.registration == HookRegistration::Register)
+            .map(|r| {
+                let args = r.arguments.join(" ");
+                (
+                    r.native_event,
+                    format!("WEZTERM_ATTENTION_HOST_PID=$PPID exec attention {args}"),
+                )
             })
             .collect();
-        let block = setup_json_block(heading);
-        let registered: BTreeMap<String, String> = block["hooks"]
+        let registered: BTreeMap<String, String> = setup_json_block(heading)["hooks"]
             .as_object()
             .unwrap_or_else(|| panic!("{heading}: no hooks object"))
             .iter()
-            .map(|(event, groups)| {
+            .map(|(ev, groups)| {
                 let [group] = groups.as_array().map(Vec::as_slice).unwrap_or_default() else {
-                    panic!("{heading}/{event}: expected one matcher group");
+                    panic!("{heading}/{ev}: expected one matcher group");
                 };
                 let [hook] = group
                     .as_object()
-                    .filter(|group| group.len() == 1)
-                    .and_then(|group| group["hooks"].as_array())
+                    .filter(|g| g.len() == 1)
+                    .and_then(|g| g["hooks"].as_array())
                     .map(Vec::as_slice)
                     .unwrap_or_default()
                 else {
-                    panic!("{heading}/{event}: expected one hook and nothing else");
+                    panic!("{heading}/{ev}: expected one hook and nothing else");
                 };
-                let fields: Vec<&str> = hook
-                    .as_object()
-                    .map(|hook| hook.keys().map(String::as_str).collect())
-                    .unwrap_or_default();
-                assert_eq!(fields, ["command", "type"], "{heading}/{event}");
-                assert_eq!(hook["type"], "command", "{heading}/{event}");
-                let command = hook["command"].as_str().unwrap_or_default().to_owned();
-                (event.clone(), command)
+                assert_eq!(obj_keys(hook), ["command", "type"], "{heading}/{ev}");
+                assert_eq!(hook["type"], "command", "{heading}/{ev}");
+                (
+                    ev.clone(),
+                    hook["command"].as_str().unwrap_or_default().to_owned(),
+                )
             })
             .collect();
         assert_eq!(registered, described, "{heading}");
@@ -1995,224 +1993,127 @@ fn setup_guide_hook_blocks_register_exactly_the_described_rows() {
 #[test]
 fn nested_startup_conflicts_and_nested_resume_replaces() {
     let setup = Setup::claimed();
-    let initial = event(
-        "claude",
-        "SessionStart",
-        "session-a",
-        json!({"source":"startup"}),
+    let start =
+        |s, src, at| setup.apply_hook("claude", "SessionStart", s, json!({"source": src}), at);
+    assert_eq!(start("session-a", "startup", 200).disposition, "applied");
+    assert_diag(
+        &start("session-b", "startup", 300),
+        "conflict",
+        "binding_conflict",
     );
-    assert_eq!(
-        setup.apply(&initial, "00000000000000000200").disposition,
-        "applied"
-    );
-    let nested = event(
-        "claude",
-        "SessionStart",
-        "session-b",
-        json!({"source":"startup"}),
-    );
-    let conflict = setup.apply(&nested, "00000000000000000300");
-    assert_eq!(conflict.disposition, "conflict");
-    assert_eq!(
-        conflict.diagnostic.as_ref().map(|item| item.code.as_str()),
-        Some("binding_conflict")
-    );
-    let resume = event(
-        "claude",
-        "SessionStart",
-        "session-b",
-        json!({"source":"resume"}),
-    );
-    assert_eq!(
-        setup.apply(&resume, "00000000000000000400").disposition,
-        "replaced"
-    );
-    let (rows, _) = read_bindings(&setup.state_root()).expect("bindings");
+    assert_eq!(start("session-b", "resume", 400).disposition, "replaced");
+    let (rows, _) = read_bindings(&setup.state_root()).unwrap();
     assert!(
         rows.iter()
-            .any(|row| row.provider_session_id == "session-b" && row.current)
+            .any(|r| r.provider_session_id == "session-b" && r.current)
     );
 }
 
 #[test]
 fn prompt_return_clears_lead_only_and_newer_hook_reactivates() {
-    let setup = Setup::started("claude", "session-a");
-    let thinking = event(
-        "claude",
+    let fx = Fixture::started("claude", "session-a");
+    fx.hook("PreToolUse", json!({"tool_name":"Bash"}), 300);
+    fx.hook(
         "PreToolUse",
-        "session-a",
-        json!({"tool_name":"Bash"}),
-    );
-    setup.apply(&thinking, "00000000000000000300");
-    let child = event(
-        "claude",
-        "PreToolUse",
-        "session-a",
         json!({"tool_name":"Bash","agent_id":"child-a","agent_type":"Explore"}),
+        350,
     );
-    setup.apply(&child, "00000000000000000350");
-    let binding_dir = setup.binding_dir("claude", "session-a");
-    let activity: Value = read_json_file(binding_dir.join("activity.json"));
-    assert_eq!(activity["type"], "thinking");
+    assert_eq!(fx.shown(), "thinking");
+    assert_eq!(live_child_ids(&fx, "claude", "session-a"), ["child-a"]);
     assert_eq!(
-        live_child_ids(&setup, "claude", "session-a"),
-        vec!["child-a"]
-    );
-
-    let cleared = prompt_return(&setup.env, "00000000000000000400").expect("prompt return");
-    assert_eq!(cleared.disposition, "applied");
-    assert!(binding_dir.join("activity-clear.json").exists());
-    assert_eq!(
-        live_child_ids(&setup, "claude", "session-a"),
-        vec!["child-a"]
-    );
-    assert!(!binding_dir.join("end.json").exists());
-
-    assert_eq!(
-        setup.apply(&thinking, "00000000000000000500").disposition,
+        prompt_return(&fx.env, &ns20(400)).unwrap().disposition,
         "applied"
     );
-    let activity: Value = read_json_file(binding_dir.join("activity.json"));
-    assert!(activity.get("publication_id").is_none());
+    assert!(fx.has("activity-clear.json") && !fx.has("end.json"));
+    assert_eq!(live_child_ids(&fx, "claude", "session-a"), ["child-a"]);
+    assert_eq!(
+        fx.hook("PreToolUse", json!({"tool_name":"Bash"}), 500)
+            .disposition,
+        "applied"
+    );
+    assert!(fx.json("activity.json").get("publication_id").is_none());
 }
 
 #[test]
 fn codex_parent_stop_clears_children_with_the_same_observation() {
-    let setup = Setup::started("codex", "thread-a");
-    setup.apply_hook(
-        "codex",
-        "PreToolUse",
-        "thread-a",
-        json!({"tool_name":"shell","agent_id":"child-a","agent_type":"worker"}),
-        300,
-    );
-    setup.apply_hook(
-        "codex",
-        "PreToolUse",
-        "thread-a",
-        json!({"tool_name":"shell","agent_id":"child-b","agent_type":"worker"}),
-        350,
-    );
-    let stop = event(
-        "codex",
-        "Stop",
-        "thread-a",
-        json!({"stop_hook_active":false}),
-    );
-    assert_eq!(
-        setup.apply(&stop, "00000000000000000400").disposition,
-        "applied"
-    );
-    let set: Value = read_json_file(setup.binding_dir("codex", "thread-a").join("children.json"));
-    assert_eq!(
-        set["parent_clear"]["observed_mono_ns"],
-        "00000000000000000400"
-    );
-    assert_eq!(
-        set["parent_clear"]["removed"],
-        json!(["child-a", "child-b"])
-    );
-    assert!(live_child_ids(&setup, "codex", "thread-a").is_empty());
+    let fx = Fixture::started("codex", "thread-a");
+    for (agent, at) in [("child-a", 300), ("child-b", 350)] {
+        fx.hook(
+            "PreToolUse",
+            json!({"tool_name":"shell","agent_id":agent,"agent_type":"worker"}),
+            at,
+        );
+    }
+    assert_eq!(fx.stop(400).disposition, "applied");
+    let exp =
+        json!({"parent_clear": {"observed_mono_ns": ns20(400), "removed": ["child-a", "child-b"]}});
+    assert_fields(&fx.json("children.json"), exp);
+    assert!(live_child_ids(&fx, "codex", "thread-a").is_empty());
 }
 
 #[test]
 fn duplicate_codex_stop_keeps_a_child_newer_than_the_surviving_activity() {
-    let setup = Setup::started("codex", "thread-a");
-    let stop = event(
-        "codex",
-        "Stop",
-        "thread-a",
-        json!({"stop_hook_active":false}),
-    );
-    setup.apply(&stop, "00000000000000000300");
-    setup.apply_hook(
-        "codex",
+    let fx = Fixture::started("codex", "thread-a");
+    fx.stop(300);
+    fx.hook(
         "PreToolUse",
-        "thread-a",
         json!({"tool_name":"shell","agent_id":"child-a","agent_type":"worker"}),
         400,
     );
-    setup.apply(&stop, "00000000000000000500");
-    let set: Value = read_json_file(setup.binding_dir("codex", "thread-a").join("children.json"));
+    fx.stop(500);
     assert_eq!(
-        set["parent_clear"]["observed_mono_ns"],
-        "00000000000000000300"
+        fx.json("children.json")["parent_clear"]["observed_mono_ns"],
+        ns20(300)
     );
-    assert_eq!(live_child_ids(&setup, "codex", "thread-a"), vec!["child-a"]);
+    assert_eq!(live_child_ids(&fx, "codex", "thread-a"), ["child-a"]);
 }
 
 #[test]
 fn malformed_agent_type_is_ignored_and_long_paths_use_the_path_limit() {
-    let root = parse_provider_event(
-        "claude",
+    let claude = |name, patch| event("claude", name, "session-a", patch);
+    let act = claude("PreToolUse", json!({"tool_name":"Bash","agent_type":7}));
+    assert_eq!(act.action, ProviderAction::Activity);
+    let ch = claude(
         "PreToolUse",
-        &payload(
-            "claude",
-            "PreToolUse",
-            "session-a",
-            json!({"tool_name":"Bash","agent_type":7}),
-        ),
-        &BTreeMap::new(),
+        json!({"tool_name":"Bash","agent_id":"child-a","agent_type":""}),
     );
-    assert_eq!(root.action, ProviderAction::Activity);
-    let child = parse_provider_event(
-        "claude",
-        "PreToolUse",
-        &payload(
-            "claude",
-            "PreToolUse",
-            "session-a",
-            json!({"tool_name":"Bash","agent_id":"child-a","agent_type":""}),
-        ),
-        &BTreeMap::new(),
+    assert_eq!(
+        (ch.action, ch.agent_type),
+        (ProviderAction::ChildActive, None)
     );
-    assert_eq!(child.action, ProviderAction::ChildActive);
-    assert_eq!(child.agent_type, None);
-    let long_cwd = format!("/tmp/{}", "d".repeat(300));
-    let start = parse_provider_event(
-        "claude",
-        "SessionStart",
-        &payload(
-            "claude",
-            "SessionStart",
-            "session-a",
-            json!({"source":"startup","cwd":long_cwd}),
-        ),
-        &BTreeMap::new(),
+    let cwd = format!("/tmp/{}", "d".repeat(300));
+    let st = claude("SessionStart", json!({"source":"startup","cwd":cwd}));
+    assert_eq!(
+        (st.action, st.cwd.as_ref().map(String::len)),
+        (ProviderAction::Binding, Some(305))
     );
-    assert_eq!(start.action, ProviderAction::Binding);
-    assert_eq!(start.cwd.as_ref().map(String::len), Some(305));
 }
 
 #[test]
 fn stale_pi_clear_preserves_newer_activity_and_review() {
-    let setup = Setup::started("pi", "pi-a");
-    let clear = event("pi", "bus", "pi-a", json!({"state":"clear"}));
-    setup.apply(&clear, "00000000000000000300");
-    setup.apply_hook("pi", "agent_start", "pi-a", json!({}), 400);
-    setup.apply_hook("pi", "bus", "pi-a", json!({"state":"review"}), 450);
-    let result = setup.apply(&clear, "00000000000000000250");
-    assert_eq!(result.disposition, "ignored");
-    let review = setup.review_path("pi-bus");
-    assert!(review.exists());
+    let fx = Fixture::started("pi", "pi-a");
+    let clear = fx.ev("bus", json!({"state":"clear"}));
+    fx.apply_at(&clear, 300);
+    fx.plain("agent_start", 400);
+    fx.hook("bus", json!({"state":"review"}), 450);
+    assert_eq!(fx.apply_at(&clear, 250).disposition, "ignored");
+    assert!(fx.review_path("pi-bus").exists());
 }
 
 #[test]
 fn a_settle_covered_by_a_later_clear_is_ignored() {
-    let setup = Setup::started("pi", "pi-a");
-    setup.apply_hook("pi", "agent_start", "pi-a", json!({}), 300);
-    setup.apply_hook("pi", "bus", "pi-a", json!({"state":"clear"}), 500);
-    let result = setup.apply_hook("pi", "agent_settled", "pi-a", json!({}), 400);
-    assert_eq!(result.disposition, "ignored");
+    let fx = Fixture::started("pi", "pi-a");
+    fx.plain("agent_start", 300);
+    fx.hook("bus", json!({"state":"clear"}), 500);
+    assert_eq!(fx.plain("agent_settled", 400).disposition, "ignored");
 }
 
 #[test]
 fn delayed_pi_clear_cannot_remove_a_new_launch_review() {
     let setup = Setup::started("pi", "pi-a");
-    let pane = setup.pane_dir();
-    let launch = setup.launch_dir();
+    let (pane, launch) = (setup.pane_dir(), setup.launch_dir());
     let old_payload = payload("pi", "bus", "pi-a", json!({"state":"clear"}));
-
+    let review_path = setup.review_path("pi-bus");
     let (child, review_before) = with_lock(&launch.join(".lock"), Duration::from_secs(2), || {
         let mut child = rust_command(&setup)
             .args(["hooks", "event", "pi", "bus", "--strict", "--debug"])
@@ -2220,148 +2121,75 @@ fn delayed_pi_clear_cannot_remove_a_new_launch_review() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn delayed clear");
-        child
-            .stdin
-            .take()
-            .expect("clear stdin")
-            .write_all(
-                serde_json::to_string(&old_payload)
-                    .expect("payload JSON")
-                    .as_bytes(),
-            )
-            .expect("write delayed clear");
-        let lock = fs::canonicalize(launch.join(".lock")).expect("canonical lock path");
-        let mut opened = false;
-        for _ in 0..60 {
-            if process_has_open(child.id(), &lock) {
-                opened = true;
-                break;
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(old_payload.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let lock = fs::canonicalize(launch.join(".lock")).unwrap();
+        let opened = (0..60).any(|_| {
+            process_has_open(child.id(), &lock) || {
+                thread::sleep(Duration::from_millis(20));
+                false
             }
-            thread::sleep(Duration::from_millis(20));
-        }
+        });
         assert!(opened, "delayed clear opened the held launch lock");
-
-        let next_launch = "00000000-0000-4000-8000-000000000499";
-        let claim_path = pane.join("claim.json");
-        let mut claim: Value = read_json_file(&claim_path);
-        claim["launch_id"] = json!(next_launch);
-        claim["observed_mono_ns"] = json!("00000000000000000300");
-        atomic_replace(&claim_path, &claim).expect("replace claim");
-        let mut next_env = setup.env.clone();
-        next_env.insert(
-            "WEZTERM_ATTENTION_LAUNCH_ID".to_owned(),
-            next_launch.to_owned(),
-        );
-        apply_provider_event(
-            &event(
-                "pi",
-                "session_start",
-                "pi-b",
-                json!({"start_source":"startup"}),
-            ),
-            &next_env,
-            "00000000000000000400",
-            &setup.ports(),
-        )
-        .expect("start next launch");
-        apply_provider_event(
-            &event("pi", "bus", "pi-b", json!({"state":"review"})),
-            &next_env,
-            "00000000000000000500",
-            &setup.ports(),
-        )
-        .expect("write next review");
-        let review_path = pane.join("reviews").join(format!(
-            "{}.json",
-            wezterm_attention::protocol::sha256_hex(b"pi-bus")
-        ));
-        Ok((child, fs::read(review_path).expect("read next review")))
+        let next = "00000000-0000-4000-8000-000000000499";
+        patch_json_file(&pane.join("claim.json"), |c| {
+            c["launch_id"] = json!(next);
+            c["observed_mono_ns"] = json!(ns20(300));
+        });
+        let next_env = setup.with_launch_id(next);
+        for (name, patch, at) in [
+            ("session_start", json!({"start_source":"startup"}), 400),
+            ("bus", json!({"state":"review"}), 500),
+        ] {
+            let ev = event("pi", name, "pi-b", patch);
+            apply_provider_event(&ev, &next_env, &ns20(at), &setup.ports()).unwrap();
+        }
+        Ok((child, fs::read(&review_path).unwrap()))
     })
-    .expect("release delayed clear");
-    let output = child.wait_with_output().expect("wait for delayed clear");
-    assert_eq!(output.status.code(), Some(1));
-    let envelope: Value = serde_json::from_slice(&output.stderr).expect("debug envelope");
-    assert_eq!(envelope["result"]["disposition"], "ignored");
-    assert_eq!(envelope["result"]["diagnostic"]["code"], "claim_stale");
-    let review_path = pane.join("reviews").join(format!(
-        "{}.json",
-        wezterm_attention::protocol::sha256_hex(b"pi-bus")
-    ));
-    assert_eq!(
-        fs::read(review_path).expect("review remains"),
-        review_before
-    );
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let exp = json!({"result": {"disposition": "ignored", "diagnostic": {"code": "claim_stale"}}});
+    assert_fields(&stderr_json(&out), exp);
+    assert_eq!(fs::read(&review_path).unwrap(), review_before);
 }
 
 #[test]
 fn future_review_is_never_deleted_or_replaced() {
     let setup = Setup::started("pi", "pi-a");
-    let (address, _) = pane_address(&setup.env).expect("address");
-    let pane = pane_dir(&setup.state_root(), &address);
-    let owner_key = wezterm_attention::protocol::sha256_hex(b"pi-bus");
-    let review_path = pane.join("reviews").join(format!("{owner_key}.json"));
-    let future = serde_json::to_vec(&json!({
-        "kind":"review","schema":999,"address":address,
-        "owner_id":"pi-bus","owner_key":owner_key,
-        "event_id":"00000000-0000-4000-8000-000000000498"
-    }))
-    .expect("future review JSON");
-    fs::create_dir_all(review_path.parent().expect("review parent")).expect("review directory");
-    fs::write(&review_path, &future).expect("future review");
-
-    let replace_error = apply_provider_event(
-        &event("pi", "bus", "pi-a", json!({"state":"review"})),
-        &setup.env,
-        "00000000000000000300",
-        &setup.ports(),
-    )
-    .expect_err("future review cannot be replaced");
-    assert_eq!(replace_error.diagnostic.code, DiagnosticCode::FutureSchema);
-    assert_eq!(
-        fs::read(&review_path).expect("review after replace"),
-        future
-    );
-
-    let delete_error = apply_mark_clear(&setup.env, "pi-bus", "00000000000000000400")
-        .expect_err("future review cannot be deleted");
-    assert_eq!(delete_error.diagnostic.code, DiagnosticCode::FutureSchema);
-    assert_eq!(fs::read(review_path).expect("review after delete"), future);
+    let (addr, _) = pane_address(&setup.env).unwrap();
+    let review = setup.review_path("pi-bus");
+    fs::create_dir_all(review.parent().unwrap()).unwrap();
+    let body = json!({"kind":"review","schema":999,"address":addr,"owner_id":"pi-bus","owner_key":key_hex("pi-bus"),"event_id":"00000000-0000-4000-8000-000000000498"});
+    let future = write_json_bytes(&review, &body);
+    let rev = event("pi", "bus", "pi-a", json!({"state":"review"}));
+    let e1 = setup.apply_raw(&rev, 300).unwrap_err();
+    assert_eq!(e1.diagnostic.code, DiagnosticCode::FutureSchema);
+    assert_eq!(fs::read(&review).unwrap(), future);
+    let e2 = apply_mark_clear(&setup.env, "pi-bus", &ns20(400)).unwrap_err();
+    assert_eq!(e2.diagnostic.code, DiagnosticCode::FutureSchema);
+    assert_eq!(fs::read(&review).unwrap(), future);
 }
 
 #[test]
 fn fresh_manual_activity_is_fenced_by_an_existing_clear() {
-    let setup = Setup::started("pi", "pi-a");
-    setup.apply_hook("pi", "bus", "pi-a", json!({"state":"clear"}), 400);
-    let result = apply_mark_activity(
-        &setup.env,
-        "thinking",
-        "manual",
-        None,
-        None,
-        None,
-        "00000000000000000300",
-        "00000000012345678900",
-    )
-    .expect("manual mark decision");
-    assert_eq!(result.disposition, "ignored");
-    assert!(
-        !setup
-            .binding_dir("pi", "pi-a")
-            .join("activity.json")
-            .exists()
-    );
+    let fx = Fixture::started("pi", "pi-a");
+    fx.hook("bus", json!({"state":"clear"}), 400);
+    let r = fx.apply_mark("thinking", None, None, None, 300).unwrap();
+    assert_eq!(r.disposition, "ignored");
+    assert!(!fx.has("activity.json"));
 }
 
 /// Whether process `pid` holds `path` open. Linux lists a process's
 /// descriptors under /proc; macOS has no /proc, so there lsof answers.
 fn process_has_open(pid: u32, path: &std::path::Path) -> bool {
-    let descriptors = PathBuf::from(format!("/proc/{pid}/fd"));
-    if descriptors.is_dir() {
-        return fs::read_dir(descriptors).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|entry| fs::read_link(entry.path()).is_ok_and(|target| target == path))
+    let fds = PathBuf::from(format!("/proc/{pid}/fd"));
+    if fds.is_dir() {
+        return fs::read_dir(fds).is_ok_and(|es| {
+            es.flatten()
+                .any(|e| fs::read_link(e.path()).is_ok_and(|t| t == path))
         });
     }
     // `-b` has lsof avoid the kernel calls that can block (`lstat`, `readlink`
@@ -2370,12 +2198,12 @@ fn process_has_open(pid: u32, path: &std::path::Path) -> bool {
     // descriptors only at the end of that time (lsof 4.91, macOS 26.7.1,
     // measured 2026-11-24), after a hook had given up its 2 s wait for a held
     // lock and closed the file. With them the same call took 0.03 s.
-    let output = Command::new(executables::resolve("lsof"))
+    let out = Command::new(executables::resolve("lsof"))
         .args(["-b", "-w", "-a", "-p", &pid.to_string(), "-Fn"])
         .output()
         .expect("inspect open files");
     let name = format!("n{}", path.display());
-    String::from_utf8_lossy(&output.stdout)
+    String::from_utf8_lossy(&out.stdout)
         .lines()
         .any(|line| line == name)
 }
@@ -2389,25 +2217,23 @@ fn process_has_open(pid: u32, path: &std::path::Path) -> bool {
 fn real_macos_controlling_tty_path_is_rejected_in_a_pty_child() {
     const CHILD: &str = "WEZTERM_ATTENTION_REAL_TTY_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        let writer = wezterm_attention::wezterm::SystemTtyWriter;
-        let path = writer
-            .controlling_path()
-            .expect("/dev/tty opens in pty child");
-        let error = writer
-            .fingerprint(&path)
-            .expect_err("macOS /dev/tty clone must not establish pane identity");
-        assert_eq!(error.diagnostic.code, DiagnosticCode::UnsafeTty);
+        let w = wezterm_attention::wezterm::SystemTtyWriter;
+        let path = w.controlling_path().expect("/dev/tty opens in pty child");
+        assert_eq!(
+            w.fingerprint(&path).unwrap_err().diagnostic.code,
+            DiagnosticCode::UnsafeTty
+        );
         return;
     }
-    let executable = std::env::current_exe().expect("current test executable");
+    let exe = std::env::current_exe().unwrap();
     // The child needs the pty `script` allocates, never the harness's own stdin:
     // inheriting it makes this test depend on whatever else is reading the
     // terminal. `script` still allocates the pty with stdin closed.
-    let output = Command::new("/usr/bin/script")
+    let out = Command::new("/usr/bin/script")
         .args([
             "-q",
             "/dev/null",
-            executable.to_str().expect("test path"),
+            exe.to_str().unwrap(),
             "--exact",
             "real_macos_controlling_tty_path_is_rejected_in_a_pty_child",
         ])
@@ -2416,10 +2242,10 @@ fn real_macos_controlling_tty_path_is_rejected_in_a_pty_child() {
         .output()
         .expect("run pty child");
     assert!(
-        output.status.success(),
+        out.status.success(),
         "pty child failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -2427,232 +2253,140 @@ fn real_macos_controlling_tty_path_is_rejected_in_a_pty_child() {
 fn every_review_writer_obeys_claim_and_owner_locks() {
     let setup = Setup::started("pi", "pi-a");
     let pane = setup.pane_dir();
-    let owner_key = wezterm_attention::protocol::sha256_hex(b"pi-bus");
-    let owner_lock = pane.join("reviews").join(format!(".{owner_key}.lock"));
+    let owner_lock = pane
+        .join("reviews")
+        .join(format!(".{}.lock", key_hex("pi-bus")));
     let review = event("pi", "bus", "pi-a", json!({"state":"review"}));
-    let error = with_lock(&owner_lock, Duration::from_secs(1), || {
-        apply_provider_event(&review, &setup.env, "00000000000000000300", &setup.ports())
+    let review_path = setup.review_path("pi-bus");
+    let err = with_lock(&owner_lock, Duration::from_secs(1), || {
+        setup.apply_raw(&review, 300)
     })
-    .expect_err("Pi review must honor the owner lock");
-    assert_eq!(error.diagnostic.code, DiagnosticCode::ProbeUnavailable);
-    let review_path = pane.join("reviews").join(format!("{owner_key}.json"));
+    .unwrap_err();
+    assert_eq!(err.diagnostic.code, DiagnosticCode::ProbeUnavailable);
     assert!(!review_path.exists());
-
-    let claim_lock = pane.join(".claim.lock");
-    let error = with_lock(&claim_lock, Duration::from_secs(1), || {
+    let err = with_lock(&pane.join(".claim.lock"), Duration::from_secs(1), || {
         apply_mark_review(&setup.env, "pi-bus")
     })
-    .expect_err("manual review must honor the claim lock");
-    assert_eq!(error.diagnostic.code, DiagnosticCode::ProbeUnavailable);
+    .unwrap_err();
+    assert_eq!(err.diagnostic.code, DiagnosticCode::ProbeUnavailable);
     assert!(!review_path.exists());
 }
 
 #[test]
 fn same_session_resume_reopens_an_older_end() {
-    let setup = Setup::started("claude", "session-a");
-    setup.apply_hook(
-        "claude",
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-        300,
-    );
-    setup.apply_hook(
-        "claude",
-        "SessionStart",
-        "session-a",
-        json!({"source":"resume"}),
-        400,
-    );
-    let (rows, _) = read_bindings(&setup.state_root()).expect("bindings");
-    assert_eq!(rows[0].binding_phase, "active");
-    let second_end = event(
-        "claude",
-        "SessionEnd",
-        "session-a",
-        json!({"reason":"other"}),
-    );
-    assert_eq!(
-        setup.apply(&second_end, "00000000000000000500").disposition,
-        "applied"
-    );
-    let (rows, _) = read_bindings(&setup.state_root()).expect("bindings");
-    assert_eq!(rows[0].binding_phase, "ended");
+    let fx = Fixture::started("claude", "session-a");
+    let phase = || {
+        read_bindings(&fx.state_root()).unwrap().0[0]
+            .binding_phase
+            .clone()
+    };
+    fx.end(300);
+    fx.hook("SessionStart", json!({"source":"resume"}), 400);
+    assert_eq!(phase(), "active");
+    assert_eq!(fx.end(500).disposition, "applied");
+    assert_eq!(phase(), "ended");
 }
 
 #[test]
 fn non_start_without_a_claim_is_stale_for_every_provider() {
     let mut setup = Setup::new();
     setup.env = setup.agent_env();
-    for event in [
-        event(
-            "claude",
-            "PreToolUse",
-            "session-a",
-            json!({"tool_name":"Bash"}),
-        ),
-        event(
-            "codex",
-            "PreToolUse",
-            "thread-a",
-            json!({"tool_name":"shell"}),
-        ),
-        event("pi", "agent_start", "pi-a", json!({})),
-    ] {
-        let result = setup.apply(&event, "00000000000000000200");
-        assert_eq!(result.disposition, "ignored");
-        assert_eq!(
-            result.diagnostic.as_ref().map(|item| item.code.as_str()),
-            Some("claim_stale")
+    for row in json!([
+        ["claude", "PreToolUse", "session-a", {"tool_name": "Bash"}],
+        ["codex", "PreToolUse", "thread-a", {"tool_name": "shell"}],
+        ["pi", "agent_start", "pi-a", {}],
+    ])
+    .as_array()
+    .unwrap()
+    {
+        let r = setup.apply_hook(
+            row[0].as_str().unwrap(),
+            row[1].as_str().unwrap(),
+            row[2].as_str().unwrap(),
+            row[3].clone(),
+            200,
         );
+        assert_diag(&r, "ignored", "claim_stale");
     }
 }
 
 #[test]
 fn pi_review_and_clear_share_the_current_binding_without_ending_it() {
-    let setup = Setup::started("pi", "pi-a");
-    let review = event("pi", "bus", "pi-a", json!({"state":"review"}));
-    assert_eq!(
-        setup.apply(&review, "00000000000000000300").disposition,
-        "applied"
-    );
-    let review_path = setup.review_path("pi-bus");
-    assert!(review_path.exists());
-    let clear = event("pi", "bus", "pi-a", json!({"state":"clear"}));
-    assert_eq!(
-        setup.apply(&clear, "00000000000000000400").disposition,
-        "applied"
-    );
-    assert!(!review_path.exists());
-    let binding_dir = setup.binding_dir("pi", "pi-a");
-    assert!(binding_dir.join("activity-clear.json").exists());
-    assert!(!binding_dir.join("end.json").exists());
+    let fx = Fixture::started("pi", "pi-a");
+    let review = fx.review_path("pi-bus");
+    fx.disp("bus", json!({"state":"review"}), 300, "applied");
+    assert!(review.exists());
+    fx.disp("bus", json!({"state":"clear"}), 400, "applied");
+    assert!(!review.exists() && fx.has("activity-clear.json") && !fx.has("end.json"));
 }
 
 #[test]
 fn manual_mark_targets_the_launch_and_a_duplicate_renews_its_time_limit() {
     let setup = Setup::claimed();
-    let notify = |observed| {
-        apply_mark_activity(
-            &setup.env,
-            "notify",
-            "manual",
-            Some(7),
-            Some("ready"),
-            Some(60_000),
-            observed,
-            "00000000012345678900",
-        )
+    let notify = |at| {
+        setup
+            .apply_mark("notify", Some(7), Some("ready"), Some(60_000), at)
+            .unwrap()
     };
-    let first = notify("00000000000000000200").expect("manual mark");
+    let first = notify(200);
     assert_eq!(first.disposition, "applied");
-    let unchanged = notify("00000000000000000250").expect("unchanged duplicate manual mark");
+    let unchanged = notify(250);
     assert_eq!(unchanged.disposition, "renewed");
     assert_eq!(unchanged.event_id, first.event_id);
-    let duplicate = notify("00000000000000000300").expect("duplicate manual mark");
-    assert_eq!(duplicate.disposition, "renewed");
+    assert_eq!(notify(300).disposition, "renewed");
+    let stop = setup.apply_mark("stop", None, None, None, 400).unwrap();
+    assert_eq!(stop.disposition, "applied");
     assert_eq!(
-        apply_mark_activity(
-            &setup.env,
-            "stop",
-            "manual",
-            None,
-            None,
-            None,
-            "00000000000000000400",
-            "00000000012345678900",
-        )
-        .expect("changed manual mark")
-        .disposition,
-        "applied"
-    );
-
-    assert_eq!(
-        apply_mark_review(&setup.env, "manual")
-            .expect("set review")
-            .disposition,
+        apply_mark_review(&setup.env, "manual").unwrap().disposition,
         "applied"
     );
     let review = setup.review_path("manual");
     assert!(review.exists());
-    apply_mark_clear(&setup.env, "manual", "00000000000000000500").expect("clear review");
+    apply_mark_clear(&setup.env, "manual", &ns20(500)).unwrap();
     assert!(!review.exists());
 }
 
 #[test]
 fn a_mark_past_the_frame_or_ttl_limit_is_refused_and_one_at_the_limit_applies() {
     let setup = Setup::claimed();
-    let limits = &wezterm_attention::protocol::manifest()
-        .expect("manifest")
-        .limits;
-    let mark = |frame, ttl_ms| {
-        apply_mark_activity(
-            &setup.env,
-            "notify",
-            "manual",
-            frame,
-            None,
-            ttl_ms,
-            "00000000000000000200",
-            "00000000012345678900",
-        )
-    };
-    for (frame, ttl_ms, message) in [
-        (Some(limits.frame_max + 1), None, "frame is out of range"),
+    let l = &wezterm_attention::protocol::manifest().unwrap().limits;
+    let mark = |frame, ttl| setup.apply_mark("notify", frame, None, ttl, 200);
+    for (frame, ttl, msg) in [
+        (Some(l.frame_max + 1), None, "frame is out of range"),
         (None, Some(0), "ttl_ms must be positive"),
-        (None, Some(limits.ttl_ms_max + 1), "ttl_ms must be positive"),
+        (None, Some(l.ttl_ms_max + 1), "ttl_ms must be positive"),
     ] {
-        let error = mark(frame, ttl_ms).expect_err("a mark past a limit");
-        assert_eq!(error.diagnostic.message, message);
+        assert_eq!(mark(frame, ttl).unwrap_err().diagnostic.message, msg);
     }
-    let at_the_limits = mark(Some(limits.frame_max), Some(limits.ttl_ms_max));
-    assert_eq!(
-        at_the_limits.expect("a mark at the limits").disposition,
-        "applied"
-    );
+    let at_limit = mark(Some(l.frame_max), Some(l.ttl_ms_max)).unwrap();
+    assert_eq!(at_limit.disposition, "applied");
 }
 
 #[track_caller]
 fn write_foreign_pointer(setup: &Setup) {
-    let pointer = setup.launch_dir().join("current-binding.json");
-    let mut foreign: Value = read_json_file(&pointer);
-    foreign["address"]["pane_id"] = json!("99");
-    atomic_replace(&pointer, &foreign).expect("write foreign pointer");
+    patch_json_file(&setup.launch_dir().join("current-binding.json"), |f| {
+        f["address"]["pane_id"] = json!("99")
+    });
 }
 
 #[test]
 fn hooks_event_debug_uses_stderr_and_lifecycle_errors_are_non_strict() {
     let setup = Setup::started("claude", "session-a");
-    let payload = payload(
+    let body = payload(
         "claude",
         "PreToolUse",
         "session-a",
         json!({"tool_name":"Bash"}),
     );
-    let debug = run_hook(
-        &setup,
-        &["hooks", "event", "claude", "PreToolUse", "--debug"],
-        &payload,
-    );
-    assert!(debug.status.success());
-    assert!(debug.stdout.is_empty());
-    let envelope: Value = serde_json::from_slice(&debug.stderr).expect("debug envelope on stderr");
-    assert_eq!(envelope["status"], "ok");
-
+    let run = |flags: &[&str]| event_hook(&setup, "claude", "PreToolUse", flags, &body);
+    let debug = run(&["--debug"]);
+    assert!(debug.status.success() && debug.stdout.is_empty());
+    assert_eq!(stderr_json(&debug)["status"], "ok");
     write_foreign_pointer(&setup);
-    let non_strict = run_hook(
-        &setup,
-        &["hooks", "event", "claude", "PreToolUse"],
-        &payload,
-    );
+    let non_strict = run(&[]);
     assert!(non_strict.status.success());
     assert!(String::from_utf8_lossy(&non_strict.stderr).contains("record_invalid"));
-    let strict = run_hook(
-        &setup,
-        &["hooks", "event", "claude", "PreToolUse", "--strict"],
-        &payload,
-    );
-    assert_eq!(strict.status.code(), Some(1));
+    assert_eq!(run(&["--strict"]).status.code(), Some(1));
 }
 
 /// Only an event skipped on purpose owes its consumers nothing. A second end
@@ -2661,208 +2395,135 @@ fn hooks_event_debug_uses_stderr_and_lifecycle_errors_are_non_strict() {
 #[test]
 fn a_repeated_end_with_an_undelivered_consumer_still_fails_strict() {
     let setup = Setup::claimed();
-    for (name, session, patch, observation) in [
-        (
-            "SessionStart",
-            "ended",
-            json!({"source":"startup"}),
-            "00000000000000000200",
-        ),
-        (
-            "SessionEnd",
-            "ended",
-            json!({"reason":"other"}),
-            "00000000000000000300",
-        ),
-        (
-            "SessionStart",
-            "next",
-            json!({"source":"startup"}),
-            "00000000000000000400",
-        ),
+    for (name, s, patch, at) in [
+        ("SessionStart", "ended", json!({"source":"startup"}), 200),
+        ("SessionEnd", "ended", json!({"reason":"other"}), 300),
+        ("SessionStart", "next", json!({"source":"startup"}), 400),
     ] {
-        setup.apply(&event("claude", name, session, patch), observation);
+        setup.apply_hook("claude", name, s, patch, at);
     }
-    let repeated = run_hook(
-        &setup,
-        &[
-            "hooks",
-            "event",
-            "claude",
-            "SessionEnd",
-            "--strict",
-            "--consumer",
-            "/nonexistent/consumer",
-            "--consumer-timeout-ms",
-            "1000",
-        ],
-        &payload("claude", "SessionEnd", "ended", json!({"reason":"other"})),
-    );
-    let envelope: Value =
-        serde_json::from_slice(&repeated.stderr).expect("consumer envelope on stderr");
-    assert_eq!(
-        envelope["result"]["native"]["disposition"], "skipped",
-        "{envelope}"
-    );
-    assert_eq!(
-        envelope["result"]["consumers"][0]["reason"], "no_admitted_scope",
-        "{envelope}"
-    );
-    assert_eq!(envelope["complete"], false, "{envelope}");
+    let flags = [
+        "--strict",
+        "--consumer",
+        "/nonexistent/consumer",
+        "--consumer-timeout-ms",
+        "1000",
+    ];
+    let body = payload("claude", "SessionEnd", "ended", json!({"reason":"other"}));
+    let repeated = event_hook(&setup, "claude", "SessionEnd", &flags, &body);
     assert_eq!(repeated.status.code(), Some(1), "{repeated:?}");
+    let env = stderr_json(&repeated);
+    assert_fields(
+        &env,
+        json!({"complete": false, "result": {"native": {"disposition": "skipped"}}}),
+    );
+    assert_eq!(
+        env["result"]["consumers"][0]["reason"], "no_admitted_scope",
+        "{env}"
+    );
 }
 
 #[test]
 fn a_known_event_skipped_on_purpose_passes_strict_and_says_why_only_under_debug() {
     let setup = Setup::claimed();
-    for (provider, name, patch, reason) in [
-        (
-            "claude",
-            "Notification",
-            json!({"notification_type":"idle_prompt"}),
-            "idle prompt does not replace terminal activity",
-        ),
-        ("pi", "agent_end", json!({}), "Pi agent_end is not terminal"),
-        (
-            "pi",
-            "session_shutdown",
-            json!({"reason":"reload"}),
-            "Pi reload keeps the current binding",
-        ),
-        (
-            "pi",
-            "message_end",
-            json!({"role":"assistant","stop_reason":"stop"}),
-            "Pi message is not a failed or aborted reply",
-        ),
-    ] {
-        let payload = payload(provider, name, "skipped", patch);
-        let strict = run_hook(
-            &setup,
-            &["hooks", "event", provider, name, "--strict"],
-            &payload,
+    let flags = [
+        "--strict",
+        "--consumer",
+        "/nonexistent/consumer",
+        "--consumer-timeout-ms",
+        "1000",
+    ];
+    let cases = json!([
+        ["claude", "Notification", {"notification_type":"idle_prompt"}, "idle prompt does not replace terminal activity"],
+        ["pi", "agent_end", {}, "Pi agent_end is not terminal"],
+        ["pi", "session_shutdown", {"reason":"reload"}, "Pi reload keeps the current binding"],
+        ["pi", "message_end", {"role":"assistant","stop_reason":"stop"}, "Pi message is not a failed or aborted reply"],
+    ]);
+    for row in cases.as_array().unwrap() {
+        let (provider, name, why) = (
+            row[0].as_str().unwrap(),
+            row[1].as_str().unwrap(),
+            row[3].as_str().unwrap(),
         );
-        assert_eq!(strict.status.code(), Some(0), "{name}: {strict:?}");
-        assert!(strict.stdout.is_empty(), "{name}: {strict:?}");
-        assert!(strict.stderr.is_empty(), "{name}: {strict:?}");
-        let debug = run_hook(
-            &setup,
-            &["hooks", "event", provider, name, "--strict", "--debug"],
-            &payload,
+        let body = payload(provider, name, "skipped", row[2].clone());
+        let run_ok = |f: &[&str]| {
+            let out = event_hook(&setup, provider, name, f, &body);
+            assert_eq!(out.status.code(), Some(0), "{name}: {out:?}");
+            out
+        };
+        let strict = run_ok(&["--strict"]);
+        assert!(
+            strict.stdout.is_empty() && strict.stderr.is_empty(),
+            "{name}: {strict:?}"
         );
-        assert_eq!(debug.status.code(), Some(0), "{name}: {debug:?}");
-        let envelope: Value =
-            serde_json::from_slice(&debug.stderr).expect("debug envelope on stderr");
-        assert_eq!(envelope["status"], "ok", "{name}");
-        assert_eq!(envelope["diagnostics"], json!([]), "{name}");
-        assert_eq!(envelope["result"]["disposition"], "skipped", "{name}");
-        assert_eq!(envelope["result"]["diagnostic"], Value::Null, "{name}");
-        assert_eq!(envelope["result"]["message"], reason, "{name}");
+        assert_fields(
+            &stderr_json(&run_ok(&["--strict", "--debug"])),
+            json!({"status": "ok", "diagnostics": [], "result": {"disposition": "skipped", "diagnostic": null, "message": why}}),
+        );
         // The event admits no scope, so a consumer is owed no delivery and
         // its absence is not a failure.
-        let consumed = run_hook(
-            &setup,
-            &[
-                "hooks",
-                "event",
-                provider,
-                name,
-                "--strict",
-                "--consumer",
-                "/nonexistent/consumer",
-                "--consumer-timeout-ms",
-                "1000",
-            ],
-            &payload,
-        );
-        assert_eq!(consumed.status.code(), Some(0), "{name}: {consumed:?}");
-        let envelope: Value =
-            serde_json::from_slice(&consumed.stderr).expect("consumer envelope on stderr");
-        assert_eq!(envelope["status"], "ok", "{name}");
-        assert_eq!(envelope["complete"], true, "{name}");
-        assert_eq!(
-            envelope["result"]["native"]["disposition"], "skipped",
-            "{name}"
-        );
-        assert_eq!(
-            envelope["result"]["consumers"],
-            json!([{
-                "executable": "/nonexistent/consumer",
-                "stage": "not_dispatched",
-                "effect": "none",
-                "reason": "no_admitted_scope",
-            }]),
-            "{name}"
+        assert_fields(
+            &stderr_json(&run_ok(&flags)),
+            json!({
+                "status": "ok", "complete": true,
+                "result": {
+                    "native": {"disposition": "skipped"},
+                    "consumers": [{"executable": "/nonexistent/consumer", "stage": "not_dispatched", "effect": "none", "reason": "no_admitted_scope", "exit_code": null}],
+                },
+            }),
         );
     }
     // A value this build does not know is still a version mismatch.
-    let unknown = run_hook(
-        &setup,
-        &["hooks", "event", "pi", "session_shutdown", "--strict"],
-        &payload(
-            "pi",
-            "session_shutdown",
-            "unknown",
-            json!({"reason":"mystery"}),
-        ),
+    let body = payload(
+        "pi",
+        "session_shutdown",
+        "unknown",
+        json!({"reason":"mystery"}),
     );
+    let unknown = event_hook(&setup, "pi", "session_shutdown", &["--strict"], &body);
     assert_eq!(unknown.status.code(), Some(1), "{unknown:?}");
+    let err = String::from_utf8_lossy(&unknown.stderr);
     assert!(
-        String::from_utf8_lossy(&unknown.stderr)
-            .starts_with("attention: integration_version_mismatch: "),
+        err.starts_with("attention: integration_version_mismatch: "),
         "{unknown:?}"
     );
 }
 
 #[test]
 fn hook_observation_is_captured_before_waiting_for_stdin() {
-    let setup = Setup::started("claude", "session-a");
-    let payload = payload(
+    let fx = Fixture::started("claude", "session-a");
+    let body = payload(
         "claude",
         "PreToolUse",
         "session-a",
         json!({"tool_name":"Bash"}),
     );
-    let before = wezterm_attention::identity::monotonic_ns20()
-        .expect("monotonic before spawn")
-        .parse::<u128>()
-        .expect("numeric monotonic");
-    let mut child = rust_command(&setup)
+    let mono_now = || {
+        wezterm_attention::identity::monotonic_ns20()
+            .unwrap()
+            .parse::<u128>()
+            .unwrap()
+    };
+    let before = mono_now();
+    let mut child = rust_command(&fx)
         .args(["hooks", "event", "claude", "PreToolUse"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn delayed hook");
-    std::thread::sleep(Duration::from_millis(800));
-    let delivered = wezterm_attention::identity::monotonic_ns20()
-        .expect("monotonic before delivery")
-        .parse::<u128>()
-        .expect("numeric monotonic");
-    child
-        .stdin
-        .take()
-        .expect("hook stdin")
-        .write_all(
-            serde_json::to_string(&payload)
-                .expect("payload JSON")
-                .as_bytes(),
-        )
-        .expect("deliver hook payload");
-    let output = child.wait_with_output().expect("wait for hook");
-    assert!(output.status.success());
-    let activity: Value = read_json_file(
-        setup
-            .binding_dir("claude", "session-a")
-            .join("activity.json"),
-    );
-    let observed = activity["observed_mono_ns"]
+        .unwrap();
+    thread::sleep(Duration::from_millis(800));
+    let delivered = mono_now();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(body.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait_with_output().unwrap().status.success());
+    let obs = fx.json("activity.json")["observed_mono_ns"]
         .as_str()
-        .expect("observation")
+        .unwrap()
         .parse::<u128>()
-        .expect("numeric observation");
-    assert!(observed >= before);
-    assert!(observed + 400_000_000 < delivered);
+        .unwrap();
+    assert!(obs >= before && obs + 400_000_000 < delivered);
 }
 
 #[test]
@@ -2871,28 +2532,24 @@ fn prompt_return_failure_does_not_block_tty_publication() {
     write_foreign_pointer(&setup);
     let (master, slave) = pty::open_pty();
     let stdin = unsafe { fs::File::from_raw_fd(libc::dup(slave)) };
-    let output = rust_command(&setup)
+    let out = rust_command(&setup)
         .args(["hooks", "publish", "--json"])
         .stdin(Stdio::from(stdin))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .output()
-        .expect("publish with failed prompt return");
-    assert!(output.status.success());
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("publish envelope");
-    assert_eq!(envelope["result"]["published"], 1);
+        .unwrap();
+    assert!(out.status.success());
+    let env = stdout_json(&out);
+    assert_eq!(env["result"]["published"], 1);
+    let diags = env["diagnostics"].as_array().unwrap();
+    assert!(diags.iter().any(|x| x["code"] == "record_invalid"));
+    let mut buf = [0_u8; 8192];
+    let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
+    assert!(n > 0);
+    let wrote = &buf[..n as usize];
     assert!(
-        envelope["diagnostics"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["code"] == "record_invalid"))
-    );
-    let mut buffer = [0_u8; 8192];
-    let count = unsafe { libc::read(master, buffer.as_mut_ptr().cast(), buffer.len()) };
-    assert!(count > 0);
-    assert!(
-        buffer[..count as usize]
+        wrote
             .windows(b"WEZTERM_PANE".len())
-            .any(|window| window == b"WEZTERM_PANE")
+            .any(|w| w == b"WEZTERM_PANE")
     );
     unsafe {
         libc::close(master);
@@ -2903,37 +2560,28 @@ fn prompt_return_failure_does_not_block_tty_publication() {
 #[test]
 fn bindings_rejects_invalid_realm_and_provider_filters() {
     let setup = Setup::new();
-    for arguments in [
+    for args in [
         ["bindings", "--realm", "NOTHEX", "--json"],
         ["bindings", "--provider", "bogus", "--json"],
     ] {
-        let output = rust_command(&setup)
-            .args(arguments)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .expect("run bindings filter probe");
-        assert_eq!(output.status.code(), Some(2));
-        let envelope: Value = serde_json::from_slice(&output.stdout).expect("usage envelope");
-        assert_eq!(envelope["status"], "usage_error");
-        assert_eq!(envelope["diagnostics"][0]["code"], "bad_usage");
+        let out = rust_command(&setup).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let env = stdout_json(&out);
+        assert_fields(&env, json!({"status": "usage_error"}));
+        assert_eq!(env["diagnostics"][0]["code"], "bad_usage");
     }
 }
 
 // The plugin acknowledges a focused pane by naming the publication it showed.
 #[track_caller]
 fn acknowledge(directory: &Path, activity_event_id: &str, event_id: &str) {
-    let activity: Value = read_json_file(directory.join("activity.json"));
+    let a: Value = read_json_file(directory.join("activity.json"));
     atomic_replace(
         &directory.join("ack.json"),
         &json!({
-            "kind": "acknowledgement",
-            "schema": activity["schema"],
-            "address": activity["address"],
-            "launch_id": activity["launch_id"],
-            "target": activity["target"],
-            "activity_event_id": activity_event_id,
-            "event_id": event_id,
+            "kind": "acknowledgement", "schema": a["schema"], "address": a["address"],
+            "launch_id": a["launch_id"], "target": a["target"],
+            "activity_event_id": activity_event_id, "event_id": event_id,
         }),
     )
     .expect("write acknowledgement");
@@ -2941,75 +2589,45 @@ fn acknowledge(directory: &Path, activity_event_id: &str, event_id: &str) {
 
 #[test]
 fn stop_after_an_acknowledged_stop_publishes_a_fresh_event_id() {
-    let setup = Setup::started("claude", "relight");
-    let first = setup.apply_hook("claude", "Stop", "relight", json!({}), 300);
+    let fx = Fixture::started("claude", "relight");
+    let first = fx.plain("Stop", 300);
     assert_eq!(first.disposition, "applied");
-    let acknowledged = first
-        .event_id
-        .clone()
-        .expect("first stop publishes an event id");
-    let binding_dir = setup.binding_dir("claude", "relight");
-    acknowledge(
-        &binding_dir,
-        &acknowledged,
-        "00000000-0000-4000-8000-000000000501",
-    );
-    let second = setup.apply_hook("claude", "Stop", "relight", json!({}), 400);
+    let acked = first.event_id.expect("event id");
+    acknowledge(&fx.dir(), &acked, "00000000-0000-4000-8000-000000000501");
+    let second = fx.plain("Stop", 400);
     assert_eq!(second.disposition, "applied");
-    assert_ne!(second.event_id.as_deref(), Some(acknowledged.as_str()));
-    assert!(!binding_dir.join("activity-clear.json").exists());
+    assert_ne!(second.event_id.as_deref(), Some(acked.as_str()));
+    assert!(!fx.has("activity-clear.json"));
 }
 
 #[test]
 fn manual_mark_after_an_acknowledged_mark_publishes_a_fresh_event_id() {
     let setup = Setup::claimed();
-    let mark = |observed| {
-        apply_mark_activity(
-            &setup.env,
-            "notify",
-            "manual",
-            None,
-            None,
-            None,
-            observed,
-            "00000000012345678900",
-        )
-    };
-    let first = mark("00000000000000000200").expect("manual mark");
+    let first = setup.apply_mark("notify", None, None, None, 200).unwrap();
     assert_eq!(first.disposition, "applied");
-    let acknowledged = first.event_id.clone().expect("mark publishes an event id");
-    let launch = setup.launch_dir();
+    let acked = first.event_id.expect("event id");
     acknowledge(
-        &launch,
-        &acknowledged,
+        &setup.launch_dir(),
+        &acked,
         "00000000-0000-4000-8000-000000000502",
     );
-    let second = mark("00000000000000000300").expect("repeat manual mark");
+    let second = setup.apply_mark("notify", None, None, None, 300).unwrap();
     assert_eq!(second.disposition, "applied");
-    assert_ne!(second.event_id.as_deref(), Some(acknowledged.as_str()));
+    assert_ne!(second.event_id.as_deref(), Some(acked.as_str()));
 }
 
 // A repeated activity keeps its timestamp, which also controls child clears.
 // The recorded prompt still fences an older Stop that commits afterwards.
 #[test]
 fn a_recorded_prompt_fences_stop_even_when_activity_is_deduplicated() {
-    let setup = Setup::started("claude", "fence");
-    setup.apply_hook(
-        "claude",
-        "PreToolUse",
-        "fence",
-        json!({"tool_name":"Bash"}),
-        300,
-    );
-    let repeat = setup.apply_hook("claude", "UserPromptSubmit", "fence", json!({}), 500);
-    assert_eq!(repeat.disposition, "skipped");
-    let binding_dir = setup.binding_dir("claude", "fence");
-    let fenced: Value = read_json_file(binding_dir.join("activity.json"));
-    assert_eq!(fenced["observed_mono_ns"], json!("00000000000000000300"));
+    let fx = Fixture::started("claude", "fence");
+    fx.hook("PreToolUse", json!({"tool_name":"Bash"}), 300);
+    assert_eq!(fx.plain("UserPromptSubmit", 500).disposition, "skipped");
+    let fenced = fx.json("activity.json");
+    assert_eq!(fenced["observed_mono_ns"], ns20(300));
     // The lifecycle event supplies the newer order without refreshing the badge.
-    let stale = setup.apply_hook("claude", "Stop", "fence", json!({}), 400);
-    assert_eq!(stale.disposition, "ignored");
-    let final_activity: Value = read_json_file(binding_dir.join("activity.json"));
-    assert_eq!(final_activity["type"], "thinking");
-    assert_eq!(final_activity, fenced);
+    assert_eq!(fx.plain("Stop", 400).disposition, "ignored");
+    let final_act = fx.json("activity.json");
+    assert_eq!(final_act["type"], "thinking");
+    assert_eq!(final_act, fenced);
 }

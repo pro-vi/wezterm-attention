@@ -16,15 +16,21 @@ return function(protocol_api)
   local parse_v2_record = protocol_api.parse_v2_record
   local parse_v2_record_json = protocol_api.parse_v2_record_json
 
+  local function path_key(container, part)
+    if part:match("^%d+$") and container[1] ~= nil then return tonumber(part) + 1 end
+    return part
+  end
+
   local function fixture_set_path(value, dotted, replacement)
     local parts = {}
     for part in dotted:gmatch("[^.]+") do parts[#parts + 1] = part end
     local cursor = value
     for index = 1, #parts - 1 do
-      if type(cursor[parts[index]]) ~= "table" then cursor[parts[index]] = {} end
-      cursor = cursor[parts[index]]
+      local key = path_key(cursor, parts[index])
+      if type(cursor[key]) ~= "table" then cursor[key] = {} end
+      cursor = cursor[key]
     end
-    cursor[parts[#parts]] = replacement
+    cursor[path_key(cursor, parts[#parts])] = replacement
   end
 
   local function fixture_remove_path(value, dotted)
@@ -32,10 +38,10 @@ return function(protocol_api)
     for part in dotted:gmatch("[^.]+") do parts[#parts + 1] = part end
     local cursor = value
     for index = 1, #parts - 1 do
-      cursor = type(cursor) == "table" and cursor[parts[index]] or nil
+      cursor = type(cursor) == "table" and cursor[path_key(cursor, parts[index])] or nil
       if type(cursor) ~= "table" then return end
     end
-    cursor[parts[#parts]] = nil
+    cursor[path_key(cursor, parts[#parts])] = nil
   end
 
   local function fixture_case_value(case, fixture)
@@ -157,13 +163,41 @@ return function(protocol_api)
 
   local function lifecycle_cases(fixture)
     fixture.by_id = {}
+    local snapshot_defaults = fixture.snapshot_defaults
+    local observation_defaults = fixture.observation_defaults
     for _, case in ipairs(fixture.cases) do
-      for field, value in pairs(fixture.snapshot_fields) do
-        assert(case.value[field] == nil, "duplicate " .. field)
-        case.value[field] = deep_copy(value)
+      local value
+      if case.base ~= nil then
+        assert(case.kind == nil and case.schema == nil and case.provider == nil
+          and case.requests == nil and case.general == nil,
+          "derived case must not mix base with fresh snapshot fields: " .. case.id)
+        local base = assert(fixture.by_id[case.base], "missing base " .. case.base)
+        value = deep_copy(base)
+      else
+        value = deep_copy(snapshot_defaults)
+        for _, field in ipairs({ "kind", "schema", "provider" }) do
+          if case[field] ~= nil then value[field] = deep_copy(case[field]) end
+        end
+        for _, pool_name in ipairs({ "requests", "general" }) do
+          if case[pool_name] ~= nil then
+            local observations = {}
+            for index, obs in ipairs(case[pool_name]) do
+              local merged = deep_copy(observation_defaults)
+              for key, field in pairs(obs) do merged[key] = deep_copy(field) end
+              observations[index] = merged
+            end
+            value.pools[pool_name].observations = observations
+          end
+        end
       end
+      for dotted, replacement in pairs(case.patch or {}) do
+        fixture_set_path(value, dotted, replacement)
+      end
+      for _, dotted in ipairs(case.remove or {}) do fixture_remove_path(value, dotted) end
+      for _, dotted in ipairs(case.set_null or {}) do fixture_remove_path(value, dotted) end
       assert(not fixture.by_id[case.id], "duplicate " .. case.id)
-      fixture.by_id[case.id] = case.value
+      case.value = value
+      fixture.by_id[case.id] = value
     end
     return fixture
   end

@@ -1,11 +1,12 @@
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use pty::open_pty;
@@ -25,29 +26,28 @@ mod trusted_scratch;
 mod build_script {
     include!("../../build.rs");
 
-    use super::Scratch;
+    use super::{Scratch, write_file};
     use std::fs;
 
     #[test]
     fn the_build_identity_names_only_this_checkout_and_watches_only_files_that_exist() {
         let scratch = Scratch::new();
-        let git = |directory: &Path, args: &[&str]| {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(directory)
-                .args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
-                .env("GIT_COMMITTER_NAME", "test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-                .output()
-                .expect("run git");
-            assert!(output.status.success(), "git {args:?}: {output:?}");
+        let git = |dir: &Path, args: &str| {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C").arg(dir).args(args.split_whitespace());
+            cmd.envs([
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_AUTHOR_NAME", "test"),
+                ("GIT_AUTHOR_EMAIL", "test@example.invalid"),
+                ("GIT_COMMITTER_NAME", "test"),
+                ("GIT_COMMITTER_EMAIL", "test@example.invalid"),
+            ]);
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "git {args}: {out:?}");
         };
-        let crate_files = |directory: &Path| {
-            for (path, text) in [
+        let seed = |dir: &Path| {
+            for (p, t) in [
                 ("src/main.rs", "fn main() {}\n"),
                 ("protocol/v2.json", "{}\n"),
                 ("build.rs", "fn main() {}\n"),
@@ -55,1011 +55,46 @@ mod build_script {
                 ("Cargo.lock", "\n"),
                 ("docs/notes.md", "notes\n"),
             ] {
-                let path = directory.join(path);
-                fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
-                fs::write(path, text).expect("write crate file");
+                write_file(&dir.join(p), t);
             }
         };
-        let every_watched_path_exists = |identity: &BuildIdentity| {
-            for path in &identity.watched {
-                assert!(
-                    path.exists(),
-                    "watching a missing path rebuilds every time: {path:?}"
-                );
-            }
-        };
-        let is_commit =
-            |build: &str| build.len() == 12 && build.bytes().all(|b| b.is_ascii_hexdigit());
+        let repo = scratch.0.join("repository");
+        seed(&repo);
+        for cmd in ["init -q -b main", "add .", "commit -q -m initial"] {
+            git(&repo, cmd);
+        }
+        let clean = build_identity(&repo);
+        assert_eq!(clean.build.len(), 12);
+        assert!(clean.build.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(clean.watched.iter().all(|p| p.exists()));
+        assert!(clean.watched.contains(&repo.join("src")));
 
-        let repository = scratch.0.join("repository");
-        crate_files(&repository);
-        git(&repository, &["init", "-q", "-b", "main"]);
-        git(&repository, &["add", "."]);
-        git(&repository, &["commit", "-q", "-m", "initial"]);
-        let clean = build_identity(&repository);
-        assert!(is_commit(&clean.build), "{}", clean.build);
-        every_watched_path_exists(&clean);
-        assert!(clean.watched.contains(&repository.join("src")));
-
-        fs::write(repository.join("docs/notes.md"), "edited\n").expect("edit a document");
-        assert_eq!(build_identity(&repository).build, clean.build);
-        fs::write(repository.join("src/main.rs"), "fn main() { }\n").expect("edit a source");
+        fs::write(repo.join("docs/notes.md"), "edited\n").unwrap();
+        assert_eq!(build_identity(&repo).build, clean.build);
+        fs::write(repo.join("src/main.rs"), "fn main() { }\n").unwrap();
         assert_eq!(
-            build_identity(&repository).build,
+            build_identity(&repo).build,
             format!("{}-dirty", clean.build)
         );
-        git(
-            &repository,
-            &["checkout", "-q", "--", "src/main.rs", "docs/notes.md"],
-        );
+        git(&repo, "checkout -q -- src/main.rs docs/notes.md");
 
-        let vendored = repository.join("vendor/attention");
-        crate_files(&vendored);
+        let vendored = repo.join("vendor/attention");
+        seed(&vendored);
         let copy = build_identity(&vendored);
         assert_eq!(copy.build, "unknown", "a vendored copy names no commit");
         assert_eq!(copy.watched.len(), BINARY_INPUTS.len());
 
         let linked = scratch.0.join("linked");
-        let linked_path = linked.to_str().expect("UTF-8 scratch path");
-        git(
-            &repository,
-            &["worktree", "add", "-q", "-b", "linked", linked_path],
-        );
-        git(&repository, &["pack-refs", "--all"]);
-        for checkout in [&repository, &linked] {
-            let identity = build_identity(checkout);
-            assert_eq!(identity.build, clean.build, "{checkout:?}");
-            every_watched_path_exists(&identity);
-            assert!(
-                identity
-                    .watched
-                    .iter()
-                    .any(|path| path.ends_with("logs/HEAD")),
-                "a commit on a packed ref still moves a watched file: {:?}",
-                identity.watched
-            );
+        let add = format!("worktree add -q -b linked {}", linked.display());
+        git(&repo, &add);
+        git(&repo, "pack-refs --all");
+        for checkout in [&repo, &linked] {
+            let id = build_identity(checkout);
+            assert_eq!(id.build, clean.build, "{checkout:?}");
+            assert!(id.watched.iter().all(|p| p.exists()));
+            assert!(id.watched.iter().any(|p| p.ends_with("logs/HEAD")));
         }
     }
-}
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        let path = PathBuf::from("/tmp").join(format!("wa-shell-{}", Uuid::new_v4().simple()));
-        fs::create_dir_all(&path).expect("create scratch");
-        Self(path)
-    }
-
-    fn cli(&self, state: &Path) -> Command {
-        let mut command = cli_at(state);
-        command.env("HOME", &self.0);
-        command
-    }
-
-    #[track_caller]
-    fn copy_shim(&self) -> PathBuf {
-        let bin = self.0.join("bin");
-        fs::create_dir_all(&bin).expect("create bin");
-        let shim = bin.join("attention");
-        fs::copy(repo_file("bin/attention"), &shim).expect("copy shim");
-        shim
-    }
-
-    fn write_pane_listing(&self, rows: &[Value]) {
-        trusted_scratch::write_script(
-            &self.0.join("wezterm"),
-            &format!("printf '%s\\n' '{}'", json!(rows)),
-        );
-    }
-
-    fn writer(&self, body: &str) {
-        let bin = self.0.join("bin");
-        fs::create_dir_all(&bin).expect("create bin");
-        let writer = bin.join("attention");
-        fs::write(&writer, format!("#!/bin/sh\n{body}")).expect("write fake writer");
-        fs::set_permissions(&writer, fs::Permissions::from_mode(0o755)).expect("chmod writer");
-    }
-
-    fn selecting_writer(&self, log: &Path, after_print: &str) {
-        self.writer(&format!(
-            "if [ -f '{log}' ]; then selected=00000000-0000-4000-8000-000000000202; else selected=00000000-0000-4000-8000-000000000201; fi\n\
-             printf '%s|%s|%s\\n' \"${{WEZTERM_ATTENTION_LAUNCH_ID:-}}\" \"$selected\" \"$*\" >> '{log}'\n\
-             printf '%s\\n' \"$selected\"\n{after_print}",
-            log = log.display()
-        ));
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn isolated_cli() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_attention"));
-    command.env_clear();
-    command
-}
-
-fn cli_at(state: &Path) -> Command {
-    let mut command = isolated_cli();
-    command.env("WEZTERM_ATTENTION_DIR", state);
-    command
-}
-
-#[track_caller]
-fn run_tabs(state: &Path) -> Output {
-    cli_at(state).arg("tabs").output().expect("run tabs")
-}
-
-fn spawn_with_pipes(command: &mut Command) -> std::io::Result<Child> {
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-}
-
-#[track_caller]
-fn assert_success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn repo_file(path: &str) -> String {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(path)
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn count_named_files(root: &Path, name: &str) -> usize {
-    let Ok(entries) = fs::read_dir(root) else {
-        return 0;
-    };
-    entries
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .map(|path| {
-            if path.is_dir() {
-                count_named_files(&path, name)
-            } else {
-                usize::from(path.file_name().and_then(|item| item.to_str()) == Some(name))
-            }
-        })
-        .sum()
-}
-
-#[test]
-fn tab_source_matches_socket_identity_without_reading_or_writing_state() {
-    use std::os::unix::fs::symlink;
-    let scratch = Scratch::new();
-    let socket = scratch.0.join("gui.sock");
-    let _listener = UnixListener::bind(&socket).unwrap();
-    let alias = scratch.0.join("alias.sock");
-    symlink(&socket, &alias).unwrap();
-    let state = scratch.0.join("absent-state");
-    let (realm, incarnation, metadata) =
-        wezterm_attention::identity::socket_identity(socket.to_str().unwrap()).unwrap();
-    let run = |socket: &Path| {
-        cli_at(&state)
-            .args(["tab-source", "--socket", socket.to_str().unwrap()])
-            .output()
-            .unwrap()
-    };
-    for path in [&socket, &alias] {
-        let output = run(path);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            value["result"],
-            json!({"socket_path":metadata.socket_path,"realm_id":realm,"incarnation_id":incarnation})
-        );
-        assert_eq!(value["command"], "tab-source");
-        assert_eq!(value["complete"], true);
-    }
-    fs::remove_file(&socket).unwrap();
-    let _replacement = UnixListener::bind(&socket).unwrap();
-    let replacement: Value = serde_json::from_slice(&run(&socket).stdout).unwrap();
-    assert_eq!(replacement["result"]["realm_id"], realm);
-    assert_ne!(replacement["result"]["incarnation_id"], incarnation);
-    for path in [Path::new("relative.sock"), &scratch.0, &state] {
-        let output = run(path);
-        assert!(!output.status.success());
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_ne!(value["status"], "ok");
-        assert_eq!(value["result"], json!({}));
-    }
-    assert!(!state.exists());
-}
-
-#[test]
-fn zsh_explicit_claim_uses_selected_ids_and_clears_inherited_id_on_failure() {
-    let scratch = Scratch::new();
-    let log = scratch.0.join("calls");
-    scratch.selecting_writer(&log, "");
-    let script = format!(
-        "export WEZTERM_ATTENTION_ROOT='{}'; source '{}'; wezterm_attention_claim; first=$WEZTERM_ATTENTION_LAUNCH_ID; wezterm_attention_claim; printf '%s|%s\\n' \"$first\" \"$WEZTERM_ATTENTION_LAUNCH_ID\"",
-        scratch.0.display(),
-        repo_file("shell/wezterm-attention.zsh")
-    );
-    let output = Command::new("zsh")
-        .args(["-f", "-c", &script])
-        .output()
-        .expect("run zsh");
-    assert_success(&output);
-    let selected = String::from_utf8(output.stdout).expect("stdout");
-    assert!(
-        selected
-            .contains("00000000-0000-4000-8000-000000000201|00000000-0000-4000-8000-000000000202")
-    );
-    let calls = fs::read_to_string(&log).expect("calls");
-    assert_eq!(calls.lines().count(), 2);
-    assert!(calls.lines().all(|line| line.starts_with('|')));
-
-    scratch.writer("exit 3\n");
-    let failure = format!(
-        "export WEZTERM_ATTENTION_ROOT='{}'; export WEZTERM_ATTENTION_LAUNCH_ID=00000000-0000-4000-8000-000000000999; source '{}'; wezterm_attention_claim || :; [[ -z ${{WEZTERM_ATTENTION_LAUNCH_ID:-}} ]]",
-        scratch.0.display(),
-        repo_file("shell/wezterm-attention.zsh")
-    );
-    assert!(
-        Command::new("zsh")
-            .args(["-f", "-c", &failure])
-            .status()
-            .expect("run failure zsh")
-            .success()
-    );
-}
-
-#[test]
-fn bash_automatic_claim_preserves_debug_trap_and_keeps_pending_publication_id() {
-    let scratch = Scratch::new();
-    let log = scratch.0.join("calls");
-    scratch.selecting_writer(
-        &log,
-        "printf '%s\\n' 'attention: publication pending: unsafe_tty: test failure' >&2\n",
-    );
-    trusted_scratch::write_script(&scratch.0.join("claude"), "exit 0");
-    let script = format!(
-        "export PATH='{}':\"$PATH\"; export WEZTERM_ATTENTION_ROOT='{}' WEZTERM_PANE=7; trap \"printf '<OLD:quoted phrase>\\n' >/dev/null\" DEBUG; source '{}'; eval \"$_WEZTERM_ATTENTION_PROMPT_INSTALL\"; M=stub claude; MODEL=\"one two\" claude; printf 'SELECTED=%s\\n' \"$WEZTERM_ATTENTION_LAUNCH_ID\"",
-        scratch.0.display(),
-        scratch.0.display(),
-        repo_file("shell/wezterm-attention.bash")
-    );
-    let output = Command::new("bash")
-        .args(["--noprofile", "--norc", "-c", &script])
-        .output()
-        .expect("run bash");
-    assert_success(&output);
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("SELECTED=00000000-0000-4000-8000-000000000202")
-    );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("publication pending"));
-    let calls = fs::read_to_string(&log).expect("calls");
-    assert_eq!(calls.lines().count(), 2);
-    assert!(calls.lines().all(|line| line.starts_with('|')));
-}
-
-#[test]
-fn every_copy_of_the_product_version_agrees() {
-    // The crate, the Pi package and the manifest each carry the version by
-    // hand, and the manifest's copy is written into every record.
-    let read = |path: &str| -> Value {
-        serde_json::from_str(&fs::read_to_string(repo_file(path)).expect("read")).expect("JSON")
-    };
-    let crate_version = env!("CARGO_PKG_VERSION");
-    assert_eq!(read("package.json")["version"], crate_version);
-    assert_eq!(read("protocol/v2.json")["writer_version"], crate_version);
-}
-
-#[test]
-fn the_binary_names_the_commit_it_was_built_from() {
-    let output = isolated_cli()
-        .arg("--version")
-        .output()
-        .expect("run --version");
-    assert!(output.status.success());
-    let version = String::from_utf8_lossy(&output.stdout);
-    let (name, rest) = version.trim().split_once(' ').expect("name then version");
-    assert_eq!(name, "attention");
-    let (crate_version, build) = rest.split_once(" (").expect("version then build");
-    assert_eq!(crate_version, env!("CARGO_PKG_VERSION"));
-    let build = build.strip_suffix(')').expect("closing paren");
-    let commit = build.strip_suffix("-dirty").unwrap_or(build);
-    assert!(
-        commit == "unknown"
-            || (commit.len() == 12 && commit.bytes().all(|b| b.is_ascii_hexdigit())),
-        "build is a 12-hex commit or unknown, got {build:?}"
-    );
-}
-
-#[test]
-fn usage_text_names_the_attention_command() {
-    // As the installed wrapper runs it, from `libexec/attention-rs`.
-    let error = isolated_cli()
-        .arg0("attention-rs")
-        .args(["bindings", "--bogus"])
-        .output()
-        .expect("run with an unknown flag");
-    let envelope: Value = serde_json::from_slice(&error.stdout).expect("usage JSON envelope");
-    let message = envelope["diagnostics"][0]["message"]
-        .as_str()
-        .expect("message");
-    assert!(message.contains("Usage: attention bindings"), "{message}");
-
-    let hooks = isolated_cli()
-        .arg("hooks")
-        .output()
-        .expect("run hooks without a subcommand");
-    let help = String::from_utf8_lossy(&hooks.stdout);
-    assert!(help.contains("Usage: attention hooks"), "{help}");
-}
-
-#[test]
-fn rust_cli_help_errors_and_empty_hook_input_keep_the_documented_shape() {
-    let home = Command::new(env!("CARGO_BIN_EXE_attention"))
-        .output()
-        .expect("run help");
-    assert!(home.status.success());
-    let home = String::from_utf8_lossy(&home.stdout);
-    assert!(home.contains("Example:"));
-    // Only the plugin runs the hidden tab-source command.
-    assert!(!home.contains("tab-source"), "{home}");
-    let operational = isolated_cli()
-        .args(["mark", "notify", "--json"])
-        .output()
-        .expect("run JSON error");
-    assert_eq!(operational.status.code(), Some(1));
-    let envelope: Value = serde_json::from_slice(&operational.stdout).expect("JSON envelope");
-    assert_eq!(envelope["status"], "unavailable");
-    assert_eq!(envelope["complete"], false);
-
-    let hook_help = Command::new(env!("CARGO_BIN_EXE_attention"))
-        .args(["hooks", "event", "--help"])
-        .output()
-        .expect("run hook help");
-    let help = String::from_utf8_lossy(&hook_help.stdout);
-    assert!(help.contains("SubagentStop"));
-    assert!(help.contains("SubagentStart"));
-
-    let started = Instant::now();
-    let empty = isolated_cli()
-        .args(["hooks", "event", "claude", "Stop", "--strict"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("run empty hook");
-    assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(empty.status.code(), Some(1));
-
-    let malformed = isolated_cli()
-        .args(["bindings", "--json", "--limit", "nope"])
-        .output()
-        .expect("run malformed JSON argument");
-    assert_eq!(malformed.status.code(), Some(2));
-    assert_eq!(malformed.stderr, b"");
-    let envelope: Value = serde_json::from_slice(&malformed.stdout).expect("usage JSON envelope");
-    assert_eq!(envelope["command"], "bindings");
-    assert_eq!(envelope["status"], "usage_error");
-    assert_eq!(envelope["complete"], false);
-}
-
-/// --frame, --label and --ttl-ms describe the activity `mark` writes. A review
-/// or a clear writes none, so with them each option is a usage error rather
-/// than dropped; the activity states still take them.
-#[test]
-fn mark_refuses_activity_options_with_review_and_clear() {
-    let run = |args: &[&str]| {
-        isolated_cli()
-            .arg("mark")
-            .args(args)
-            .output()
-            .expect("run mark")
-    };
-    for state in ["review", "clear"] {
-        for option in [["--frame", "3"], ["--label", "x"], ["--ttl-ms", "5"]] {
-            let output = run(&[state, option[0], option[1], "--json"]);
-            assert_eq!(output.status.code(), Some(2), "{state} {option:?}");
-            let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
-            assert_eq!(envelope["status"], "usage_error", "{state} {option:?}");
-            assert_eq!(envelope["diagnostics"][0]["code"], "bad_usage");
-            assert_eq!(envelope["diagnostics"][0]["help"], "attention mark --help");
-            let text = run(&[state, option[0], option[1]]);
-            assert_eq!(text.status.code(), Some(2), "{state} {option:?}");
-            assert!(
-                String::from_utf8_lossy(&text.stderr).starts_with("attention: bad_usage: "),
-                "{state} {option:?}: {text:?}"
-            );
-        }
-    }
-    // Past the command line, an activity state fails on the missing pane.
-    let activity = run(&[
-        "thinking", "--frame", "3", "--label", "x", "--ttl-ms", "5", "--json",
-    ]);
-    assert_eq!(activity.status.code(), Some(1));
-    let help = String::from_utf8(run(&["--help"]).stdout).expect("help");
-    for option in ["--frame", "--label", "--ttl-ms"] {
-        let line = help
-            .lines()
-            .find(|line| line.trim_start().starts_with(option))
-            .expect("option line");
-        assert!(line.contains("thinking, stop and notify only"), "{line}");
-    }
-    for option in ["--source", "--json"] {
-        let line = help
-            .lines()
-            .find(|line| line.trim_start().starts_with(option))
-            .expect("option line");
-        assert!(line.contains("Every state"), "{line}");
-    }
-}
-
-#[test]
-fn query_defaults_errors_and_help_support_agent_composition() {
-    use std::io::Write;
-    let run = |args: &[&str]| isolated_cli().args(args).output().unwrap();
-    let default = run(&["hooks", "describe", "--provider", "claude"]);
-    let explicit = run(&["hooks", "describe", "--provider", "claude", "--json"]);
-    assert!(default.status.success() && explicit.status.success());
-    assert_eq!(default.stdout, explicit.stdout);
-    assert!(default.stderr.is_empty());
-    let description: Value = serde_json::from_slice(&default.stdout).unwrap();
-    assert_eq!(description["command"], "hooks describe");
-    let agy_desc_out = run(&["hooks", "describe", "--provider", "agy", "--json"]);
-    assert!(agy_desc_out.status.success());
-    let agy_desc: Value = serde_json::from_slice(&agy_desc_out.stdout).unwrap();
-    assert_eq!(agy_desc["result"]["provider"], "agy");
-    assert!(agy_desc["result"].get("extension_entrypoint").is_none());
-    let agy_events: Vec<&str> = agy_desc["result"]["native_hooks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["native_event"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        agy_events,
-        vec![
-            "PostToolUse",
-            "PreInvocation",
-            "PreToolUse",
-            "SessionStart",
-            "Stop"
-        ]
-    );
-    for (args, exit) in [
-        (vec!["hooks", "describe", "--provider", "unsupported"], 1),
-        (vec!["bindings", "--provider", "unsupported"], 2),
-    ] {
-        let output = run(&args);
-        assert_eq!(output.status.code(), Some(exit));
-        let error: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let message = error["diagnostics"][0]["message"].as_str().unwrap();
-        for provider in &wezterm_attention::protocol::manifest()
-            .unwrap()
-            .enums
-            .providers
-        {
-            assert!(message.contains(provider));
-        }
-    }
-    for (input, expected) in [
-        ("", "stdin is empty"),
-        ("{", "syntax is invalid"),
-        ("{}", "scope requires address"),
-        (
-            "{\"unexpected\":\"synthetic-private-content\"}",
-            "scope requires address",
-        ),
-    ] {
-        let mut child = spawn_with_pipes(isolated_cli().args(["inspect", "--scope", "-"])).unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stderr.is_empty());
-        let error: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(
-            error["diagnostics"][0]["message"]
-                .as_str()
-                .unwrap()
-                .contains(expected)
-        );
-        assert_eq!(error["diagnostics"][0]["help"], "attention inspect --help");
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("synthetic-private-content"));
-    }
-    let malformed = run(&["hooks", "describe"]);
-    assert_eq!(malformed.status.code(), Some(1));
-    let error: Value = serde_json::from_slice(&malformed.stdout).unwrap();
-    assert_eq!(error["command"], "hooks describe");
-    assert_eq!(
-        error["diagnostics"][0]["help"],
-        "attention hooks describe --help"
-    );
-    let help = run(&["inspect", "--help"]);
-    let text = String::from_utf8(help.stdout).unwrap();
-    assert!(text.contains("scope.json"));
-    assert!(text.contains("pane_presence") && text.contains("binding_health"));
-    assert!(text.contains("reader_confidence") && text.contains("current"));
-    assert!(!text.contains("complete=true before selecting"));
-    let help = run(&["sweep", "--help"]);
-    let text = String::from_utf8(help.stdout).unwrap();
-    assert!(!text.contains("00000000-0000-4000-8000-000000000001"));
-    assert!(text.contains("result.operation_id"));
-    assert!(!text.contains("--operation-id"));
-    assert!(text.contains("Preview is the default"));
-    assert!(text.contains("Every detail and diagnostic is listed"));
-    assert!(text.contains("complete"));
-    // Each apply makes up its own operation id; none can be passed in.
-    let replay = run(&[
-        "sweep",
-        "--apply",
-        "--operation-id",
-        "00000000-0000-4000-8000-000000000001",
-    ]);
-    assert_eq!(replay.status.code(), Some(2));
-    let error: Value = serde_json::from_slice(&replay.stdout).unwrap();
-    assert_eq!(error["status"], "usage_error");
-    let help = run(&["hooks", "event", "--help"]);
-    let text = String::from_utf8(help.stdout).unwrap();
-    assert!(text.contains("required with --consumer") && text.contains("Retrying"));
-    assert!(text.contains("stdout stays empty") && text.contains("default hooks exit zero"));
-    assert!(text.contains("--include-prompt") && text.contains("transient consumer stdin"));
-    let help = run(&["bindings", "--help"]);
-    let text = String::from_utf8(help.stdout).unwrap();
-    let current = text
-        .lines()
-        .find(|line| line.starts_with("current "))
-        .expect("a line on current");
-    assert!(current.contains("ended") && current.contains("pane is gone"));
-    assert!(current.contains("binding_phase=active") && current.contains("pane_presence=present"));
-}
-
-#[test]
-fn installed_shim_names_the_install_command_when_the_rust_binary_is_missing() {
-    let scratch = Scratch::new();
-    let shim = scratch.copy_shim();
-    let output = Command::new(shim)
-        .arg("doctor")
-        .output()
-        .expect("run shim without Rust binary");
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(output.stdout, b"");
-    assert_eq!(
-        String::from_utf8(output.stderr).expect("stderr"),
-        format!(
-            "attention: Rust binary is missing; run {}/scripts/install-cli.sh and retry.\n",
-            scratch
-                .0
-                .canonicalize()
-                .expect("canonical scratch")
-                .display()
-        )
-    );
-}
-
-#[test]
-fn installed_default_shim_claims_without_python_on_path() {
-    let scratch = Scratch::new();
-    let shim = scratch.copy_shim();
-    let libexec = scratch.0.join("libexec");
-    fs::create_dir_all(&libexec).expect("create libexec");
-    fs::copy(
-        env!("CARGO_BIN_EXE_attention"),
-        libexec.join("attention-rs"),
-    )
-    .expect("copy Rust binary");
-    fs::set_permissions(
-        libexec.join("attention-rs"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .expect("chmod Rust binary");
-    let socket_path = scratch.0.join("mux.sock");
-    let _listener = UnixListener::bind(&socket_path).expect("bind socket");
-    let state = scratch.0.join("state");
-    let (master, slave) = open_pty();
-    let claim_stdin = unsafe { fs::File::from_raw_fd(libc::dup(slave)) };
-    let output = Command::new(shim)
-        .args(["hooks", "claim", "--json"])
-        .env_clear()
-        .env("PATH", "/nonexistent")
-        .env("HOME", &scratch.0)
-        .env("WEZTERM_ATTENTION_DIR", &state)
-        .env("WEZTERM_UNIX_SOCKET", &socket_path)
-        .env("WEZTERM_PANE", "42")
-        .env(
-            "WEZTERM_ATTENTION_LAUNCH_ID",
-            "00000000-0000-4000-8000-000000000777",
-        )
-        .stdin(Stdio::from(claim_stdin))
-        .output()
-        .expect("run default shim claim");
-    unsafe {
-        libc::close(master);
-        libc::close(slave);
-    }
-    assert_success(&output);
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("claim envelope");
-    assert_eq!(envelope["result"]["publication"], "published");
-    assert_eq!(count_named_files(&state, "claim.json"), 1);
-}
-
-#[test]
-fn installer_creates_libexec_in_a_fresh_checkout() {
-    let scratch = Scratch::new();
-    let scripts = scratch.0.join("scripts");
-    let tools = scratch.0.join("tools");
-    fs::create_dir_all(&scripts).expect("create scripts");
-    fs::create_dir_all(&tools).expect("create tools");
-    fs::copy(
-        repo_file("scripts/install-cli.sh"),
-        scripts.join("install-cli.sh"),
-    )
-    .expect("copy installer");
-    fs::copy(
-        repo_file("scripts/build-attention.sh"),
-        scripts.join("build-attention.sh"),
-    )
-    .expect("copy build step");
-    let cargo = tools.join("cargo");
-    fs::write(
-        &cargo,
-        concat!(
-            "#!/bin/sh\nset -eu\nmkdir -p target/release\n",
-            "printf '#!/bin/sh\\nexit 0\\n' > target/release/attention\n",
-            "chmod 755 target/release/attention\n",
-            // The installer copies the binary cargo reports building.
-            "printf '{\"reason\":\"compiler-artifact\",\"target\":{\"kind\":[\"bin\"],\"name\":\"attention\"},\"executable\":\"%s/target/release/attention\"}\\n' \"$PWD\"\n",
-        ),
-    )
-    .expect("write cargo stand-in");
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).expect("chmod cargo");
-    assert!(!scratch.0.join("libexec").exists());
-    let output = Command::new("sh")
-        .arg(scripts.join("install-cli.sh"))
-        .env("PATH", format!("{}:/usr/bin:/bin", tools.to_string_lossy()))
-        .output()
-        .expect("run installer");
-    assert_success(&output);
-    assert!(scratch.0.join("libexec/attention-rs").is_file());
-}
-
-#[test]
-fn publication_exclusions_require_both_socket_and_incarnation() {
-    for args in [
-        vec!["--except-pane", "42"],
-        vec!["--socket", "/unused.sock", "--except-pane", "42"],
-        vec![
-            "--incarnation-id",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        ],
-    ] {
-        let output = isolated_cli()
-            .args(["hooks", "publish", "--json"])
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("reject incomplete exclusion arguments");
-        assert_eq!(output.status.code(), Some(1));
-        let response: Value = serde_json::from_slice(&output.stdout).expect("usage envelope");
-        assert_eq!(response["status"], "usage_error");
-        assert_eq!(response["diagnostics"][0]["code"], "bad_usage");
-        assert!(response["diagnostics"].to_string().contains("--help"));
-    }
-}
-
-#[test]
-fn selective_publication_writes_only_selected_terminals_and_discards_stale_exclusions() {
-    let scratch = Scratch::new();
-    let socket_path = scratch.0.join("mux.sock");
-    let _listener = UnixListener::bind(&socket_path).expect("bind socket");
-    let (_, incarnation, _) =
-        wezterm_attention::identity::socket_identity(socket_path.to_str().expect("socket path"))
-            .expect("socket identity");
-    let mut terminals: Vec<_> = (0..3)
-        .map(|_| {
-            let (master, slave) = open_pty();
-            let path = wezterm_attention::wezterm::tty_path_from_fd(slave).expect("tty name");
-            (
-                unsafe { fs::File::from_raw_fd(master) },
-                unsafe { fs::File::from_raw_fd(slave) },
-                path,
-            )
-        })
-        .collect();
-    let rows: Vec<_> = terminals
-        .iter()
-        .enumerate()
-        .map(|(index, (_, _, tty))| json!({"pane_id": index + 42, "tty_name": tty}))
-        .collect();
-    scratch.write_pane_listing(&rows);
-    let mut publish = |expected: &str, excluded: &[&str]| {
-        let mut command = cli_at(&scratch.0.join("state"));
-        command
-            .args(["hooks", "publish", "--json", "--socket"])
-            .arg(&socket_path)
-            .args(["--incarnation-id", expected])
-            .env("PATH", format!("{}:/usr/bin:/bin", scratch.0.display()));
-        for id in excluded {
-            command.args(["--except-pane", id]);
-        }
-        let output = command.output().expect("publish");
-        assert_success(&output);
-        let envelope: Value = serde_json::from_slice(&output.stdout).expect("publish envelope");
-        assert_eq!(envelope["complete"], true);
-        assert_eq!(envelope["result"]["skipped"], 0);
-        let counts: Vec<_> = terminals
-            .iter_mut()
-            .map(|(master, slave, _)| {
-                let mut descriptor = libc::pollfd {
-                    fd: master.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let mut bytes = Vec::new();
-                while unsafe { libc::poll(&mut descriptor, 1, 20) } > 0 {
-                    let mut buffer = [0; 4096];
-                    let count = master.read(&mut buffer).expect("read terminal output");
-                    bytes.extend_from_slice(&buffer[..count]);
-                }
-                descriptor.fd = slave.as_raw_fd();
-                assert_eq!(
-                    unsafe { libc::poll(&mut descriptor, 1, 0) },
-                    0,
-                    "publication must not send terminal input"
-                );
-                bytes
-                    .windows(b"SetUserVar=WEZTERM_PANE=".len())
-                    .filter(|part| *part == b"SetUserVar=WEZTERM_PANE=")
-                    .count()
-            })
-            .collect();
-        (envelope, counts)
-    };
-    let (selected, counts) = publish(&incarnation, &["42", "43", "43", "999"]);
-    assert_eq!(counts, [0, 0, 1]);
-    assert_eq!(selected["result"]["attempted"], 1);
-    let (empty, counts) = publish(&incarnation, &["42", "43", "44"]);
-    assert_eq!(counts, [0, 0, 0]);
-    assert_eq!(empty["result"]["attempted"], 0);
-
-    fs::remove_file(&socket_path).expect("replace socket while old listener stays open");
-    let _replacement = UnixListener::bind(&socket_path).expect("replacement socket");
-    let (stale, counts) = publish(&incarnation, &["42", "43", "44"]);
-    assert_eq!(counts, [1, 1, 1]);
-    assert_eq!(stale["result"]["attempted"], 3);
-}
-
-#[test]
-fn json_publication_and_binding_output_report_what_they_left_out() {
-    let scratch = Scratch::new();
-    let socket_path = scratch.0.join("mux.sock");
-    let _listener = UnixListener::bind(&socket_path).expect("bind socket");
-    let panes: Vec<_> = (0..60)
-        .map(|index| json!({"pane_id":index.to_string(),"tty_name":"/dev/does-not-exist"}))
-        .collect();
-    scratch.write_pane_listing(&panes);
-    let state = scratch.0.join("state");
-    let path = format!("{}:/usr/bin:/bin", scratch.0.display());
-    let publish = cli_at(&state)
-        .args([
-            "hooks",
-            "publish",
-            "--socket",
-            socket_path.to_str().expect("socket path"),
-            "--json",
-        ])
-        .env("PATH", &path)
-        .output()
-        .expect("run publish");
-    assert_eq!(publish.status.code(), Some(1));
-    let envelope: Value = serde_json::from_slice(&publish.stdout).expect("publish JSON");
-    assert_eq!(envelope["diagnostics"].as_array().map(Vec::len), Some(60));
-    assert_eq!(envelope["result"]["skipped"], 60);
-    assert_eq!(envelope["complete"], false);
-
-    write_bindings(&state, 2);
-    let bindings = cli_at(&state)
-        .args(["bindings", "--json", "--limit", "1"])
-        .output()
-        .expect("run limited bindings");
-    let envelope: Value = serde_json::from_slice(&bindings.stdout).expect("bindings JSON");
-    assert_eq!(envelope["result"]["scanned"], 2);
-    assert_eq!(envelope["result"]["returned"], 1);
-    assert_eq!(envelope["result"]["truncated"], true);
-    assert_eq!(envelope["complete"], false);
-}
-
-/// Pane 42, which the bindings these tests write belong to.
-fn test_pane() -> wezterm_attention::identity::PaneAddress {
-    wezterm_attention::identity::PaneAddress {
-        realm_id: "a".repeat(64),
-        incarnation_id: "b".repeat(64),
-        pane_id: "42".to_owned(),
-    }
-}
-
-/// Creates the directory of one binding of that pane in the state root
-/// `state` and returns the path of its `binding.json`.
-fn create_binding_dir(state: &Path, launch_id: &str, binding_id: &str) -> PathBuf {
-    let file = wezterm_attention::records::binding_path(state, &test_pane(), launch_id, binding_id);
-    fs::create_dir_all(file.parent().expect("binding directory"))
-        .expect("create binding directory");
-    file
-}
-
-/// Writes a binding record that cannot be read.
-fn write_unreadable_binding(state: &Path, launch_id: &str, binding_id: &str) {
-    fs::write(create_binding_dir(state, launch_id, binding_id), "invalid")
-        .expect("write invalid binding");
-}
-
-/// Writes `count` bindings, each of its own provider session, under one launch
-/// of pane 42 in the state root `state`.
-fn write_bindings(state: &Path, count: usize) {
-    let address = test_pane();
-    let launch_id = "00000000-0000-4000-8000-000000000701";
-    for index in 1..=count {
-        let binding_id = format!("{index:064x}");
-        fs::write(
-            create_binding_dir(state, launch_id, &binding_id),
-            serde_json::to_vec(&json!({
-                "kind":"binding","schema":3,"address":address,"launch_id":launch_id,
-                "binding_id":binding_id,"event_id":format!("00000000-0000-4000-8000-{index:012}"),
-                "provider":"claude","provider_session_id":format!("session-{index}"),
-                "start_source":"startup","observed_mono_ns":format!("{:020}", 700 + index),
-                "written_at_unix_ns":"00000000001000000000","writer_version":"1.0.0"
-            }))
-            .expect("binding JSON"),
-        )
-        .expect("write binding");
-    }
-}
-
-/// Sweep and doctor list everything they found, however much: whether their
-/// answer is complete never depends on how much of it there is.
-#[test]
-fn sweep_and_doctor_list_every_detail_and_diagnostic_and_stay_complete() {
-    let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    // Sixty bindings no claim selects, each a sweep detail, and sixty records
-    // that cannot be read, each a diagnostic of both commands.
-    write_bindings(&state, 60);
-    for index in 1..=60 {
-        write_unreadable_binding(
-            &state,
-            "00000000-0000-4000-8000-000000000702",
-            &format!("{index:064x}"),
-        );
-    }
-    let run = |command: &str| {
-        let output = scratch
-            .cli(&state)
-            .args([command, "--json"])
-            .output()
-            .expect("run command");
-        let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
-        assert_eq!(envelope["complete"], true, "{command}: {envelope}");
-        assert_eq!(output.status.code(), Some(0), "{command}: {envelope}");
-        let unreadable = envelope["diagnostics"]
-            .as_array()
-            .expect("diagnostics")
-            .iter()
-            .filter(|diagnostic| diagnostic["code"] == "record_invalid")
-            .count();
-        assert_eq!(unreadable, 60, "{command}: {envelope}");
-        envelope
-    };
-    let sweep = run("sweep");
-    let details = sweep["result"]["details"].as_array().expect("details");
-    assert_eq!(details.len(), 60, "{sweep}");
-    assert!(sweep["result"].get("detail_count").is_none(), "{sweep}");
-    run("doctor");
-}
-
-/// Every tab-order file that could not be read is named, however many.
-#[test]
-fn tabs_lists_every_window_file_it_refused() {
-    let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    let tabs = state.join("tabs");
-    fs::create_dir_all(&tabs).expect("create tab publication directory");
-    for window in 1..=60 {
-        fs::write(tabs.join(format!("{window}.json")), "invalid").expect("write tab order");
-    }
-    let output = run_tabs(&state);
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("tabs JSON");
-    assert_eq!(envelope["complete"], false, "{envelope}");
-    assert_eq!(output.status.code(), Some(1), "{envelope}");
-    assert_eq!(
-        envelope["diagnostics"].as_array().map(Vec::len),
-        Some(60),
-        "{envelope}"
-    );
-    assert_eq!(envelope["result"], json!({"windows": []}));
-}
-
-/// A provider event that recorded nothing is work left undone: its debug
-/// envelope says `complete=false`, as `--strict` says with exit 1.
-#[test]
-fn a_hook_event_that_failed_is_not_complete() {
-    use std::io::Write;
-    let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    for extra in [
-        vec!["--debug"],
-        vec![
-            "--consumer",
-            "/usr/bin/true",
-            "--consumer-timeout-ms",
-            "1000",
-        ],
-    ] {
-        let mut child = spawn_with_pipes(
-            scratch
-                .cli(&state)
-                .args(["hooks", "event", "claude", "Stop", "--strict"])
-                .args(&extra),
-        )
-        .expect("run hook");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(br#"{"hook_event_name":"Stop","session_id":"s"}"#)
-            .expect("write payload");
-        let output = child.wait_with_output().expect("hook output");
-        assert_eq!(output.status.code(), Some(1), "{extra:?}: {output:?}");
-        let envelope: Value = serde_json::from_slice(&output.stderr).expect("stderr JSON");
-        assert_eq!(envelope["status"], "findings", "{extra:?}: {envelope}");
-        assert_eq!(envelope["complete"], false, "{extra:?}: {envelope}");
-    }
-}
-
-/// Without --limit every matching row is returned, however many match, and
-/// the answer is complete. --all asks for the same thing, so it cannot be
-/// combined with a limit.
-#[test]
-fn bindings_returns_every_matching_row_unless_a_limit_is_given() {
-    let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    write_bindings(&state, 101);
-    let run = |args: &[&str]| {
-        cli_at(&state)
-            .arg("bindings")
-            .args(args)
-            .output()
-            .expect("run bindings")
-    };
-    for args in [vec![], vec!["--all"]] {
-        let output = run(&args);
-        let envelope: Value = serde_json::from_slice(&output.stdout).expect("bindings JSON");
-        assert_eq!(envelope["result"]["scanned"], 101, "{args:?}");
-        assert_eq!(envelope["result"]["returned"], 101, "{args:?}");
-        assert_eq!(envelope["result"]["truncated"], false, "{args:?}");
-        assert_eq!(envelope["complete"], true, "{args:?}");
-        assert_eq!(output.status.code(), Some(0), "{args:?}");
-        assert!(output.stderr.is_empty(), "{args:?}");
-    }
-    let output = run(&["--all", "--limit", "5"]);
-    assert_eq!(output.status.code(), Some(2));
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("usage JSON envelope");
-    assert_eq!(envelope["status"], "usage_error");
-    assert_eq!(envelope["diagnostics"][0]["code"], "bad_usage");
-    assert_eq!(envelope["complete"], false);
 }
 
 const DRAWN_V2_MARKER: &str = concat!(
@@ -1070,320 +105,1048 @@ const DRAWN_V2_MARKER: &str = concat!(
     ":16"
 );
 
+type JsonOut = (Option<i32>, Value, String);
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let path = PathBuf::from("/tmp").join(format!("wa-shell-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&path).expect("create scratch");
+        Self(path)
+    }
+
+    fn state(&self) -> PathBuf {
+        self.0.join("state")
+    }
+
+    fn bind_socket(&self, name: &str) -> (PathBuf, UnixListener) {
+        let path = self.0.join(name);
+        let listener = UnixListener::bind(&path).expect("bind socket");
+        (path, listener)
+    }
+
+    fn cli(&self, state: &Path) -> Command {
+        let mut cmd = cli_at(state);
+        cmd.env("HOME", &self.0);
+        cmd
+    }
+
+    fn copy_shim(&self) -> PathBuf {
+        let shim = self.0.join("bin/attention");
+        fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        fs::copy(repo_file("bin/attention"), &shim).unwrap();
+        shim
+    }
+
+    fn script(&self, rel: &str, body: &str) -> PathBuf {
+        let path = self.0.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        trusted_scratch::write_script(&path, body)
+    }
+
+    fn pane_listing(&self, rows: &[Value]) {
+        self.script("wezterm", &format!("printf '%s\\n' '{}'", json!(rows)));
+    }
+
+    fn selecting_writer(&self, log: &Path, after: &str) {
+        let log = log.display();
+        let body = format!(
+            "if [ -f '{log}' ]; then selected=00000000-0000-4000-8000-000000000202; else selected=00000000-0000-4000-8000-000000000201; fi\n\
+             printf '%s|%s|%s\\n' \"${{WEZTERM_ATTENTION_LAUNCH_ID:-}}\" \"$selected\" \"$*\" >> '{log}'\n\
+             printf '%s\\n' \"$selected\"\n{after}"
+        );
+        self.script("bin/attention", &body);
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn isolated_cli() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_attention"));
+    cmd.env_clear();
+    cmd
+}
+
+fn cli_at(state: &Path) -> Command {
+    let mut cmd = isolated_cli();
+    cmd.env("WEZTERM_ATTENTION_DIR", state);
+    cmd
+}
+
+fn run_cmd(cmd: &mut Command, stdin: Option<&[u8]>) -> Output {
+    let Some(bytes) = stdin else {
+        return cmd.output().expect("run");
+    };
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = cmd.stderr(Stdio::piped()).spawn().expect("spawn");
+    let _ = child.stdin.take().unwrap().write_all(bytes);
+    child.wait_with_output().expect("wait")
+}
+
+#[track_caller]
+fn parse_json(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes)
+        .unwrap_or_else(|e| panic!("JSON ({e}): {}", String::from_utf8_lossy(bytes)))
+}
+
+#[track_caller]
+fn json_cmd(cmd: &mut Command, stdin: Option<&[u8]>) -> JsonOut {
+    let out = run_cmd(cmd, stdin);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code(), parse_json(&out.stdout), err)
+}
+
+#[track_caller]
+fn json_args(mut cmd: Command, args: &str, stdin: Option<&[u8]>) -> JsonOut {
+    cmd.args(args.split_whitespace());
+    json_cmd(&mut cmd, stdin)
+}
+
+#[track_caller]
+fn run_json(scratch: &Scratch, args: &str, stdin: Option<&[u8]>) -> JsonOut {
+    json_args(scratch.cli(&scratch.state()), args, stdin)
+}
+
+#[track_caller]
+fn cli_json(state: &Path, args: &str) -> JsonOut {
+    json_args(cli_at(state), args, None)
+}
+
+#[track_caller]
+fn iso(args: &str) -> JsonOut {
+    json_args(isolated_cli(), args, None)
+}
+
+#[track_caller]
+fn iso_in(args: &str, stdin: &[u8]) -> JsonOut {
+    json_args(isolated_cli(), args, Some(stdin))
+}
+
+fn iso_out(args: &str) -> Output {
+    let mut cmd = isolated_cli();
+    cmd.args(args.split_whitespace());
+    cmd.output().unwrap()
+}
+
+fn iso_text(args: &str) -> String {
+    String::from_utf8(iso_out(args).stdout).unwrap()
+}
+
+#[track_caller]
+fn assert_json_subset(actual: &Value, expected: &Value) {
+    if let (Some(a), Some(e)) = (actual.as_object(), expected.as_object()) {
+        for (k, v) in e {
+            let got = a.get(k).unwrap_or_else(|| panic!("missing {k:?}"));
+            assert_json_subset(got, v);
+        }
+    } else if let (Some(a), Some(e)) = (actual.as_array(), expected.as_array()) {
+        assert_eq!(a.len(), e.len(), "array len: {actual} vs {expected}");
+        for (got, want) in a.iter().zip(e) {
+            assert_json_subset(got, want);
+        }
+    } else {
+        assert_eq!(actual, expected, "JSON mismatch");
+    }
+}
+
+#[track_caller]
+fn assert_envelope(out: &JsonOut, exit: i32, status: &str, complete: bool) {
+    assert_eq!(out.0, Some(exit), "stderr={} env={}", out.2, out.1);
+    assert_eq!(out.1["status"], status, "{}", out.1);
+    assert_eq!(out.1["complete"], complete, "{}", out.1);
+}
+
+#[track_caller]
+fn assert_envelope_ok(out: &JsonOut) {
+    assert_envelope(out, 0, "ok", true);
+    assert!(out.2.is_empty(), "unexpected stderr: {}", out.2);
+}
+
+#[track_caller]
+fn assert_usage_err(out: &JsonOut, exit: i32, help: Option<&str>) {
+    assert_envelope(out, exit, "usage_error", false);
+    assert!(out.2.is_empty(), "unexpected stderr: {}", out.2);
+    assert_eq!(diag_code(&out.1), "bad_usage", "{}", out.1);
+    if let Some(h) = help {
+        assert_eq!(out.1["diagnostics"][0]["help"], h, "{}", out.1);
+    }
+}
+
+fn diag_code(env: &Value) -> &str {
+    env["diagnostics"][0]["code"].as_str().unwrap()
+}
+
+fn diag_msg(env: &Value) -> &str {
+    env["diagnostics"][0]["message"].as_str().unwrap()
+}
+
+fn diag_count(env: &Value, code: Option<&str>) -> usize {
+    let list = env["diagnostics"].as_array().unwrap();
+    match code {
+        Some(c) => list.iter().filter(|d| d["code"] == c).count(),
+        None => list.len(),
+    }
+}
+
+#[track_caller]
+fn assert_success(out: &Output) {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[track_caller]
+fn assert_two_uninherited_calls(log: &Path) {
+    let calls = fs::read_to_string(log).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+    assert!(calls.lines().all(|line| line.starts_with('|')));
+}
+
+fn repo_file(path: &str) -> String {
+    let full = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    full.to_string_lossy().into_owned()
+}
+
+fn write_file(path: &Path, bytes: impl AsRef<[u8]>) {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn file_mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn copy_ext(src: &Path, dst: &Path, ext: &str) {
+    fs::create_dir_all(dst).unwrap();
+    for e in fs::read_dir(src).unwrap().map(Result::unwrap) {
+        if e.path().extension().is_some_and(|x| x == ext) {
+            fs::copy(e.path(), dst.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+fn poll_until<T>(secs: u64, mut f: impl FnMut() -> Option<T>, msg: impl FnOnce() -> String) -> T {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "{}", msg());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn count_named_files(root: &Path, name: &str) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut total = 0;
+    for p in entries.filter_map(Result::ok).map(|e| e.path()) {
+        if p.is_dir() {
+            total += count_named_files(&p, name);
+        } else if p.file_name().and_then(|s| s.to_str()) == Some(name) {
+            total += 1;
+        }
+    }
+    total
+}
+
+fn test_pane() -> wezterm_attention::identity::PaneAddress {
+    wezterm_attention::identity::PaneAddress {
+        realm_id: "a".repeat(64),
+        incarnation_id: "b".repeat(64),
+        pane_id: "42".into(),
+    }
+}
+
+fn write_unreadable_binding(state: &Path, launch: &str, bid: &str) {
+    let p = wezterm_attention::records::binding_path(state, &test_pane(), launch, bid);
+    write_file(&p, "invalid");
+}
+
+fn write_bindings(state: &Path, count: usize) {
+    let (addr, launch) = (test_pane(), "00000000-0000-4000-8000-000000000701");
+    for i in 1..=count {
+        let bid = format!("{i:064x}");
+        let file = wezterm_attention::records::binding_path(state, &addr, launch, &bid);
+        let body = json!({
+            "kind":"binding","schema":3,"address":addr,"launch_id":launch,"binding_id":bid,
+            "event_id":format!("00000000-0000-4000-8000-{i:012}"),"provider":"claude",
+            "provider_session_id":format!("session-{i}"),"start_source":"startup",
+            "observed_mono_ns":format!("{:020}", 700 + i),
+            "written_at_unix_ns":"00000000001000000000","writer_version":"1.0.0"
+        });
+        write_file(&file, serde_json::to_vec(&body).unwrap());
+    }
+}
+
+fn publish_socket_with(extra: &[(&str, &Path)]) -> (JsonOut, Duration) {
+    let scratch = Scratch::new();
+    let (socket, _listener) = scratch.bind_socket("mux.sock");
+    let mut cmd = scratch.cli(&scratch.state());
+    cmd.args(["hooks", "publish", "--json", "--socket"]);
+    cmd.arg(socket).env("PATH", "/usr/bin:/bin");
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let started = Instant::now();
+    (json_cmd(&mut cmd, None), started.elapsed())
+}
+
+fn run_tab_encoder(prog: &str, args: &[&str], state: &Path, extra: Option<(&str, &str)>) -> Output {
+    let mut cmd = Command::new(prog);
+    cmd.args(args).env_clear();
+    cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    cmd.env("WEZTERM_ATTENTION_DIR", state);
+    cmd.env("ATTENTION_REPO", env!("CARGO_MANIFEST_DIR"));
+    if let Some((k, v)) = extra {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert_success(&out);
+    out
+}
+
+fn drain_pty_panes(master: &mut fs::File, slave: &fs::File) -> usize {
+    let mut pfd = libc::pollfd {
+        fd: master.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut bytes = Vec::new();
+    while unsafe { libc::poll(&mut pfd, 1, 20) } > 0 {
+        let mut buf = [0; 4096];
+        let n = master.read(&mut buf).unwrap();
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    pfd.fd = slave.as_raw_fd();
+    assert_eq!(
+        unsafe { libc::poll(&mut pfd, 1, 0) },
+        0,
+        "no terminal input"
+    );
+    let needle = b"SetUserVar=WEZTERM_PANE=";
+    bytes.windows(needle.len()).filter(|p| *p == needle).count()
+}
+
+fn checks_command(state: &Path, verb: &str, entry: &Value) -> JsonOut {
+    let mut cmd = cli_at(state);
+    cmd.env("HOME", state).args(["checks", verb]);
+    for k in ["provider", "event", "kind", "name", "executable"] {
+        cmd.args([&format!("--{k}"), entry[k].as_str().unwrap()]);
+    }
+    if let Some(time) = entry.get("time_ms") {
+        cmd.args(["--time-ms", &time.to_string()]);
+    }
+    json_cmd(&mut cmd, None)
+}
+
+fn check_entry(event: &str, name: &str, time_ms: Option<u64>) -> Value {
+    let mut e = json!({"provider":"codex","event":event,"kind":"quiet","name":name,"executable":"/usr/bin/true"});
+    if let Some(t) = time_ms {
+        e["time_ms"] = json!(t);
+    }
+    e
+}
+
+#[test]
+fn tab_source_matches_socket_identity_without_reading_or_writing_state() {
+    let scratch = Scratch::new();
+    let (socket, _listener) = scratch.bind_socket("gui.sock");
+    let alias = scratch.0.join("alias.sock");
+    symlink(&socket, &alias).unwrap();
+    let state = scratch.0.join("absent-state");
+    let sock_str = socket.to_str().unwrap();
+    let (realm, inc, meta) = wezterm_attention::identity::socket_identity(sock_str).unwrap();
+    let run = |p: &Path| cli_json(&state, &format!("tab-source --socket {}", p.display()));
+    let want = json!({"command":"tab-source","result":{"socket_path":meta.socket_path,"realm_id":realm,"incarnation_id":inc}});
+    for path in [&socket, &alias] {
+        let out = run(path);
+        assert_envelope_ok(&out);
+        assert_json_subset(&out.1, &want);
+    }
+    fs::remove_file(&socket).unwrap();
+    let _replacement = UnixListener::bind(&socket).unwrap();
+    let (_, rep, _) = run(&socket);
+    assert_eq!(rep["result"]["realm_id"], realm);
+    assert_ne!(rep["result"]["incarnation_id"], inc);
+    for path in [Path::new("relative.sock"), &scratch.0, &state] {
+        let (code, val, _) = run(path);
+        assert_ne!(code, Some(0));
+        assert_ne!(val["status"], "ok");
+        assert_eq!(val["result"], json!({}));
+    }
+    assert!(!state.exists());
+}
+
+#[test]
+fn zsh_explicit_claim_uses_selected_ids_and_clears_inherited_id_on_failure() {
+    let scratch = Scratch::new();
+    let log = scratch.0.join("calls");
+    scratch.selecting_writer(&log, "");
+    let (root, zsh) = (
+        scratch.0.display(),
+        repo_file("shell/wezterm-attention.zsh"),
+    );
+    let ok_s = format!(
+        "export WEZTERM_ATTENTION_ROOT='{root}'; source '{zsh}'; wezterm_attention_claim; first=$WEZTERM_ATTENTION_LAUNCH_ID; wezterm_attention_claim; printf '%s|%s\\n' \"$first\" \"$WEZTERM_ATTENTION_LAUNCH_ID\""
+    );
+    let out = Command::new("zsh")
+        .args(["-f", "-c", &ok_s])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout
+            .contains("00000000-0000-4000-8000-000000000201|00000000-0000-4000-8000-000000000202")
+    );
+    assert_two_uninherited_calls(&log);
+
+    scratch.script("bin/attention", "exit 3");
+    let fail = format!(
+        "export WEZTERM_ATTENTION_ROOT='{root}'; export WEZTERM_ATTENTION_LAUNCH_ID=00000000-0000-4000-8000-000000000999; source '{zsh}'; wezterm_attention_claim || :; [[ -z ${{WEZTERM_ATTENTION_LAUNCH_ID:-}} ]]"
+    );
+    let status = Command::new("zsh")
+        .args(["-f", "-c", &fail])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn bash_automatic_claim_preserves_debug_trap_and_keeps_pending_publication_id() {
+    let scratch = Scratch::new();
+    let log = scratch.0.join("calls");
+    let warn = "printf '%s\\n' 'attention: publication pending: unsafe_tty: test failure' >&2";
+    scratch.selecting_writer(&log, warn);
+    scratch.script("claude", "exit 0");
+    let (root, bash) = (
+        scratch.0.display(),
+        repo_file("shell/wezterm-attention.bash"),
+    );
+    let script = format!(
+        "export PATH='{root}':\"$PATH\"; export WEZTERM_ATTENTION_ROOT='{root}' WEZTERM_PANE=7; trap \"printf '<OLD:quoted phrase>\\n' >/dev/null\" DEBUG; source '{bash}'; eval \"$_WEZTERM_ATTENTION_PROMPT_INSTALL\"; M=stub claude; MODEL=\"one two\" claude; printf 'SELECTED=%s\\n' \"$WEZTERM_ATTENTION_LAUNCH_ID\""
+    );
+    let mut cmd = Command::new("bash");
+    cmd.args(["--noprofile", "--norc", "-c", &script]);
+    let out = cmd.output().unwrap();
+    assert_success(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("SELECTED=00000000-0000-4000-8000-000000000202"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("publication pending"));
+    assert_two_uninherited_calls(&log);
+}
+
+#[test]
+fn every_copy_of_the_product_version_agrees() {
+    let v = env!("CARGO_PKG_VERSION");
+    let pkg = parse_json(&fs::read(repo_file("package.json")).unwrap());
+    let manifest = parse_json(&fs::read(repo_file("protocol/v2.json")).unwrap());
+    assert_eq!(pkg["version"], v);
+    assert_eq!(manifest["writer_version"], v);
+}
+
+#[test]
+fn the_binary_names_the_commit_it_was_built_from() {
+    let out = iso_out("--version");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (name, rest) = text.trim().split_once(' ').unwrap();
+    let (ver, build) = rest.split_once(" (").unwrap();
+    assert_eq!((name, ver), ("attention", env!("CARGO_PKG_VERSION")));
+    let build = build.strip_suffix(')').unwrap();
+    let commit = build.strip_suffix("-dirty").unwrap_or(build);
+    let hex12 = commit.len() == 12 && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    assert!(commit == "unknown" || hex12, "{build:?}");
+}
+
+#[test]
+fn usage_text_names_the_attention_command() {
+    let mut cmd = isolated_cli();
+    cmd.arg0("attention-rs").args(["bindings", "--bogus"]);
+    let (_, env, _) = json_cmd(&mut cmd, None);
+    assert!(
+        diag_msg(&env).contains("Usage: attention bindings"),
+        "{env}"
+    );
+    assert!(iso_text("hooks").contains("Usage: attention hooks"));
+}
+
+#[test]
+fn rust_cli_help_errors_and_empty_hook_input_keep_the_documented_shape() {
+    let home = Command::new(env!("CARGO_BIN_EXE_attention"))
+        .output()
+        .unwrap();
+    assert!(home.status.success());
+    let text = String::from_utf8_lossy(&home.stdout);
+    assert!(text.contains("Example:") && !text.contains("tab-source"));
+
+    assert_envelope(&iso("mark notify --json"), 1, "unavailable", false);
+
+    let mut hh = Command::new(env!("CARGO_BIN_EXE_attention"));
+    let hh_out = hh.args(["hooks", "event", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&hh_out.stdout);
+    assert!(help.contains("SubagentStop") && help.contains("SubagentStart"));
+
+    let started = Instant::now();
+    let mut cmd = isolated_cli();
+    cmd.args(["hooks", "event", "claude", "Stop", "--strict"]);
+    assert_eq!(
+        cmd.stdin(Stdio::null()).output().unwrap().status.code(),
+        Some(1)
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let bad = iso("bindings --json --limit nope");
+    assert_usage_err(&bad, 2, None);
+    assert_eq!(bad.1["command"], "bindings");
+}
+
+/// --frame, --label and --ttl-ms describe the activity `mark` writes. A review
+/// or a clear writes none, so with them each option is a usage error rather
+/// than dropped; the activity states still take them.
+#[test]
+fn mark_refuses_activity_options_with_review_and_clear() {
+    for state in ["review", "clear"] {
+        for opt in ["--frame 3", "--label x", "--ttl-ms 5"] {
+            let out = iso(&format!("mark {state} {opt} --json"));
+            assert_usage_err(&out, 2, Some("attention mark --help"));
+            let txt = iso_out(&format!("mark {state} {opt}"));
+            assert_eq!(txt.status.code(), Some(2), "{state} {opt}");
+            let err = String::from_utf8_lossy(&txt.stderr);
+            assert!(err.starts_with("attention: bad_usage: "), "{err}");
+        }
+    }
+    let act = iso("mark thinking --frame 3 --label x --ttl-ms 5 --json");
+    assert_eq!(act.0, Some(1));
+    let help = iso_text("mark --help");
+    let has_opt = |opt: &str, want: &str| {
+        let line = help
+            .lines()
+            .find(|l| l.trim_start().starts_with(opt))
+            .unwrap();
+        assert!(line.contains(want), "{line}");
+    };
+    for opt in ["--frame", "--label", "--ttl-ms"] {
+        has_opt(opt, "thinking, stop and notify only");
+    }
+    for opt in ["--source", "--json"] {
+        has_opt(opt, "Every state");
+    }
+}
+
+#[test]
+fn query_defaults_errors_and_help_support_agent_composition() {
+    let default = iso_out("hooks describe --provider claude");
+    let explicit = iso_out("hooks describe --provider claude --json");
+    assert!(default.status.success() && explicit.status.success());
+    assert!(default.stderr.is_empty());
+    assert_eq!(default.stdout, explicit.stdout);
+    assert_eq!(parse_json(&default.stdout)["command"], "hooks describe");
+
+    let agy = iso("hooks describe --provider agy --json");
+    assert_envelope_ok(&agy);
+    assert_eq!(agy.1["result"]["provider"], "agy");
+    assert!(agy.1["result"].get("extension_entrypoint").is_none());
+    let hooks = agy.1["result"]["native_hooks"].as_array().unwrap();
+    let events: Vec<_> = hooks
+        .iter()
+        .map(|r| r["native_event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "PostToolUse",
+            "PreInvocation",
+            "PreToolUse",
+            "SessionStart",
+            "Stop"
+        ]
+    );
+
+    let providers = &wezterm_attention::protocol::manifest()
+        .unwrap()
+        .enums
+        .providers;
+    for (cmd, exit) in [
+        ("hooks describe --provider unsupported", 1),
+        ("bindings --provider unsupported", 2),
+    ] {
+        let out = iso(cmd);
+        assert_eq!(out.0, Some(exit));
+        assert!(providers.iter().all(|p| diag_msg(&out.1).contains(p)));
+    }
+
+    let check_scope = |input: &str, expected: &str| {
+        let out = iso_in("inspect --scope -", input.as_bytes());
+        assert_usage_err(&out, 2, Some("attention inspect --help"));
+        assert!(diag_msg(&out.1).contains(expected));
+        assert!(!out.1.to_string().contains("synthetic-private-content"));
+    };
+    check_scope("", "stdin is empty");
+    check_scope("{", "syntax is invalid");
+    check_scope("{}", "scope requires address");
+    check_scope(
+        "{\"unexpected\":\"synthetic-private-content\"}",
+        "scope requires address",
+    );
+
+    let missing = iso("hooks describe");
+    assert_usage_err(&missing, 1, Some("attention hooks describe --help"));
+    assert_eq!(missing.1["command"], "hooks describe");
+
+    let t = iso_text("inspect --help");
+    assert!(t.contains("scope.json") && !t.contains("complete=true before selecting"));
+    assert!(t.contains("pane_presence") && t.contains("binding_health"));
+    assert!(t.contains("reader_confidence") && t.contains("current"));
+
+    let t = iso_text("sweep --help");
+    assert!(t.contains("result.operation_id") && !t.contains("--operation-id"));
+    assert!(t.contains("Preview is the default") && t.contains("complete"));
+    assert!(t.contains("Every detail and diagnostic is listed"));
+    assert!(!t.contains("00000000-0000-4000-8000-000000000001"));
+    let replay = iso("sweep --apply --operation-id 00000000-0000-4000-8000-000000000001");
+    assert_usage_err(&replay, 2, None);
+
+    let t = iso_text("hooks event --help");
+    assert!(t.contains("required with --consumer") && t.contains("Retrying"));
+    assert!(t.contains("stdout stays empty") && t.contains("default hooks exit zero"));
+    assert!(t.contains("--include-prompt") && t.contains("transient consumer stdin"));
+
+    let t = iso_text("bindings --help");
+    let cur = t.lines().find(|l| l.starts_with("current ")).unwrap();
+    assert!(cur.contains("ended") && cur.contains("pane is gone"));
+    assert!(cur.contains("binding_phase=active") && cur.contains("pane_presence=present"));
+}
+
+#[test]
+fn installed_shim_names_the_install_command_when_the_rust_binary_is_missing() {
+    let scratch = Scratch::new();
+    let out = Command::new(scratch.copy_shim())
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let root = scratch.0.canonicalize().unwrap();
+    let want = format!(
+        "attention: Rust binary is missing; run {}/scripts/install-cli.sh and retry.\n",
+        root.display()
+    );
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), want);
+}
+
+#[test]
+fn installed_default_shim_claims_without_python_on_path() {
+    let scratch = Scratch::new();
+    let shim = scratch.copy_shim();
+    let bin = scratch.0.join("libexec/attention-rs");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_attention"), &bin).unwrap();
+    set_mode(&bin, 0o755);
+    let (socket, _listener) = scratch.bind_socket("mux.sock");
+    let state = scratch.state();
+    let (master, slave) = open_pty();
+    let claim_stdin = unsafe { fs::File::from_raw_fd(libc::dup(slave)) };
+    let mut cmd = Command::new(shim);
+    cmd.args(["hooks", "claim", "--json"]).env_clear();
+    cmd.env("PATH", "/nonexistent").env("WEZTERM_PANE", "42");
+    cmd.env(
+        "WEZTERM_ATTENTION_LAUNCH_ID",
+        "00000000-0000-4000-8000-000000000777",
+    );
+    cmd.env("HOME", &scratch.0)
+        .env("WEZTERM_ATTENTION_DIR", &state);
+    let out = cmd
+        .env("WEZTERM_UNIX_SOCKET", socket)
+        .stdin(Stdio::from(claim_stdin))
+        .output()
+        .unwrap();
+    unsafe {
+        libc::close(master);
+        libc::close(slave);
+    }
+    assert_success(&out);
+    assert_eq!(
+        parse_json(&out.stdout)["result"]["publication"],
+        "published"
+    );
+    assert_eq!(count_named_files(&state, "claim.json"), 1);
+}
+
+#[test]
+fn installer_creates_libexec_in_a_fresh_checkout() {
+    let scratch = Scratch::new();
+    let scripts = scratch.0.join("scripts");
+    fs::create_dir_all(&scripts).unwrap();
+    for name in ["install-cli.sh", "build-attention.sh"] {
+        fs::copy(repo_file(&format!("scripts/{name}")), scripts.join(name)).unwrap();
+    }
+    scratch.script(
+        "tools/cargo",
+        "set -eu\nmkdir -p target/release\nprintf '#!/bin/sh\\nexit 0\\n' > target/release/attention\nchmod 755 target/release/attention\nprintf '{\"reason\":\"compiler-artifact\",\"target\":{\"kind\":[\"bin\"],\"name\":\"attention\"},\"executable\":\"%s/target/release/attention\"}\\n' \"$PWD\"",
+    );
+    assert!(!scratch.0.join("libexec").exists());
+    let path = format!("{}:/usr/bin:/bin", scratch.0.join("tools").display());
+    let mut cmd = Command::new("sh");
+    cmd.arg(scripts.join("install-cli.sh")).env("PATH", path);
+    assert_success(&cmd.output().unwrap());
+    assert!(scratch.0.join("libexec/attention-rs").is_file());
+}
+
+#[test]
+fn publication_exclusions_require_both_socket_and_incarnation() {
+    for extra in [
+        "--except-pane 42",
+        "--socket /unused.sock --except-pane 42",
+        "--incarnation-id aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        let mut cmd = isolated_cli();
+        let full = format!("hooks publish --json {extra}");
+        cmd.args(full.split_whitespace()).stdin(Stdio::null());
+        let out = json_cmd(&mut cmd, None);
+        assert_usage_err(&out, 1, None);
+        assert!(out.1["diagnostics"].to_string().contains("--help"));
+    }
+}
+
+#[test]
+fn selective_publication_writes_only_selected_terminals_and_discards_stale_exclusions() {
+    let scratch = Scratch::new();
+    let (socket, _listener) = scratch.bind_socket("mux.sock");
+    let sock_str = socket.to_str().unwrap();
+    let (_, inc, _) = wezterm_attention::identity::socket_identity(sock_str).unwrap();
+    let mut ptys: Vec<_> = (0..3)
+        .map(|_| {
+            let (m, s) = open_pty();
+            let tty = wezterm_attention::wezterm::tty_path_from_fd(s).unwrap();
+            let mf = unsafe { fs::File::from_raw_fd(m) };
+            let sf = unsafe { fs::File::from_raw_fd(s) };
+            (mf, sf, tty)
+        })
+        .collect();
+    let rows: Vec<_> = ptys
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, t))| json!({"pane_id": i + 42, "tty_name": t}))
+        .collect();
+    scratch.pane_listing(&rows);
+    let path_env = format!("{}:/usr/bin:/bin", scratch.0.display());
+    let mut publish =
+        |expected: &str, excluded: &[&str], want_counts: [usize; 3], attempted: u64| {
+            let mut cmd = cli_at(&scratch.state());
+            cmd.args(["hooks", "publish", "--json", "--socket"])
+                .arg(&socket);
+            cmd.args(["--incarnation-id", expected])
+                .env("PATH", &path_env);
+            for id in excluded {
+                cmd.args(["--except-pane", id]);
+            }
+            let out = json_cmd(&mut cmd, None);
+            assert_envelope_ok(&out);
+            assert_eq!(out.1["result"]["skipped"], 0);
+            assert_eq!(out.1["result"]["attempted"], attempted);
+            let counts: Vec<_> = ptys
+                .iter_mut()
+                .map(|(m, s, _)| drain_pty_panes(m, s))
+                .collect();
+            assert_eq!(counts, want_counts);
+        };
+    publish(&inc, &["42", "43", "43", "999"], [0, 0, 1], 1);
+    publish(&inc, &["42", "43", "44"], [0, 0, 0], 0);
+    fs::remove_file(&socket).unwrap();
+    let _replacement = UnixListener::bind(&socket).unwrap();
+    publish(&inc, &["42", "43", "44"], [1, 1, 1], 3);
+}
+
+#[test]
+fn json_publication_and_binding_output_report_what_they_left_out() {
+    let scratch = Scratch::new();
+    let (socket, _listener) = scratch.bind_socket("mux.sock");
+    let panes: Vec<_> = (0..60)
+        .map(|i| json!({"pane_id": i.to_string(), "tty_name": "/dev/does-not-exist"}))
+        .collect();
+    scratch.pane_listing(&panes);
+    let state = scratch.state();
+    let mut cmd = cli_at(&state);
+    cmd.args(["hooks", "publish", "--socket"])
+        .arg(socket)
+        .arg("--json");
+    cmd.env("PATH", format!("{}:/usr/bin:/bin", scratch.0.display()));
+    let pub_out = json_cmd(&mut cmd, None);
+    assert_eq!(pub_out.0, Some(1));
+    assert_eq!(diag_count(&pub_out.1, None), 60);
+    let want = json!({"complete": false, "result": {"skipped": 60}});
+    assert_json_subset(&pub_out.1, &want);
+
+    write_bindings(&state, 2);
+    let (_, env, _) = cli_json(&state, "bindings --json --limit 1");
+    let want =
+        json!({"complete": false, "result": {"scanned": 2, "returned": 1, "truncated": true}});
+    assert_json_subset(&env, &want);
+}
+
+/// Sweep and doctor list everything they found, however much: whether their
+/// answer is complete never depends on how much of it there is.
+#[test]
+fn sweep_and_doctor_list_every_detail_and_diagnostic_and_stay_complete() {
+    let scratch = Scratch::new();
+    let state = scratch.state();
+    write_bindings(&state, 60);
+    for i in 1..=60 {
+        let bid = format!("{i:064x}");
+        write_unreadable_binding(&state, "00000000-0000-4000-8000-000000000702", &bid);
+    }
+    let check = |cmd: &str| {
+        let out = run_json(&scratch, &format!("{cmd} --json"), None);
+        assert_eq!(out.0, Some(0), "{cmd}: {}", out.1);
+        assert_eq!(out.1["complete"], true, "{cmd}");
+        assert_eq!(diag_count(&out.1, Some("record_invalid")), 60, "{cmd}");
+        out.1
+    };
+    let sweep = check("sweep");
+    assert_eq!(sweep["result"]["details"].as_array().unwrap().len(), 60);
+    assert!(sweep["result"].get("detail_count").is_none());
+    check("doctor");
+}
+
+/// Every tab-order file that could not be read is named, however many.
+#[test]
+fn tabs_lists_every_window_file_it_refused() {
+    let scratch = Scratch::new();
+    let state = scratch.state();
+    for window in 1..=60 {
+        write_file(&state.join(format!("tabs/{window}.json")), "invalid");
+    }
+    let out = cli_json(&state, "tabs");
+    assert_eq!(out.0, Some(1), "{}", out.1);
+    assert_eq!(diag_count(&out.1, None), 60);
+    let want = json!({"complete": false, "result": {"windows": []}});
+    assert_json_subset(&out.1, &want);
+}
+
+/// A provider event that recorded nothing is work left undone: its debug
+/// envelope says `complete=false`, as `--strict` says with exit 1.
+#[test]
+fn a_hook_event_that_failed_is_not_complete() {
+    let scratch = Scratch::new();
+    let payload = br#"{"hook_event_name":"Stop","session_id":"s"}"#;
+    for extra in [
+        "--debug",
+        "--consumer /usr/bin/true --consumer-timeout-ms 1000",
+    ] {
+        let mut cmd = scratch.cli(&scratch.state());
+        let args = format!("hooks event claude Stop --strict {extra}");
+        cmd.args(args.split_whitespace());
+        let out = run_cmd(&mut cmd, Some(payload));
+        assert_eq!(out.status.code(), Some(1), "{extra}");
+        let env = parse_json(&out.stderr);
+        assert_eq!(env["status"], "findings");
+        assert_eq!(env["complete"], false);
+    }
+}
+
+/// Without --limit every matching row is returned, however many match, and
+/// the answer is complete. --all asks for the same thing, so it cannot be
+/// combined with a limit.
+#[test]
+fn bindings_returns_every_matching_row_unless_a_limit_is_given() {
+    let scratch = Scratch::new();
+    let state = scratch.state();
+    write_bindings(&state, 101);
+    let want =
+        json!({"complete": true, "result": {"scanned": 101, "returned": 101, "truncated": false}});
+    for cmd in ["bindings", "bindings --all"] {
+        let out = cli_json(&state, cmd);
+        assert!(out.0 == Some(0) && out.2.is_empty(), "{cmd}");
+        assert_json_subset(&out.1, &want);
+    }
+    let out = cli_json(&state, "bindings --all --limit 5");
+    assert_usage_err(&out, 2, None);
+}
+
 #[test]
 fn published_tab_orders_are_read_and_one_refused_file_does_not_withhold_the_others() {
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
+    let state = scratch.state();
     let tabs = state.join("tabs");
-    fs::create_dir_all(&tabs).expect("create tab publication directory");
-    // Drawn order, not sorted order: the bar drew 11 before 4, and that is the
-    // fact the file exists to carry. The first tab is a v2 cache key, the
-    // second a pair of bare decimal ids, which a schema-1 file may hold.
-    let v2_id = DRAWN_V2_MARKER;
-    fs::write(
-        tabs.join("0.json"),
-        format!(
-            r#"{{"published_at_ms":1789884000123,"schema":1,"tabs":[{{"marker_ids":["{v2_id}"],"number":11,"text":" 11: braid "}},{{"marker_ids":["4","9"],"number":4,"text":" 4: construal "}}],"window_id":0}}"#
+    let v2 = DRAWN_V2_MARKER;
+    let put = |name: &str, body: &str| write_file(&tabs.join(name), body);
+    let tab = |name: &str, ts: u64, schema: u8, win: u8, rest: &str| {
+        put(
+            name,
+            &format!(r#"{{"published_at_ms":{ts},"schema":{schema},"window_id":{win},{rest}}}"#),
+        );
+    };
+    tab(
+        "0.json",
+        1789884000123,
+        1,
+        0,
+        &format!(
+            r#""tabs":[{{"marker_ids":["{v2}"],"number":11,"text":" 11: braid "}},{{"marker_ids":["4","9"],"number":4,"text":" 4: construal "}}]"#
         ),
-    )
-    .expect("write window 0");
-    fs::write(
-        tabs.join("12.json"),
-        r#"{"published_at_ms":1789884000456,"schema":1,"tabs":[],"window_id":12}"#,
-    )
-    .expect("write window 12");
-    for (name, bytes, description) in [
-        (
-            "3.json",
-            r#"{"published_at_ms":1789884000789,"schema":3,"tabs":[],"window_id":3}"#,
-            "future window",
-        ),
-        (
-            "7.json",
-            r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[],"window_id":8}"#,
-            "misfiled window",
-        ),
-        (
-            "9.json",
-            r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[],"window_id":9,"focused":true}"#,
-            "window with an unknown field",
-        ),
-        (
-            "08.json",
-            r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[],"window_id":8}"#,
-            "non-canonical name",
-        ),
-        (
-            "5.json",
-            r#"{"published_at_ms":1789884000789,"schema":1,"tabs":[{"marker_ids":["not-an-id"],"number":1,"text":" 1: x "}],"window_id":5}"#,
-            "window with an unusable marker id",
-        ),
-        ("notes.txt", "not a publication", "unrelated file"),
-    ] {
-        fs::write(tabs.join(name), bytes)
-            .unwrap_or_else(|error| panic!("write {description} ({name}): {error}"));
-    }
-
-    let output = run_tabs(&state);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stderr.is_empty());
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("tabs JSON");
-    assert_eq!(envelope["schema"], 1);
-    assert_eq!(envelope["command"], "tabs");
-    assert_eq!(envelope["status"], "findings");
-    assert_eq!(envelope["complete"], false);
-    assert!(
-        !envelope["diagnostics"]
-            .as_array()
-            .expect("diagnostics")
-            .is_empty()
     );
-
-    let windows = envelope["result"]["windows"]
-        .as_array()
-        .expect("windows array");
-    assert_eq!(windows.len(), 2, "{windows:?}");
-    assert_eq!(windows[0]["window_id"], 0);
-    assert_eq!(windows[1]["window_id"], 12);
-    assert_eq!(windows[0]["published_at_ms"], 1789884000123u64);
-    let drawn = windows[0]["tabs"].as_array().expect("tabs array");
-    assert_eq!(drawn.len(), 2);
-    assert_eq!(drawn[0]["number"], 11);
-    assert_eq!(drawn[0]["text"], " 11: braid ");
-    assert_eq!(drawn[0]["marker_ids"], json!([v2_id]));
-    assert_eq!(drawn[1]["number"], 4);
-    assert_eq!(drawn[1]["marker_ids"], json!(["4", "9"]));
-
-    let codes: Vec<&str> = envelope["diagnostics"]
-        .as_array()
-        .expect("diagnostics array")
-        .iter()
-        .map(|item| item["code"].as_str().expect("diagnostic code"))
-        .collect();
-    assert_eq!(
-        codes
-            .iter()
-            .filter(|code| **code == "future_schema")
-            .count(),
-        1
+    tab("12.json", 1789884000456, 1, 12, r#""tabs":[]"#);
+    tab("3.json", 1789884000789, 3, 3, r#""tabs":[]"#);
+    tab("7.json", 1789884000789, 1, 8, r#""tabs":[]"#);
+    tab("9.json", 1789884000789, 1, 9, r#""tabs":[],"focused":true"#);
+    tab("08.json", 1789884000789, 1, 8, r#""tabs":[]"#);
+    tab(
+        "5.json",
+        1789884000789,
+        1,
+        5,
+        r#""tabs":[{"marker_ids":["not-an-id"],"number":1,"text":" 1: x "}]"#,
     );
-    assert_eq!(
-        codes
-            .iter()
-            .filter(|code| **code == "record_invalid")
-            .count(),
-        4
-    );
-    assert_eq!(codes.len(), 5, "{codes:?}");
+    put("notes.txt", "not a publication");
+
+    let out = cli_json(&state, "tabs");
+    assert_envelope(&out, 1, "findings", false);
+    assert!(out.2.is_empty());
+    let want = json!({
+        "schema": 1, "command": "tabs",
+        "result": {"windows": [
+            {"window_id": 0, "published_at_ms": 1789884000123u64, "tabs": [
+                {"number": 11, "text": " 11: braid ", "marker_ids": [v2]},
+                {"number": 4, "marker_ids": ["4", "9"]}
+            ]},
+            {"window_id": 12}
+        ]}
+    });
+    assert_json_subset(&out.1, &want);
+    assert_eq!(diag_count(&out.1, Some("future_schema")), 1);
+    assert_eq!(diag_count(&out.1, Some("record_invalid")), 4);
+    assert_eq!(diag_count(&out.1, None), 5);
 }
 
 #[test]
 fn attention_tabs_reads_a_file_the_plugin_encoder_wrote() {
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    fs::create_dir_all(&state).expect("create state root");
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let encoded = Command::new("luajit")
-        .arg(repo.join("tests/lua/support/write_tab_publication.lua"))
-        .env_clear()
-        .env("WEZTERM_ATTENTION_DIR", &state)
-        .env("ATTENTION_REPO", repo)
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .output()
-        .expect("run plugin encoder");
-    assert!(
-        encoded.status.success(),
-        "plugin encoder failed: {}",
-        String::from_utf8_lossy(&encoded.stderr)
-    );
+    let state = scratch.state();
+    fs::create_dir_all(&state).unwrap();
+    let script = repo_file("tests/lua/support/write_tab_publication.lua");
+    run_tab_encoder("luajit", &[&script], &state, None);
 
-    let output = run_tabs(&state);
-    assert_eq!(output.status.code(), Some(0), "{:?}", output);
-    assert!(output.stderr.is_empty());
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("tabs JSON");
-    assert_eq!(envelope["status"], "ok");
-    assert_eq!(envelope["complete"], true);
-    let v2_id = DRAWN_V2_MARKER;
-    let windows = envelope["result"]["windows"]
-        .as_array()
-        .expect("windows array");
-    assert_eq!(windows.len(), 1);
-    assert_eq!(windows[0]["window_id"], 0);
-    assert_eq!(windows[0]["tabs"][0]["marker_ids"], json!([v2_id]));
-    assert_eq!(windows[0]["tabs"][1]["marker_ids"], json!(["4", "9"]));
+    let out = cli_json(&state, "tabs");
+    assert_envelope_ok(&out);
+    let want = json!({"windows": [{"window_id": 0, "tabs": [{"marker_ids": [DRAWN_V2_MARKER]}, {"marker_ids": ["4", "9"]}]}]});
+    assert_json_subset(&out.1["result"], &want);
 }
 
 #[test]
 fn lua_tab_publication_round_trips_identity() {
     let scratch = Scratch::new();
-    let socket = scratch.0.join("gui.sock");
-    let _listener = UnixListener::bind(&socket).unwrap();
-    let state = scratch.0.join("state");
+    let (socket, _listener) = scratch.bind_socket("gui.sock");
+    let state = scratch.state();
     fs::create_dir_all(&state).unwrap();
-    let descriptor = isolated_cli()
-        .args(["tab-source", "--socket", socket.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(descriptor.status.success());
-    let response: Value = serde_json::from_slice(&descriptor.stdout).unwrap();
-    let encoded = Command::new("wezterm")
-        .args([
-            "--config-file",
-            &repo_file("tests/lua/support/write_tab_publication.lua"),
-            "show-keys",
-            "--lua",
-        ])
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("WEZTERM_ATTENTION_DIR", &state)
-        .env("ATTENTION_REPO", env!("CARGO_MANIFEST_DIR"))
-        .env(
-            "ATTENTION_TAB_SOURCE_RESPONSE",
-            String::from_utf8(descriptor.stdout).unwrap(),
-        )
-        .output()
-        .unwrap();
-    assert_success(&encoded);
-    let (windows, diagnostics) = wezterm_attention::query::read_tab_publications(&state).unwrap();
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    assert_eq!(
-        windows.len(),
-        1,
-        "encoder stderr: {}",
-        String::from_utf8_lossy(&encoded.stderr)
-    );
-    let window = serde_json::to_value(&windows[0]).unwrap();
-    assert_eq!(window["source"], response["result"]);
-    assert_eq!(window["tabs"][0]["number"], 11);
-    assert_eq!(window["tabs"][1]["number"], 4);
-    assert!(window.get("relative_path").is_none());
-    let file = state.join("tabs").join(format!(
-        "{}-0.json",
-        response["result"]["incarnation_id"].as_str().unwrap()
-    ));
+    let desc = iso_out(&format!("tab-source --socket {}", socket.display()));
+    assert!(desc.status.success());
+    let resp = parse_json(&desc.stdout);
+    let script = repo_file("tests/lua/support/write_tab_publication.lua");
+    let resp_str = String::from_utf8(desc.stdout).unwrap();
+    let args = ["--config-file", &script, "show-keys", "--lua"];
+    let env = Some(("ATTENTION_TAB_SOURCE_RESPONSE", resp_str.as_str()));
+    let enc = run_tab_encoder("wezterm", &args, &state, env);
+
+    let (windows, diags) = wezterm_attention::query::read_tab_publications(&state).unwrap();
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_eq!(windows.len(), 1, "{}", String::from_utf8_lossy(&enc.stderr));
+    let win = serde_json::to_value(&windows[0]).unwrap();
+    let want = json!({"source": resp["result"], "tabs": [{"number": 11}, {"number": 4}]});
+    assert_json_subset(&win, &want);
+    assert!(win.get("relative_path").is_none());
+    let inc = resp["result"]["incarnation_id"].as_str().unwrap();
+    let file = state.join(format!("tabs/{inc}-0.json"));
     assert!(file.exists());
     // Same-number legacy data remains distinct, even when the new writer exists.
-    fs::write(
-        state.join("tabs/0.json"),
-        r#"{"schema":1,"window_id":0,"published_at_ms":1,"tabs":[]}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        wezterm_attention::query::read_tab_publications(&state)
-            .unwrap()
-            .0
-            .len(),
-        2
-    );
-    let mut bad: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let legacy = r#"{"schema":1,"window_id":0,"published_at_ms":1,"tabs":[]}"#;
+    fs::write(state.join("tabs/0.json"), legacy).unwrap();
+    let (wins, _) = wezterm_attention::query::read_tab_publications(&state).unwrap();
+    assert_eq!(wins.len(), 2);
+    let mut bad = parse_json(&fs::read(&file).unwrap());
     bad["source"]["realm_id"] = json!("0".repeat(64));
     fs::write(&file, serde_json::to_vec(&bad).unwrap()).unwrap();
     let (valid, refused) = wezterm_attention::query::read_tab_publications(&state).unwrap();
-    assert_eq!(valid.len(), 1);
-    assert_eq!(refused.len(), 1);
+    assert_eq!((valid.len(), refused.len()), (1, 1));
 }
 
 #[test]
 fn tabs_cli_checks_exact_source_without_autostart_or_global_failure() {
     let scratch = Scratch::new();
-    let socket = scratch.0.join("gui.sock");
-    let _listener = UnixListener::bind(&socket).unwrap();
-    let source = serde_json::to_value(
-        wezterm_attention::query::read_tab_source(socket.to_str().unwrap()).unwrap(),
-    )
-    .unwrap();
-    let state = scratch.0.join("state");
-    fs::create_dir_all(state.join("tabs")).unwrap();
+    let (socket, _listener) = scratch.bind_socket("gui.sock");
+    let raw = wezterm_attention::query::read_tab_source(socket.to_str().unwrap()).unwrap();
+    let source = serde_json::to_value(raw).unwrap();
+    let state = scratch.state();
+    let inc = source["incarnation_id"].as_str().unwrap();
     for id in [0, 1] {
-        fs::write(
-            state.join("tabs").join(format!(
-                "{}-{id}.json",
-                source["incarnation_id"].as_str().unwrap()
-            )),
-            serde_json::to_vec(
-                &json!({"schema":2,"source":source,"window_id":id,"published_at_ms":7,"tabs":[]}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let body = json!({"schema":2,"source":source,"window_id":id,"published_at_ms":7,"tabs":[]});
+        let p = state.join(format!("tabs/{inc}-{id}.json"));
+        write_file(&p, serde_json::to_vec(&body).unwrap());
     }
-    let executable = scratch.0.join("wezterm");
     let calls = scratch.0.join("calls");
-    let header = format!(
-        "#!/bin/sh\n[ \"$*\" = '--skip-config cli --prefer-mux --no-auto-start list --format json' ] || exit 8\n[ \"$WEZTERM_UNIX_SOCKET\" = '{}' ] || exit 9\n[ -z \"$UNRELATED_TEST_VALUE\" ] || exit 10\nprintf x >> '{}'\n",
-        source["socket_path"].as_str().unwrap(),
+    let sock = source["socket_path"].as_str().unwrap();
+    let hdr = format!(
+        "[ \"$*\" = '--skip-config cli --prefer-mux --no-auto-start list --format json' ] || exit 8\n\
+         [ \"$WEZTERM_UNIX_SOCKET\" = '{sock}' ] || exit 9\n\
+         [ -z \"$UNRELATED_TEST_VALUE\" ] || exit 10\nprintf x >> '{}'\n",
         calls.display()
     );
-    for (body, status, reason) in [
-        (
-            "printf '%s' '[{\"pane_id\":1,\"window_id\":0}]'",
-            "present",
-            None,
-        ),
-        (
-            "printf '%s' '[{\"pane_id\":1}]'",
-            "unavailable",
-            Some("inventory_invalid"),
-        ),
-        (
-            "printf '%s' 'bad json'",
-            "unavailable",
-            Some("inventory_invalid"),
-        ),
-        ("exit 7", "unavailable", Some("probe_unavailable")),
-        (
-            "exec /bin/sleep 30",
-            "unavailable",
-            Some("probe_unavailable"),
-        ),
-    ] {
-        fs::write(&executable, format!("{header}{body}\n")).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let check = |body: &str, status: &str, reason: Option<&str>| {
+        scratch.script("wezterm", &format!("{hdr}{body}"));
         fs::write(&calls, "").unwrap();
         let started = Instant::now();
-        let output = cli_at(&state)
-            .env("PATH", &scratch.0)
-            .env("WEZTERM_UNIX_SOCKET", "/wrong/caller.sock")
-            .env("UNRELATED_TEST_VALUE", "must-not-cross")
-            .arg("tabs")
-            .output()
-            .unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "inventory deadline did not bound the query"
-        );
-        assert!(output.status.success());
-        assert_eq!(
-            fs::read_to_string(&calls).unwrap(),
-            "x",
-            "one lookup for both windows"
-        );
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["complete"], true);
-        assert_eq!(value["status"], "ok");
-        assert_eq!(value["diagnostics"], json!([]));
-        let windows = value["result"]["windows"].as_array().unwrap();
-        assert_eq!(windows.len(), 2);
-        assert_eq!(windows[0]["window_check"]["status"], status);
-        assert_eq!(
-            windows[1]["window_check"]["status"],
-            if reason.is_some() {
-                "unavailable"
-            } else {
-                "not_listed"
-            }
-        );
-        assert_eq!(
-            windows[0]["window_check"]["checked_at_ms"],
-            windows[1]["window_check"]["checked_at_ms"]
-        );
-        if let Some(reason) = reason {
-            assert_eq!(windows[0]["window_check"]["reason"], reason);
+        let mut cmd = cli_at(&state);
+        cmd.env("PATH", &scratch.0).arg("tabs");
+        cmd.env("WEZTERM_UNIX_SOCKET", "/wrong/caller.sock");
+        cmd.env("UNRELATED_TEST_VALUE", "must-not-cross");
+        let out = json_cmd(&mut cmd, None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_envelope_ok(&out);
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "x");
+        assert_eq!(out.1["diagnostics"], json!([]));
+        let w = out.1["result"]["windows"].as_array().unwrap();
+        let w1 = if reason.is_some() {
+            "unavailable"
         } else {
-            assert!(windows[0]["window_check"].get("reason").is_none());
-        }
-        assert_eq!(windows[0]["published_at_ms"], 7);
-    }
+            "not_listed"
+        };
+        assert_eq!((w.len(), w[0]["published_at_ms"].as_u64()), (2, Some(7)));
+        assert_eq!(w[0]["window_check"]["status"], status);
+        assert_eq!(w[1]["window_check"]["status"], w1);
+        assert_eq!(
+            w[0]["window_check"]["checked_at_ms"],
+            w[1]["window_check"]["checked_at_ms"]
+        );
+        assert_eq!(
+            w[0]["window_check"].get("reason").and_then(Value::as_str),
+            reason
+        );
+    };
+    let bad = |body: &str, reason: &str| check(body, "unavailable", Some(reason));
+    check(
+        "printf '%s' '[{\"pane_id\":1,\"window_id\":0}]'",
+        "present",
+        None,
+    );
+    bad("printf '%s' '[{\"pane_id\":1}]'", "inventory_invalid");
+    bad("printf '%s' 'bad json'", "inventory_invalid");
+    bad("exit 7", "probe_unavailable");
+    bad("exec /bin/sleep 30", "probe_unavailable");
 }
 
 #[test]
@@ -1399,37 +1162,27 @@ fn disposable_gui_publishes_its_own_source() {
         }
     }
     let scratch = Scratch::new();
-    let package = scratch.0.join("package");
-    for directory in ["plugin", "protocol", "bin", "libexec"] {
-        fs::create_dir_all(package.join(directory)).unwrap();
+    let pkg = scratch.0.join("package");
+    copy_ext(Path::new(&repo_file("plugin")), &pkg.join("plugin"), "lua");
+    let copies = [
+        (repo_file("protocol/v2.json"), "protocol/v2.json"),
+        (repo_file("bin/attention"), "bin/attention"),
+        (
+            env!("CARGO_BIN_EXE_attention").into(),
+            "libexec/attention-rs",
+        ),
+    ];
+    for (src, dst) in copies {
+        let dest = pkg.join(dst);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(src, dest).unwrap();
     }
-    for entry in fs::read_dir(repo_file("plugin")).unwrap() {
-        let entry = entry.unwrap();
-        if entry
-            .path()
-            .extension()
-            .is_some_and(|extension| extension == "lua")
-        {
-            fs::copy(entry.path(), package.join("plugin").join(entry.file_name())).unwrap();
-        }
-    }
-    fs::copy(
-        repo_file("protocol/v2.json"),
-        package.join("protocol/v2.json"),
-    )
-    .unwrap();
-    fs::copy(repo_file("bin/attention"), package.join("bin/attention")).unwrap();
-    fs::copy(
-        env!("CARGO_BIN_EXE_attention"),
-        package.join("libexec/attention-rs"),
-    )
-    .unwrap();
-    let config = scratch.0.join("config.lua");
+    let cfg = scratch.0.join("config.lua");
     let report = scratch.0.join("report.json");
-    let gui_log = scratch.0.join("gui.log");
-    let state = scratch.0.join("state");
+    let log = scratch.0.join("gui.log");
+    let state = scratch.state();
     fs::write(
-        &config,
+        &cfg,
         r#"
 local wezterm = require('wezterm')
 local probe = { spawned=0 }
@@ -1462,158 +1215,105 @@ return config
 "#,
     )
     .unwrap();
-    let mut gui = Gui(Command::new(&wezterm)
-        .env_clear()
-        .env("PATH", &child_path)
-        .env("ATTENTION_GUI_PACKAGE", &package)
-        .env("ATTENTION_GUI_STATE", &state)
-        .env("ATTENTION_GUI_REPORT", &report)
-        .args([
-            "--config-file",
-            config.to_str().unwrap(),
-            "start",
-            "--always-new-process",
-            "--no-auto-connect",
-            "--class",
-        ])
-        .arg(format!("attention-test-{}", Uuid::new_v4()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&gui_log).unwrap())
+    let mut gcmd = Command::new(&wezterm);
+    gcmd.env_clear()
+        .env("PATH", child_path)
+        .env("ATTENTION_GUI_PACKAGE", pkg);
+    gcmd.env("ATTENTION_GUI_STATE", &state)
+        .env("ATTENTION_GUI_REPORT", &report);
+    let args = format!(
+        "--config-file {} start --always-new-process --no-auto-connect --class attention-test-{}",
+        cfg.display(),
+        Uuid::new_v4()
+    );
+    gcmd.args(args.split_whitespace());
+    gcmd.stdin(Stdio::null()).stdout(Stdio::null());
+    let mut gui = Gui(gcmd
+        .stderr(fs::File::create(&log).unwrap())
         .spawn()
         .unwrap());
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let (observation, windows) = loop {
-        if let Ok(bytes) = fs::read(&report)
-            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-            && let Ok((windows, diagnostics)) =
-                wezterm_attention::query::read_tab_publications(&state)
-            && diagnostics.is_empty()
-            && windows.iter().any(|window| window.source.is_some())
+    let ready = || {
+        if let Ok(b) = fs::read(&report)
+            && let Ok(v) = serde_json::from_slice::<Value>(&b)
+            && let Ok((ws, d)) = wezterm_attention::query::read_tab_publications(&state)
+            && d.is_empty()
+            && ws.iter().any(|w| w.source.is_some())
         {
-            break (value, windows);
+            return Some((v, ws));
         }
         assert!(
             gui.0.try_wait().unwrap().is_none(),
-            "disposable GUI exited before publication"
+            "GUI exited before publication"
         );
-        assert!(
-            Instant::now() < deadline,
-            "GUI did not publish a source: report={}, log={}",
-            fs::read_to_string(&report).unwrap_or_default(),
-            fs::read_to_string(&gui_log).unwrap_or_default()
-        );
-        std::thread::sleep(Duration::from_millis(100));
+        None
     };
-    let source = &observation["source"];
-    let listing = Command::new(&wezterm)
-        .env_clear()
-        .env(
-            "WEZTERM_UNIX_SOCKET",
-            source["socket_path"].as_str().unwrap(),
-        )
-        .args([
-            "--skip-config",
-            "cli",
-            "--no-auto-start",
-            "list",
-            "--format",
-            "json",
-        ])
-        .output()
-        .unwrap();
-    assert!(listing.status.success());
-    let rows: Vec<Value> = serde_json::from_slice(&listing.stdout).unwrap();
-    assert!(
-        rows.iter()
-            .any(|row| row["window_id"] == observation["window_id"])
-    );
+    let on_timeout = || {
+        let r = fs::read_to_string(&report).unwrap_or_default();
+        let l = fs::read_to_string(&log).unwrap_or_default();
+        format!("GUI did not publish: report={r}, log={l}")
+    };
+    let (obs, windows) = poll_until(30, ready, on_timeout);
+    let source = &obs["source"];
+    let sock = source["socket_path"].as_str().unwrap();
+    let cli = |args: &str| {
+        let mut c = Command::new(&wezterm);
+        c.env_clear().env("WEZTERM_UNIX_SOCKET", sock);
+        let full = format!("--skip-config cli --no-auto-start {args}");
+        c.args(full.split_whitespace()).output().unwrap()
+    };
+    let list = || -> Vec<Value> {
+        let out = cli("list --format json");
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert!(list().iter().any(|r| r["window_id"] == obs["window_id"]));
     assert!(
         windows
             .iter()
-            .any(|window| serde_json::to_value(&window.source).unwrap() == *source)
+            .any(|w| serde_json::to_value(&w.source).unwrap() == *source)
     );
     println!("GUI source acquisition, real formatter publication and exact-socket window ID agree");
-    assert_eq!(observation["probe"]["spawned"], 1);
-    assert_eq!(observation["probe"]["success"], true);
-    let cli = |args: &[&str]| {
-        Command::new(&wezterm)
-            .env_clear()
-            .env(
-                "WEZTERM_UNIX_SOCKET",
-                source["socket_path"].as_str().unwrap(),
-            )
-            .args(["--skip-config", "cli", "--no-auto-start"])
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let spawned = cli(&["spawn", "--new-window", "--", "/bin/sleep", "120"]);
+    let want = json!({"spawned": 1, "success": true});
+    assert_json_subset(&obs["probe"], &want);
+
+    let spawned = cli("spawn --new-window -- /bin/sleep 120");
     assert!(spawned.status.success());
     let pane = String::from_utf8(spawned.stdout).unwrap().trim().to_owned();
-    let rows: Vec<Value> =
-        serde_json::from_slice(&cli(&["list", "--format", "json"]).stdout).unwrap();
-    let second_window = rows
+    let rows = list();
+    let row = rows
         .iter()
-        .find(|row| row["pane_id"].as_u64().map(|id| id.to_string()).as_deref() == Some(&pane))
-        .unwrap()["window_id"]
-        .as_u64()
+        .find(|r| r["pane_id"].as_u64().map(|id| id.to_string()).as_deref() == Some(&pane))
         .unwrap();
-    let second_file = state.join("tabs").join(format!(
-        "{}-{second_window}.json",
-        source["incarnation_id"].as_str().unwrap()
-    ));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !second_file.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "second GUI window did not publish"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let snapshots = scratch.0.join("snapshots");
-    fs::create_dir_all(snapshots.join("tabs")).unwrap();
-    for entry in fs::read_dir(state.join("tabs")).unwrap() {
-        let entry = entry.unwrap();
-        if entry.path().extension().is_some_and(|ext| ext == "json") {
-            fs::copy(entry.path(), snapshots.join("tabs").join(entry.file_name())).unwrap();
-        }
-    }
-    assert!(cli(&["kill-pane", "--pane-id", &pane]).status.success());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let rows: Vec<Value> =
-            serde_json::from_slice(&cli(&["list", "--format", "json"]).stdout).unwrap();
-        if rows
-            .iter()
-            .all(|row| row["window_id"].as_u64() != Some(second_window))
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "closed test window remains listed"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let checked = cli_at(&snapshots)
-        .env("PATH", wezterm.parent().expect("wezterm directory"))
-        .arg("tabs")
-        .output()
-        .unwrap();
-    assert!(checked.status.success());
-    let value: Value = serde_json::from_slice(&checked.stdout).unwrap();
-    let windows = value["result"]["windows"].as_array().unwrap();
-    assert!(windows.iter().any(|w| w["window_id"] == second_window
-        && w["source"] == *source
-        && w["window_check"]["status"] == "not_listed"));
-    assert!(
-        windows
-            .iter()
-            .any(|w| w["window_id"] == observation["window_id"]
-                && w["source"] == *source
-                && w["window_check"]["status"] == "present")
+    let second = row["window_id"].as_u64().unwrap();
+    let inc = source["incarnation_id"].as_str().unwrap();
+    let second_file = state.join(format!("tabs/{inc}-{second}.json"));
+    poll_until(
+        15,
+        || second_file.exists().then_some(()),
+        || "second window did not publish".into(),
     );
+    let snaps = scratch.0.join("snapshots");
+    copy_ext(&state.join("tabs"), &snaps.join("tabs"), "json");
+    assert!(cli(&format!("kill-pane --pane-id {pane}")).status.success());
+    let gone = || {
+        list()
+            .iter()
+            .all(|r| r["window_id"].as_u64() != Some(second))
+            .then_some(())
+    };
+    poll_until(10, gone, || "closed test window remains listed".into());
+    let mut tcmd = cli_at(&snaps);
+    tcmd.env("PATH", wezterm.parent().unwrap()).arg("tabs");
+    let out = json_cmd(&mut tcmd, None);
+    assert_envelope_ok(&out);
+    let ws = out.1["result"]["windows"].as_array().unwrap();
+    let has_win = |id: &Value, st: &str| {
+        ws.iter().any(|w| {
+            w["window_id"] == *id && w["source"] == *source && w["window_check"]["status"] == st
+        })
+    };
+    assert!(has_win(&json!(second), "not_listed"));
+    assert!(has_win(&obs["window_id"], "present"));
     println!(
         "Saved publications distinguish the closed window from the surviving window in the same GUI"
     );
@@ -1622,96 +1322,58 @@ return config
 #[test]
 fn a_state_root_that_has_published_no_tab_order_answers_completely() {
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    fs::create_dir_all(&state).expect("create state root");
-    let run = |args: &[&str]| cli_at(&state).args(args).output().expect("run tabs");
-    let default = run(&["tabs"]);
-    let explicit = run(&["tabs", "--json"]);
+    let state = scratch.state();
+    fs::create_dir_all(&state).unwrap();
+    let default = cli_at(&state).arg("tabs").output().unwrap();
+    let explicit = cli_at(&state).args(["tabs", "--json"]).output().unwrap();
     assert_eq!(default.status.code(), Some(0));
     assert_eq!(default.stdout, explicit.stdout, "tabs is a read command");
-    let envelope: Value = serde_json::from_slice(&default.stdout).expect("tabs JSON");
-    assert_eq!(envelope["status"], "ok");
-    assert_eq!(envelope["complete"], true);
-    assert_eq!(envelope["result"]["windows"], json!([]));
-    assert!(
-        !state.join("tabs").exists(),
-        "a read command creates no state directory"
-    );
+    let want = json!({"status": "ok", "complete": true, "result": {"windows": []}});
+    assert_json_subset(&parse_json(&default.stdout), &want);
+    assert!(!state.join("tabs").exists());
 }
 
 #[test]
 fn a_variable_that_is_not_utf8_is_skipped_instead_of_stopping_every_command() {
-    use std::os::unix::ffi::OsStrExt;
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    fs::create_dir_all(&state).expect("create state root");
-    let unreadable = std::ffi::OsStr::from_bytes(b"latin-1 \xe9t\xe9");
-    let tabs = cli_at(&state)
-        .arg("tabs")
-        .env("SOME_LOCALE_VALUE", unreadable)
-        .output()
-        .expect("run tabs");
-    assert_eq!(tabs.status.code(), Some(0), "{tabs:?}");
-    let envelope: Value = serde_json::from_slice(&tabs.stdout).expect("tabs JSON");
-    assert_eq!(envelope["complete"], true);
+    let state = scratch.state();
+    fs::create_dir_all(&state).unwrap();
+    let bad = std::ffi::OsStr::from_bytes(b"latin-1 \xe9t\xe9");
+    let mut tcmd = cli_at(&state);
+    let tabs = json_cmd(tcmd.arg("tabs").env("SOME_LOCALE_VALUE", bad), None);
+    assert_eq!(
+        (tabs.0, tabs.1["complete"].as_bool()),
+        (Some(0), Some(true))
+    );
 
-    let hook = cli_at(&state)
-        .args(["hooks", "event", "claude", "Stop"])
-        .env("SOME_LOCALE_VALUE", unreadable)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run hook");
+    let mut hcmd = cli_at(&state);
+    hcmd.args(["hooks", "event", "claude", "Stop"])
+        .env("SOME_LOCALE_VALUE", bad);
+    let hook = hcmd.stdin(Stdio::null()).output().unwrap();
     assert_eq!(hook.status.code(), Some(0), "{hook:?}");
     assert!(!String::from_utf8_lossy(&hook.stderr).contains("panicked"));
-}
-
-/// Run `hooks publish --socket` for a disposable socket with only `extra` in
-/// the environment besides the state root, and return the output and how
-/// long it took.
-fn publish_socket_with(extra: &[(&str, &Path)]) -> (std::process::Output, Duration) {
-    let scratch = Scratch::new();
-    let socket = scratch.0.join("mux.sock");
-    let _listener = UnixListener::bind(&socket).expect("bind disposable socket");
-    let mut command = scratch.cli(&scratch.0.join("state"));
-    command
-        .args(["hooks", "publish", "--json", "--socket"])
-        .arg(&socket)
-        .env("PATH", "/usr/bin:/bin");
-    for (name, value) in extra {
-        command.env(name, value);
-    }
-    let started = Instant::now();
-    let output = command.output().expect("run hooks publish");
-    (output, started.elapsed())
 }
 
 #[test]
 fn a_pane_listing_runs_the_cli_beside_the_mux_server_and_never_starts_a_server() {
     let installed = trusted_scratch::TrustedScratch::new();
     let server_ran = installed.0.join("server-ran");
-    let arguments = installed.0.join("arguments");
-    let server = installed.executable(
-        "wezterm-mux-server",
-        &format!("printf ran > '{}'", server_ran.display()),
+    let args_file = installed.0.join("arguments");
+    let s_body = format!("printf ran > '{}'", server_ran.display());
+    let server = installed.executable("wezterm-mux-server", &s_body);
+    let c_body = format!(
+        "printf '%s' \"$*\" > '{}'\nprintf '[]'",
+        args_file.display()
     );
-    installed.executable(
-        "wezterm",
-        &format!(
-            "printf '%s' \"$*\" > '{}'\nprintf '[]'",
-            arguments.display()
-        ),
-    );
-    let (output, _) = publish_socket_with(&[("WEZTERM_EXECUTABLE", &server)]);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("publish JSON");
-    assert_eq!(envelope["complete"], true, "{envelope}");
-    assert_eq!(
-        envelope["result"],
-        json!({"attempted": 0, "published": 0, "launches_published": 0, "skipped": 0})
-    );
+    installed.executable("wezterm", &c_body);
+    let (out, _) = publish_socket_with(&[("WEZTERM_EXECUTABLE", &server)]);
+    assert_eq!(out.0, Some(0), "{}", out.1);
+    let want = json!({"complete": true, "result": {"attempted": 0, "published": 0, "launches_published": 0, "skipped": 0}});
+    assert_json_subset(&out.1, &want);
     assert!(!server_ran.exists(), "the mux server must never be run");
+    let recorded = fs::read_to_string(args_file).unwrap();
     assert_eq!(
-        fs::read_to_string(&arguments).expect("the CLI ran"),
+        recorded,
         "--skip-config cli --prefer-mux --no-auto-start list --format json"
     );
 }
@@ -1720,51 +1382,41 @@ fn a_pane_listing_runs_the_cli_beside_the_mux_server_and_never_starts_a_server()
 fn a_failed_pane_listing_names_the_executable_and_how_it_failed() {
     let installed = trusted_scratch::TrustedScratch::new();
     let cli = installed.executable("wezterm", "exit 7");
-    let (output, _) = publish_socket_with(&[("WEZTERM_EXECUTABLE_DIR", &installed.0)]);
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("error envelope");
-    let message = envelope["diagnostics"][0]["message"]
-        .as_str()
-        .expect("message");
-    assert_eq!(envelope["diagnostics"][0]["code"], "realm_unavailable");
-    assert_eq!(
-        message,
-        format!(
-            "wezterm cli list via {} exited with status 7",
-            cli.display()
-        )
+    let (out, _) = publish_socket_with(&[("WEZTERM_EXECUTABLE_DIR", &installed.0)]);
+    assert_eq!(diag_code(&out.1), "realm_unavailable");
+    let want = format!(
+        "wezterm cli list via {} exited with status 7",
+        cli.display()
     );
+    assert_eq!(diag_msg(&out.1), want);
 }
 
 #[test]
 fn a_descendant_holding_the_listing_output_open_is_killed_at_the_deadline() {
     let installed = trusted_scratch::TrustedScratch::new();
     let holder = installed.0.join("holder");
-    let cli = installed.executable(
-        "wezterm",
-        &format!(
-            "/bin/sleep 30 &\nprintf '%s' $! > '{}'\nexit 0",
-            holder.display()
-        ),
+    let body = format!(
+        "/bin/sleep 30 &\nprintf '%s' $! > '{}'\nexit 0",
+        holder.display()
     );
-    let (output, elapsed) = publish_socket_with(&[("WEZTERM_EXECUTABLE_DIR", &installed.0)]);
+    let cli = installed.executable("wezterm", &body);
+    let (out, elapsed) = publish_socket_with(&[("WEZTERM_EXECUTABLE_DIR", &installed.0)]);
     assert!(
         elapsed < Duration::from_secs(10),
-        "the listing deadline did not bound a held pipe: {elapsed:?}"
+        "held pipe timed out: {elapsed:?}"
     );
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("error envelope");
-    assert_eq!(
-        envelope["diagnostics"][0]["message"],
-        format!(
-            "wezterm cli list via {} timed out after 5000 ms",
-            cli.display()
-        )
+    let want = format!(
+        "wezterm cli list via {} timed out after 5000 ms",
+        cli.display()
     );
-    let pid = fs::read_to_string(&holder).expect("holder pid");
-    let alive = Command::new("/bin/kill")
+    assert_eq!(diag_msg(&out.1), want);
+    let pid = fs::read_to_string(holder).unwrap();
+    let mut kill = Command::new("/bin/kill");
+    let alive = kill
         .args(["-0", pid.trim()])
         .stderr(Stdio::null())
         .status()
-        .expect("probe holder");
+        .unwrap();
     assert!(!alive.success(), "the descendant outlived the deadline");
 }
 
@@ -1773,60 +1425,43 @@ fn a_reader_that_closes_stdout_early_does_not_make_the_cli_panic() {
     let mut ends = [0; 2];
     assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
     unsafe { libc::close(ends[0]) };
-    let closed = unsafe { Stdio::from_raw_fd(ends[1]) };
-    let output = isolated_cli()
-        .args(["hooks", "describe", "--provider", "claude"])
-        .stdout(closed)
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run with a closed stdout");
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    let mut cmd = isolated_cli();
+    cmd.args(["hooks", "describe", "--provider", "claude"]);
+    cmd.stdout(unsafe { Stdio::from_raw_fd(ends[1]) })
+        .stderr(Stdio::piped());
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.code() == Some(0) && out.stderr.is_empty(),
+        "{out:?}"
+    );
 }
 
 #[test]
 fn printed_json_escapes_c1_control_characters_and_keeps_their_value() {
-    let argument = "--unknown\u{9b}31m";
-    let output = isolated_cli()
-        .args(["bindings", argument])
-        .output()
-        .expect("run with a C1 character in an argument");
-    assert!(
-        !output.stdout.windows(2).any(|pair| pair == [0xc2, 0x9b]),
-        "raw C1 reached stdout: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let text = String::from_utf8(output.stdout).expect("UTF-8 JSON");
+    let arg = "--unknown\u{9b}31m";
+    let out = isolated_cli().args(["bindings", arg]).output().unwrap();
+    assert!(!out.stdout.windows(2).any(|p| p == [0xc2, 0x9b]));
+    let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("\\u009b"), "{text}");
-    let envelope: Value = serde_json::from_str(&text).expect("still valid JSON");
-    let message = envelope["diagnostics"][0]["message"]
-        .as_str()
-        .expect("message");
-    assert!(message.contains(argument), "{message}");
+    let env: Value = serde_json::from_str(&text).unwrap();
+    assert!(diag_msg(&env).contains(arg));
 }
 
 #[test]
 fn a_query_that_could_not_run_is_incomplete_and_exits_one() {
     let scratch = Scratch::new();
-    let run = |args: &[&str], root: &str| {
-        scratch
-            .cli(Path::new(root))
-            .args(args)
-            .output()
-            .expect("run query")
-    };
     for (args, root) in [
-        (vec!["tabs"], "relative/state"),
-        (vec!["bindings", "--all"], "relative/state"),
-        (
-            vec!["bindings", "--socket", "/missing.sock"],
-            "/unused/state",
-        ),
+        ("tabs", "relative/state"),
+        ("bindings --all", "relative/state"),
+        ("bindings --socket /missing.sock", "/unused/state"),
     ] {
-        let output = run(&args, root);
-        let envelope: Value = serde_json::from_slice(&output.stdout).expect("error envelope");
-        assert_eq!(envelope["complete"], false, "{args:?}: {envelope}");
-        assert_eq!(output.status.code(), Some(1), "{args:?}: {envelope}");
+        let mut cmd = scratch.cli(Path::new(root));
+        let out = json_cmd(cmd.args(args.split_whitespace()), None);
+        assert_eq!(
+            (out.0, out.1["complete"].as_bool()),
+            (Some(1), Some(false)),
+            "{args}"
+        );
     }
 }
 
@@ -1837,106 +1472,69 @@ fn a_query_that_could_not_run_is_incomplete_and_exits_one() {
 #[test]
 fn a_sweep_apply_whose_removal_failed_is_incomplete_and_exits_one() {
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
+    let state = scratch.state();
     let tabs = state.join("tabs");
-    fs::create_dir_all(&tabs).expect("create tabs directory");
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).expect("private state root");
-    // An order naming no tab is one sweep collects.
     let order = tabs.join("10.json");
-    fs::write(
+    write_file(
         &order,
         r#"{"published_at_ms":1,"schema":1,"tabs":[],"window_id":10}"#,
-    )
-    .expect("write tab order");
-    fs::set_permissions(&tabs, fs::Permissions::from_mode(0o500)).expect("read-only tabs");
-    let run = |args: &[&str]| scratch.cli(&state).args(args).output().expect("run sweep");
-    let preview = run(&["sweep", "--json"]);
-    let applied = run(&["sweep", "--apply", "--json"]);
-    fs::set_permissions(&tabs, fs::Permissions::from_mode(0o700)).expect("restore tabs");
-    let preview_envelope: Value = serde_json::from_slice(&preview.stdout).expect("preview JSON");
-    assert_eq!(preview_envelope["complete"], true, "{preview_envelope}");
-    assert_eq!(preview.status.code(), Some(0), "{preview_envelope}");
-    let envelope: Value = serde_json::from_slice(&applied.stdout).expect("sweep JSON");
-    assert_eq!(envelope["complete"], false, "{envelope}");
-    assert_eq!(applied.status.code(), Some(1), "{envelope}");
-    assert!(
-        !envelope["diagnostics"]
-            .as_array()
-            .expect("diagnostics")
-            .is_empty()
     );
-    assert!(
-        order.exists(),
-        "the order sweep could not remove is still there"
+    set_mode(&state, 0o700);
+    set_mode(&tabs, 0o500);
+    let preview = run_json(&scratch, "sweep --json", None);
+    let applied = run_json(&scratch, "sweep --apply --json", None);
+    set_mode(&tabs, 0o700);
+    assert_eq!(
+        (preview.0, preview.1["complete"].as_bool()),
+        (Some(0), Some(true))
     );
+    assert_eq!(
+        (applied.0, applied.1["complete"].as_bool()),
+        (Some(1), Some(false))
+    );
+    assert!(diag_count(&applied.1, None) > 0 && order.exists());
 }
 
 #[test]
 fn doctor_findings_beside_a_complete_report_exit_zero() {
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    fs::create_dir_all(&state).expect("create state root");
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).expect("shared state root");
-    let output = scratch
-        .cli(&state)
-        .args(["doctor", "--json"])
-        .output()
-        .expect("run doctor");
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON");
-    assert_eq!(envelope["status"], "findings", "{envelope}");
-    assert_eq!(envelope["complete"], true, "{envelope}");
-    assert_eq!(output.status.code(), Some(0), "{envelope}");
+    let state = scratch.state();
+    fs::create_dir_all(&state).unwrap();
+    set_mode(&state, 0o755);
+    let out = run_json(&scratch, "doctor --json", None);
+    assert_envelope(&out, 0, "findings", true);
 }
 
 #[test]
 fn a_hook_command_never_exits_two_and_says_why_on_stderr() {
     let scratch = Scratch::new();
-    let run = |args: &[&str], stdin: &[u8]| {
-        use std::io::Write;
-        let mut child = spawn_with_pipes(scratch.cli(&scratch.0.join("state")).args(args))
-            .expect("run hook command");
-        let _ = child.stdin.take().expect("stdin").write_all(stdin);
-        child.wait_with_output().expect("hook output")
+    let run = |args: &str, stdin: &[u8]| {
+        let mut c = scratch.cli(&scratch.state());
+        run_cmd(c.args(args.split_whitespace()), Some(stdin))
     };
-    let event = ["hooks", "event", "claude", "Stop"];
     let payload = br#"{"hook_event_name":"Stop","session_id":"s"}"#.as_slice();
-    for (extra, stdin, label) in [
-        (vec!["--no-such-flag"], payload, "unknown flag"),
-        (vec!["--consumer", "relative"], payload, "relative consumer"),
-        (
-            vec!["--consumer", "/bin/true", "--consumer-timeout-ms", "0"],
-            payload,
-            "zero consumer timeout",
-        ),
-        (vec![], b"".as_slice(), "empty stdin"),
-        (vec![], b"{".as_slice(), "invalid JSON"),
-    ] {
+    let check_event = |extra: &str, stdin: &[u8]| {
         for strict in [false, true] {
-            let mut args = event.to_vec();
-            args.extend(&extra);
-            if strict {
-                args.push("--strict");
-            }
-            let output = run(&args, stdin);
-            assert_eq!(
-                output.status.code(),
-                Some(i32::from(strict)),
-                "{label}, strict={strict}: {output:?}"
-            );
-            assert!(output.stdout.is_empty(), "{label}: {output:?}");
-            assert!(!output.stderr.is_empty(), "{label}: no reason given");
+            let flag = if strict { "--strict" } else { "" };
+            let out = run(&format!("hooks event claude Stop {extra} {flag}"), stdin);
+            assert_eq!(out.status.code(), Some(i32::from(strict)), "{extra}");
+            assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{extra}");
         }
-    }
-    for (args, expected) in [
-        (vec!["hooks", "event", "claude"], 0),
-        (vec!["hooks", "event", "claude", "--strict"], 1),
-        (vec!["hooks", "evnet", "claude", "Stop"], 1),
-        (vec!["hooks", "claim", "--no-such-flag"], 1),
-        (vec!["hooks", "publish", "--json", "--quiet"], 1),
-        (vec!["hooks", "describe", "--provider", "unsupported"], 1),
+    };
+    check_event("--no-such-flag", payload);
+    check_event("--consumer relative", payload);
+    check_event("--consumer /bin/true --consumer-timeout-ms 0", payload);
+    check_event("", b"");
+    check_event("", b"{");
+    for (cmd, expected) in [
+        ("hooks event claude", 0),
+        ("hooks event claude --strict", 1),
+        ("hooks evnet claude Stop", 1),
+        ("hooks claim --no-such-flag", 1),
+        ("hooks publish --json --quiet", 1),
+        ("hooks describe --provider unsupported", 1),
     ] {
-        let output = run(&args, b"");
-        assert_eq!(output.status.code(), Some(expected), "{args:?}: {output:?}");
+        assert_eq!(run(cmd, b"").status.code(), Some(expected), "{cmd}");
     }
 }
 
@@ -1946,15 +1544,9 @@ fn a_hook_command_never_exits_two_and_says_why_on_stderr() {
 #[test]
 fn doctor_that_had_nothing_to_look_at_says_unobserved_not_healthy() {
     let scratch = Scratch::new();
-    let output = scratch
-        .cli(&scratch.0.join("never-created"))
-        .args(["doctor", "--json"])
-        .output()
-        .expect("run doctor");
-    assert_eq!(output.status.code(), Some(0));
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("doctor JSON");
-    assert_eq!(envelope["status"], "unobserved");
-    assert_eq!(envelope["complete"], true);
+    let mut cmd = scratch.cli(&scratch.0.join("never-created"));
+    let out = json_cmd(cmd.args(["doctor", "--json"]), None);
+    assert_envelope(&out, 0, "unobserved", true);
 }
 
 /// Doctor and sweep print the JSON envelope on their own, as the read
@@ -1963,46 +1555,21 @@ fn doctor_that_had_nothing_to_look_at_says_unobserved_not_healthy() {
 #[test]
 fn doctor_and_sweep_print_the_json_envelope_by_default() {
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    // A record that cannot be read is a finding of both commands.
+    let bad_id = "c".repeat(64);
     write_unreadable_binding(
-        &state,
+        &scratch.state(),
         "00000000-0000-4000-8000-000000000701",
-        &"c".repeat(64),
+        &bad_id,
     );
-    let run = |args: &[&str]| {
-        scratch
-            .cli(&state)
-            .args(args)
-            .output()
-            .expect("run command")
-    };
-    for command in ["doctor", "sweep"] {
-        let default = run(&[command]);
-        let explicit = run(&[command, "--json"]);
-        assert_eq!(default.status.code(), Some(0), "{command}: {default:?}");
-        assert!(default.stderr.is_empty(), "{command}: {default:?}");
-        let envelope: Value = serde_json::from_slice(&default.stdout).expect("JSON envelope");
-        let requested: Value = serde_json::from_slice(&explicit.stdout).expect("JSON envelope");
-        assert_eq!(envelope["command"], command);
-        assert_eq!(envelope["status"], "findings", "{command}: {envelope}");
-        assert_eq!(envelope["complete"], true, "{command}: {envelope}");
-        assert_eq!(
-            envelope["diagnostics"], requested["diagnostics"],
-            "{command}"
-        );
-        assert!(
-            envelope["diagnostics"]
-                .as_array()
-                .expect("diagnostics")
-                .iter()
-                .any(|diagnostic| diagnostic["code"] == "record_invalid"),
-            "{command}: {envelope}"
-        );
-        let usage = run(&[command, "--no-such-flag"]);
-        assert_eq!(usage.status.code(), Some(2), "{command}: {usage:?}");
-        let error: Value = serde_json::from_slice(&usage.stdout).expect("usage envelope");
-        assert_eq!(error["status"], "usage_error", "{command}: {error}");
+    for cmd in ["doctor", "sweep"] {
+        let out = run_json(&scratch, cmd, None);
+        let req = run_json(&scratch, &format!("{cmd} --json"), None);
+        assert_envelope(&out, 0, "findings", true);
+        assert!(out.2.is_empty() && out.1["command"] == cmd, "{cmd}");
+        assert_eq!(out.1["diagnostics"], req.1["diagnostics"], "{cmd}");
+        assert!(diag_count(&out.1, Some("record_invalid")) > 0, "{cmd}");
+        let bad = run_json(&scratch, &format!("{cmd} --no-such-flag"), None);
+        assert_usage_err(&bad, 2, None);
     }
 }
 
@@ -2013,95 +1580,37 @@ fn doctor_and_sweep_print_the_json_envelope_by_default() {
 #[test]
 fn only_a_usage_error_names_a_command_for_help() {
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    write_unreadable_binding(
-        &state,
-        "00000000-0000-4000-8000-000000000701",
-        &"c".repeat(64),
-    );
-    let run = |args: &[&str]| {
-        scratch
-            .cli(&state)
-            .args(args)
-            .output()
-            .expect("run command")
+    let state = scratch.state();
+    let bid = "c".repeat(64);
+    write_unreadable_binding(&state, "00000000-0000-4000-8000-000000000701", &bid);
+    let (_, doctor, _) = run_json(&scratch, "doctor", None);
+    let diags = doctor["diagnostics"].as_array().unwrap();
+    assert!(!diags.is_empty() && diags.iter().all(|d| d.get("help").is_none()));
+    let bad = run_json(&scratch, "doctor --no-such-flag", None);
+    assert_usage_err(&bad, 2, Some("attention doctor --help"));
+
+    let run = |args: &str| {
+        let mut c = scratch.cli(&state);
+        run_cmd(c.args(args.split_whitespace()), None)
     };
-    let doctor: Value = serde_json::from_slice(&run(&["doctor"]).stdout).expect("JSON envelope");
-    let diagnostics = doctor["diagnostics"].as_array().expect("diagnostics");
-    assert!(!diagnostics.is_empty(), "{doctor}");
-    for diagnostic in diagnostics {
-        assert!(diagnostic.get("help").is_none(), "{diagnostic}");
-    }
-    let usage: Value =
-        serde_json::from_slice(&run(&["doctor", "--no-such-flag"]).stdout).expect("JSON envelope");
-    assert_eq!(usage["diagnostics"][0]["help"], "attention doctor --help");
-    // A hook's usage error names its own help too: an empty stdin is one.
-    let hook = run(&["hooks", "event", "claude", "Stop", "--debug"]);
-    assert_eq!(hook.status.code(), Some(0), "{hook:?}");
-    let hook: Value = serde_json::from_slice(&hook.stderr).expect("JSON envelope on stderr");
-    assert_eq!(hook["status"], "usage_error", "{hook}");
+    let hook = run("hooks event claude Stop --debug");
+    assert_eq!(hook.status.code(), Some(0));
+    let hook_env = parse_json(&hook.stderr);
+    assert_eq!(hook_env["status"], "usage_error");
     assert_eq!(
-        hook["diagnostics"][0]["help"], "attention hooks event --help",
-        "{hook}"
+        hook_env["diagnostics"][0]["help"],
+        "attention hooks event --help"
     );
-    // Without a launch, mark fails past its command line.
-    let failed = run(&["mark", "thinking"]);
-    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
-    let stderr = String::from_utf8(failed.stderr).expect("stderr");
-    assert!(stderr.starts_with("attention: "), "{stderr}");
-    assert!(
-        !stderr.lines().any(|line| line.starts_with("help:")),
-        "{stderr}"
-    );
-    let misused = run(&["mark", "review", "--frame", "3"]);
-    assert_eq!(misused.status.code(), Some(2), "{misused:?}");
-    let stderr = String::from_utf8(misused.stderr).expect("stderr");
-    assert!(
-        stderr
-            .lines()
-            .any(|line| line == "help: attention mark --help"),
-        "{stderr}"
-    );
-}
 
-/// Runs `attention checks <verb>` for one entry against `state`, and returns
-/// its exit code and JSON envelope.
-fn checks_command(state: &Path, verb: &str, entry: &Value) -> (Option<i32>, Value) {
-    let text = |field: &str| entry[field].as_str().expect("entry field");
-    let mut command = cli_at(state);
-    command.env("HOME", state).args([
-        "checks",
-        verb,
-        "--provider",
-        text("provider"),
-        "--event",
-        text("event"),
-        "--kind",
-        text("kind"),
-        "--name",
-        text("name"),
-        "--executable",
-        text("executable"),
-    ]);
-    if let Some(time) = entry.get("time_ms") {
-        command.args(["--time-ms", &time.to_string()]);
-    }
-    let output = command.output().expect("run attention checks");
-    let envelope = serde_json::from_slice(&output.stdout).expect("JSON envelope");
-    (output.status.code(), envelope)
-}
+    let failed = run("mark thinking");
+    let ferr = String::from_utf8(failed.stderr).unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(ferr.starts_with("attention: ") && !ferr.lines().any(|l| l.starts_with("help:")));
 
-fn check_entry(event: &str, name: &str, time_ms: Option<u64>) -> Value {
-    let mut entry = json!({"provider":"codex", "event":event, "kind":"quiet", "name":name,
-        "executable":"/usr/bin/true"});
-    if let Some(time) = time_ms {
-        entry["time_ms"] = json!(time);
-    }
-    entry
-}
-
-fn file_mode(path: &Path) -> u32 {
-    fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    let misused = run("mark review --frame 3");
+    let merr = String::from_utf8(misused.stderr).unwrap();
+    assert_eq!(misused.status.code(), Some(2));
+    assert!(merr.lines().any(|l| l == "help: attention mark --help"));
 }
 
 /// `checks add` and `checks remove` change one entry of `checks.json` by the
@@ -2113,135 +1622,92 @@ fn file_mode(path: &Path) -> u32 {
 #[test]
 fn checks_add_and_remove_change_one_entry_and_refuse_the_rest() {
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
+    let state = scratch.state();
     let file = state.join("checks.json");
     let refused = |verb: &str, entry: &Value, code: &str| {
         let before = fs::read(&file).ok();
-        let (exit, envelope) = checks_command(&state, verb, entry);
-        let (expected_exit, status) = if code == "bad_usage" {
+        let out = checks_command(&state, verb, entry);
+        let (exit, status) = if code == "bad_usage" {
             (2, "usage_error")
         } else {
             (1, "unavailable")
         };
-        assert_eq!(exit, Some(expected_exit), "{envelope}");
-        assert_eq!(envelope["status"], status, "{envelope}");
-        assert_eq!(envelope["diagnostics"][0]["code"], code, "{envelope}");
-        assert_eq!(fs::read(&file).ok(), before, "{envelope}");
-        envelope
+        assert_envelope(&out, exit, status, false);
+        assert_eq!(diag_code(&out.1), code, "{}", out.1);
+        assert_eq!(fs::read(&file).ok(), before, "{}", out.1);
+        out.1
     };
     let changed = |verb: &str, entry: &Value, expected: bool, checks: &[&Value]| {
-        let (exit, envelope) = checks_command(&state, verb, entry);
-        assert_eq!(exit, Some(0), "{envelope}");
-        assert_eq!(envelope["command"], format!("checks {verb}"), "{envelope}");
-        assert_eq!(
-            envelope["result"],
-            json!({"changed": expected}),
-            "{envelope}"
-        );
-        // Read with the hooks' own reader: what they would run is what was meant.
+        let out = checks_command(&state, verb, entry);
+        assert_eq!(out.0, Some(0), "{}", out.1);
+        assert_eq!(out.1["command"], format!("checks {verb}"));
+        assert_eq!(out.1["result"], json!({"changed": expected}));
         let kept = match wezterm_attention::check_file::read(&state) {
             wezterm_attention::check_file::Read::Absent => json!([]),
             wezterm_attention::check_file::Read::Valid(entries) => json!(entries),
-            wezterm_attention::check_file::Read::Invalid(diagnostic) => {
-                panic!("{diagnostic:?}")
-            }
+            wezterm_attention::check_file::Read::Invalid(d) => panic!("{d:?}"),
         };
-        assert_eq!(kept, json!(checks), "{envelope}");
+        assert_eq!(kept, json!(checks), "{}", out.1);
     };
     let prompt = check_entry("UserPromptSubmit", "wezpup", Some(300));
     let tool = check_entry("PreToolUse", "wezpup", Some(300));
     let other = check_entry("PreToolUse", "other", None);
 
-    // Removing from no file creates nothing.
     changed("remove", &tool, false, &[]);
     assert!(!state.exists());
 
     changed("add", &prompt, true, &[&prompt]);
-    assert_eq!(file_mode(&state), 0o700);
-    assert_eq!(file_mode(&file), 0o600);
-    let written = fs::read(&file).expect("read checks.json");
+    assert_eq!((file_mode(&state), file_mode(&file)), (0o700, 0o600));
+    let written = fs::read(&file).unwrap();
     changed("add", &prompt, false, &[&prompt]);
-    assert_eq!(fs::read(&file).expect("read checks.json"), written);
+    assert_eq!(fs::read(&file).unwrap(), written);
     changed("add", &tool, true, &[&prompt, &tool]);
     changed("add", &other, true, &[&prompt, &tool, &other]);
 
-    // A different check under the same name is not the caller's to replace or remove.
-    let message = refused(
-        "add",
-        &check_entry("PreToolUse", "wezpup", Some(100)),
-        "record_invalid",
-    );
+    let conflict = check_entry("PreToolUse", "wezpup", Some(100));
+    let msg = refused("add", &conflict, "record_invalid");
     assert!(
-        message["diagnostics"][0]["message"]
-            .as_str()
-            .expect("message")
-            .contains("wezpup:300ms=/usr/bin/true"),
-        "{message}"
+        diag_msg(&msg).contains("wezpup:300ms=/usr/bin/true"),
+        "{msg}"
     );
-    refused(
-        "remove",
-        &check_entry("PreToolUse", "wezpup", None),
-        "record_invalid",
-    );
+    let refuse_case = |verb, ev, name, ms, code| {
+        refused(verb, &check_entry(ev, name, ms), code);
+    };
+    refuse_case("remove", "PreToolUse", "wezpup", None, "record_invalid");
+    refuse_case("remove", "PretoolUse", "wezpup", Some(300), "bad_usage");
+    refuse_case("add", "PreToolUse", "Upper", None, "bad_usage");
+    let mut rel = check_entry("PreToolUse", "late", None);
+    rel["executable"] = json!("true");
+    refused("add", &rel, "bad_usage");
 
-    // An entry no file could hold is a usage error, so a mistyped event is
-    // not reported as already removed.
-    refused(
-        "remove",
-        &check_entry("PretoolUse", "wezpup", Some(300)),
-        "bad_usage",
-    );
-    refused(
-        "add",
-        &check_entry("PreToolUse", "Upper", None),
-        "bad_usage",
-    );
-    let mut relative = check_entry("PreToolUse", "late", None);
-    relative["executable"] = json!("true");
-    refused("add", &relative, "bad_usage");
-
-    // A check that could be registered alone but not beside the event's
-    // others would make hooks run none of the file's checks: the first
-    // declares the whole of the largest budget, and a second reserves time
-    // after it.
-    let whole = check_entry(
-        "UserPromptSubmit",
-        "whole",
-        Some(wezterm_attention::hold_check::MAX_BUDGET_MS),
-    );
+    let max_ms = wezterm_attention::hold_check::MAX_BUDGET_MS;
+    let whole = check_entry("UserPromptSubmit", "whole", Some(max_ms));
     changed("remove", &prompt, true, &[&tool, &other]);
     changed("add", &whole, true, &[&tool, &other, &whole]);
-    refused(
-        "add",
-        &check_entry("UserPromptSubmit", "late", None),
-        "record_invalid",
-    );
+    refuse_case("add", "UserPromptSubmit", "late", None, "record_invalid");
     changed("remove", &whole, true, &[&tool, &other]);
-
     changed("remove", &tool, true, &[&other]);
     changed("remove", &tool, false, &[&other]);
 
-    // A file hooks would not use now is left as it is.
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o620)).expect("chmod");
+    set_mode(&file, 0o620);
     refused("add", &tool, "state_permissions");
     refused("remove", &other, "state_permissions");
     assert_eq!(file_mode(&file), 0o620);
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("chmod");
+    set_mode(&file, 0o600);
 
-    // A link is followed by hooks, and a rename would replace it.
     let elsewhere = scratch.0.join("kept-elsewhere.json");
-    fs::rename(&file, &elsewhere).expect("move checks.json");
-    std::os::unix::fs::symlink(&elsewhere, &file).expect("link checks.json");
-    let before = fs::read(&elsewhere).expect("read");
-    let (exit, envelope) = checks_command(&state, "add", &tool);
-    assert_eq!(exit, Some(1), "{envelope}");
+    fs::rename(&file, &elsewhere).unwrap();
+    symlink(&elsewhere, &file).unwrap();
+    let before = fs::read(&elsewhere).unwrap();
+    let out = checks_command(&state, "add", &tool);
+    assert_eq!(out.0, Some(1), "{}", out.1);
     assert!(
         fs::symlink_metadata(&file)
-            .expect("link")
+            .unwrap()
             .file_type()
             .is_symlink()
     );
-    assert_eq!(fs::read(&elsewhere).expect("read"), before);
+    assert_eq!(fs::read(&elsewhere).unwrap(), before);
 }
 
 /// Installers that add at once each keep their entry: the read and the
@@ -2249,68 +1715,51 @@ fn checks_add_and_remove_change_one_entry_and_refuse_the_rest() {
 #[test]
 fn checks_added_at_once_are_all_kept() {
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    let names: Vec<String> = (0..12).map(|index| format!("check{index}")).collect();
+    let state = scratch.state();
+    let mut names: Vec<String> = (0..12).map(|i| format!("check{i}")).collect();
     let adds: Vec<_> = names
         .iter()
         .map(|name| {
-            let entry = check_entry("PreToolUse", name, None);
-            let state = state.clone();
+            let (entry, state) = (check_entry("PreToolUse", name, None), state.clone());
             std::thread::spawn(move || checks_command(&state, "add", &entry))
         })
         .collect();
     for add in adds {
-        let (exit, envelope) = add.join().expect("join");
-        assert_eq!(exit, Some(0), "{envelope}");
+        assert_eq!(add.join().unwrap().0, Some(0));
     }
-    let file: Value =
-        serde_json::from_slice(&fs::read(state.join("checks.json")).expect("read")).expect("JSON");
-    let mut kept: Vec<_> = file["checks"]
-        .as_array()
-        .expect("checks")
+    let file = parse_json(&fs::read(state.join("checks.json")).unwrap());
+    let rows = file["checks"].as_array().unwrap();
+    let mut kept: Vec<_> = rows
         .iter()
-        .map(|entry| entry["name"].as_str().expect("name").to_owned())
+        .map(|e| e["name"].as_str().unwrap().to_owned())
         .collect();
     kept.sort();
-    let mut expected = names.clone();
-    expected.sort();
-    assert_eq!(kept, expected);
+    names.sort();
+    assert_eq!(kept, names);
 }
 
 /// A command line `checks add` cannot use is answered with its own JSON
 /// envelope, as the other commands that print one by default are.
 #[test]
 fn a_checks_command_line_that_cannot_be_used_is_a_json_usage_error() {
-    let output = isolated_cli()
-        .args(["checks", "add", "--provider", "codex", "--kind", "loud"])
-        .output()
-        .expect("run attention checks add");
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
-    assert_eq!(envelope["command"], "checks add", "{envelope}");
-    assert_eq!(envelope["status"], "usage_error", "{envelope}");
-    assert_eq!(
-        envelope["diagnostics"][0]["help"], "attention checks add --help",
-        "{envelope}"
-    );
+    let out = iso("checks add --provider codex --kind loud");
+    assert_usage_err(&out, 2, Some("attention checks add --help"));
+    assert_eq!(out.1["command"], "checks add");
 }
 
 /// A state root that names a file is refused, and the file keeps its mode.
 #[test]
 fn checks_commands_leave_a_file_named_as_the_state_root_alone() {
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    fs::write(&state, "not a directory\n").expect("write file");
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o644)).expect("chmod");
+    let state = scratch.state();
+    fs::write(&state, "not a directory\n").unwrap();
+    set_mode(&state, 0o644);
+    let entry = check_entry("PreToolUse", "wezpup", None);
     for verb in ["add", "remove"] {
-        let (exit, envelope) =
-            checks_command(&state, verb, &check_entry("PreToolUse", "wezpup", None));
-        assert_eq!(exit, Some(1), "{envelope}");
-        assert_eq!(
-            envelope["diagnostics"][0]["code"], "state_permissions",
-            "{envelope}"
-        );
-        assert_eq!(file_mode(&state), 0o644, "{verb}: {envelope}");
+        let out = checks_command(&state, verb, &entry);
+        assert_eq!(out.0, Some(1), "{}", out.1);
+        assert_eq!(diag_code(&out.1), "state_permissions", "{}", out.1);
+        assert_eq!(file_mode(&state), 0o644, "{verb}");
     }
 }
 
@@ -2319,23 +1768,14 @@ fn checks_commands_leave_a_file_named_as_the_state_root_alone() {
 #[test]
 fn a_checks_command_that_cannot_take_the_lock_writes_nothing() {
     let scratch = Scratch::new();
-    let state = scratch.0.join("state");
-    let (exit, envelope) = wezterm_attention::records::with_lock(
-        &state.join(".checks.lock"),
-        Duration::from_secs(1),
-        || {
-            Ok(checks_command(
-                &state,
-                "add",
-                &check_entry("PreToolUse", "wezpup", None),
-            ))
-        },
-    )
-    .expect("hold the lock");
-    assert_eq!(exit, Some(1), "{envelope}");
-    assert_eq!(
-        envelope["diagnostics"][0]["code"], "probe_unavailable",
-        "{envelope}"
-    );
+    let state = scratch.state();
+    let entry = check_entry("PreToolUse", "wezpup", None);
+    let lock = state.join(".checks.lock");
+    let out = wezterm_attention::records::with_lock(&lock, Duration::from_secs(1), || {
+        Ok(checks_command(&state, "add", &entry))
+    })
+    .unwrap();
+    assert_eq!(out.0, Some(1), "{}", out.1);
+    assert_eq!(diag_code(&out.1), "probe_unavailable", "{}", out.1);
     assert!(!state.join("checks.json").exists());
 }

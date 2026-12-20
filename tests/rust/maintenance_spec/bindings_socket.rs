@@ -1,34 +1,34 @@
 use super::*;
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::process::Command;
-use std::sync::atomic::AtomicUsize;
 use wezterm_attention::query::read_bindings_for_socket_timed;
 use wezterm_attention::records::{RecordIdentity, RecordRead, read_record, read_record_typed};
-use wezterm_attention::wezterm::{PaneProcessSet, ProcessListing};
+
+fn run_bindings_mode(
+    setup: &Setup,
+    bin: &Path,
+    socket_mode: bool,
+    args: &[&str],
+) -> (Option<i32>, Value, String) {
+    let mut command = setup.command();
+    command.env("PATH", bin).arg("bindings").args(args);
+    if socket_mode {
+        command.args(["--socket", setup.socket()]);
+    }
+    run_json(&mut command)
+}
 
 #[test]
 fn binding_projection_preserves_query_metadata() {
     let setup = Setup::bound();
-    setup.start_session("session-b", "clear", "00000000000000000300");
-    let root = setup.root();
-    let address = setup.address();
-    let broken = launch_dir(&root, &address, &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"])
-        .join("bindings")
-        .join("f".repeat(64));
-    fs::create_dir_all(&broken).unwrap();
-    fs::write(broken.join("binding.json"), "invalid").unwrap();
-    let bin = setup.fake_wezterm("", "printf '%s\\n' '[{\"pane_id\":\"42\"}]'");
+    setup.start_session("session-b", "clear", 300);
+    setup.write_invalid_binding(&"f".repeat(64));
+    let bin = setup.fake_wezterm_rows(r#"[{"pane_id":"42"}]"#);
     for socket_mode in [false, true] {
-        for selection in [
-            vec!["--all"],
-            vec!["--limit", "1"],
-            vec!["--provider", "codex"],
-        ] {
+        for selection in [&["--all"][..], &["--limit", "1"], &["--provider", "codex"]] {
             let run = |fields: Option<&str>| {
                 let mut command = setup.command();
-                command.env("PATH", &bin).arg("bindings").args(&selection);
+                command.env("PATH", &bin).arg("bindings").args(selection);
                 if socket_mode {
-                    command.args(["--socket", &setup.env["WEZTERM_UNIX_SOCKET"]]);
+                    command.args(["--socket", setup.socket()]);
                 }
                 if let Some(fields) = fields {
                     command.args(["--fields", fields]);
@@ -36,36 +36,33 @@ fn binding_projection_preserves_query_metadata() {
                 command.output().unwrap()
             };
             let full = run(None);
-            let full_response: Value = serde_json::from_slice(&full.stdout).unwrap();
-            assert!(
-                !full_response["diagnostics"].as_array().unwrap().is_empty(),
-                "fixture must exercise diagnostics retention"
-            );
+            let full_json: Value = serde_json::from_slice(&full.stdout).unwrap();
+            assert!(!full_json["diagnostics"].as_array().unwrap().is_empty());
             for (fields, keys) in [
                 (
                     " address, provider,address,current ",
-                    vec!["address", "provider", "current"],
+                    &["address", "provider", "current"][..],
                 ),
-                ("transcript_path", vec!["transcript_path"]),
+                ("transcript_path", &["transcript_path"]),
             ] {
                 let selected = run(Some(fields));
                 assert_eq!(selected.status, full.status);
                 assert_eq!(selected.stderr, full.stderr);
-                let mut expected: Value = serde_json::from_slice(&full.stdout).unwrap();
+                let mut expected = full_json.clone();
                 for row in expected["result"]["rows"].as_array_mut().unwrap() {
                     row.as_object_mut()
                         .unwrap()
-                        .retain(|key, _| keys.contains(&key.as_str()));
+                        .retain(|k, _| keys.contains(&k.as_str()));
                 }
                 let mut actual: Value = serde_json::from_slice(&selected.stdout).unwrap();
                 // Two runs take two different amounts of time; the timing is
                 // not part of what field selection must preserve.
-                for envelope in [&mut expected, &mut actual] {
-                    envelope["result"]
+                for env in [&mut expected, &mut actual] {
+                    env["result"]
                         .as_object_mut()
                         .unwrap()
                         .remove("timing_ms")
-                        .expect("every answer carries its timing");
+                        .unwrap();
                 }
                 assert_eq!(actual, expected);
             }
@@ -76,7 +73,7 @@ fn binding_projection_preserves_query_metadata() {
 #[test]
 fn binding_fields_validate_before_discovery() {
     let setup = Setup::new();
-    let nonexistent = setup._scratch.0.join("no-socket");
+    let missing = setup._scratch.0.join("no-socket");
     for fields in [
         "",
         "address,",
@@ -88,19 +85,16 @@ fn binding_fields_validate_before_discovery() {
         "expected_session_id",
         "expected_session_match",
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_attention"))
-            .env_clear()
-            .args([
-                "bindings",
-                "--socket",
-                nonexistent.to_str().unwrap(),
-                "--fields",
-                fields,
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2), "{fields}");
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_attention"));
+        command.env_clear().args([
+            "bindings",
+            "--socket",
+            missing.to_str().unwrap(),
+            "--fields",
+            fields,
+        ]);
+        let (code, response, _) = run_json(&mut command);
+        assert_eq!(code, Some(2), "{fields}");
         assert_eq!(response["status"], "usage_error");
         assert!(
             response["diagnostics"][0]["message"]
@@ -109,16 +103,9 @@ fn binding_fields_validate_before_discovery() {
                 .contains("--fields")
         );
     }
-    let output = setup
-        .command()
-        .args(["bindings", "--fields", "transcript_path"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["result"]["rows"],
-        json!([])
-    );
+    let (code, response, _) = setup.cli_json(&["bindings", "--fields", "transcript_path"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(response["result"]["rows"], json!([]));
 }
 
 #[test]
@@ -128,22 +115,11 @@ fn bindings_socket_empty_keeps_scope_and_creates_no_state() {
     assert!(rows.is_empty() && diagnostics.is_empty());
     assert_eq!(scope.realm_id, setup.address().realm_id);
     assert!(!setup.root().exists());
-    let output = setup
-        .command()
-        .args([
-            "bindings",
-            "--socket",
-            &setup.env["WEZTERM_UNIX_SOCKET"],
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["complete"], true);
-    assert_eq!(
-        response["result"]["scope"],
-        serde_json::to_value(scope).unwrap()
+    let (code, response, _) = setup.cli_json(&["bindings", "--socket", setup.socket(), "--json"]);
+    assert_eq!(code, Some(0));
+    assert_json_subset(
+        &response,
+        &json!({"complete": true, "result": {"scope": scope}}),
     );
     assert!(!setup.root().exists());
 }
@@ -151,25 +127,26 @@ fn bindings_socket_empty_keeps_scope_and_creates_no_state() {
 #[test]
 fn bindings_socket_selects_one_incarnation_and_accepts_symlink() {
     let setup = Setup::bound();
-    let root = setup.root();
-    let unrelated = root
-        .join("v2/realms")
-        .join("a".repeat(64))
-        .join("binding.json");
-    fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
-    fs::write(&unrelated, b"invalid unrelated record").unwrap();
+    write_bytes(
+        &setup
+            .root()
+            .join("v2/realms")
+            .join("a".repeat(64))
+            .join("binding.json"),
+        b"invalid unrelated record",
+    );
     let (scope, rows, diagnostics) = setup.read_socket_bindings();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].current && diagnostics.is_empty());
     let alias = setup._scratch.0.join("alias.sock");
-    symlink(&setup.env["WEZTERM_UNIX_SOCKET"], &alias).unwrap();
-    let (aliased, aliased_rows, problems) = read_bindings_for_socket_with_ports(
-        &root,
-        alias.to_str().unwrap(),
-        Some(&setup.panes),
-        Some(&setup.processes),
-    )
-    .unwrap();
+    symlink(setup.socket(), &alias).unwrap();
+    let (aliased, aliased_rows, problems) = setup
+        .socket_bindings_with(
+            alias.to_str().unwrap(),
+            &setup.panes,
+            Some(&setup.processes),
+        )
+        .unwrap();
     assert_eq!(aliased, scope);
     assert_eq!(aliased_rows.len(), 1);
     assert!(problems.is_empty());
@@ -180,15 +157,10 @@ fn typed_reads_distinguish_missing_io_invalid_and_future_without_changing_wrappe
     let scratch = Scratch::new();
     let file = scratch.0.join("record");
     let identity = RecordIdentity::unscoped();
-    assert!(matches!(
-        read_record_typed(&file, Some("claim"), &identity),
-        RecordRead::Missing
-    ));
+    let read = || read_record_typed(&file, Some("claim"), &identity);
+    assert!(matches!(read(), RecordRead::Missing));
     fs::create_dir(&file).unwrap();
-    assert!(matches!(
-        read_record_typed(&file, Some("claim"), &identity),
-        RecordRead::Unavailable(_)
-    ));
+    assert!(matches!(read(), RecordRead::Unavailable(_)));
     // A directory in a record's place is never opened as bytes, so the failure is
     // that the record could not be inspected, not that its contents were bad.
     // This assertion used to read `record_invalid`, which contradicted the
@@ -202,82 +174,38 @@ fn typed_reads_distinguish_missing_io_invalid_and_future_without_changing_wrappe
     );
     fs::remove_dir(&file).unwrap();
     fs::write(&file, "invalid").unwrap();
-    assert!(matches!(
-        read_record_typed(&file, Some("claim"), &identity),
-        RecordRead::Invalid(_)
-    ));
+    assert!(matches!(read(), RecordRead::Invalid(_)));
     fs::write(&file, r#"{"schema":99}"#).unwrap();
-    assert!(matches!(
-        read_record_typed(&file, Some("claim"), &identity),
-        RecordRead::Unsupported(_)
-    ));
+    assert!(matches!(read(), RecordRead::Unsupported(_)));
 }
 
 #[test]
 fn bindings_socket_read_failures_are_not_empty_success() {
     let setup = Setup::new();
-    let root = setup.root();
     let (scope, _, _) = setup.read_socket_bindings();
-    let selected = root
-        .join("v2/realms")
-        .join(scope.realm_id)
-        .join("incarnations")
-        .join(scope.incarnation_id);
-    fs::create_dir_all(selected.parent().unwrap()).unwrap();
-    fs::write(&selected, "not a directory").unwrap();
+    write_bytes(&setup.incarnation_dir(&scope), "not a directory");
     let (_, rows, diagnostics) = setup.read_socket_bindings();
-    assert!(rows.is_empty());
-    assert!(!diagnostics.is_empty());
-    let output = setup
-        .command()
-        .args([
-            "bindings",
-            "--socket",
-            &setup.env["WEZTERM_UNIX_SOCKET"],
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["complete"],
-        false
-    );
+    assert!(rows.is_empty() && !diagnostics.is_empty());
+    let (code, response, _) = setup.cli_json(&["bindings", "--socket", setup.socket(), "--json"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(response["complete"], false);
 }
 
 #[test]
 fn bindings_socket_rebirth_discards_rows() {
     let setup = Setup::bound();
-    let original = setup.env["WEZTERM_UNIX_SOCKET"].clone();
     let alias = setup._scratch.0.join("alias.sock");
     let replacement_path = setup._scratch.0.join("replacement.sock");
     let _replacement = UnixListener::bind(&replacement_path).unwrap();
-    symlink(&original, &alias).unwrap();
-    struct Retarget {
-        alias: PathBuf,
-        replacement: PathBuf,
-    }
-    impl PaneLister for Retarget {
-        fn list(&self, _: &str) -> wezterm_attention::protocol::Result<Vec<PaneRow>> {
-            fs::remove_file(&self.alias).unwrap();
-            symlink(&self.replacement, &self.alias).unwrap();
-            Ok(vec![PaneRow {
-                pane_id: "42".into(),
-                tty_name: None,
-            }])
-        }
-    }
-    let probe = Retarget {
-        alias: alias.clone(),
-        replacement: replacement_path,
-    };
-    let error = read_bindings_for_socket_with_ports(
-        &setup.root(),
-        alias.to_str().unwrap(),
-        Some(&probe),
-        None,
-    )
-    .unwrap_err();
+    symlink(setup.socket(), &alias).unwrap();
+    let probe = StubPanes::new(|_, _| {
+        fs::remove_file(&alias).unwrap();
+        symlink(&replacement_path, &alias).unwrap();
+        Ok(vec![pane_row_no_tty("42")])
+    });
+    let error = setup
+        .socket_bindings_with(alias.to_str().unwrap(), &probe, None)
+        .unwrap_err();
     assert_eq!(error.diagnostic.code, DiagnosticCode::IncarnationChanged);
     assert_eq!(error.exit_code, 1);
 }
@@ -287,25 +215,13 @@ fn socket_queries_never_autostart_and_preserve_legacy_transport() {
     let setup = Setup::bound();
     let log = setup._scratch.0.join("argv");
     let bin = setup.fake_wezterm(
-        "",
+        "argv-bin",
         &format!("printf '%s\\n' \"$@\" > '{}'\nexit 1", log.display()),
     );
-    let output = setup
-        .command()
-        .env("PATH", &bin)
-        .args([
-            "bindings",
-            "--socket",
-            &setup.env["WEZTERM_UNIX_SOCKET"],
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["complete"],
-        false
-    );
+    let (code, response, _) =
+        setup.cli_with_path(&bin, &["bindings", "--socket", setup.socket(), "--json"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(response["complete"], false);
     assert!(
         fs::read_to_string(&log)
             .unwrap()
@@ -318,23 +234,20 @@ fn socket_queries_never_autostart_and_preserve_legacy_transport() {
 fn socket_selector_conflicts_are_usage_errors_and_resolution_is_incomplete() {
     let setup = Setup::new();
     for args in [
-        vec!["bindings", "--socket", "/missing", "--realm", "bad"],
-        vec!["bindings", "--socket", "relative"],
-        vec!["bindings", "--pane", "3"],
-        vec!["bindings", "--socket", "/missing", "--pane", "03"],
-        vec!["bindings", "--socket", "/missing", "--pane", "3,"],
-        vec!["bindings", "--socket", "/missing", "--pane", "3,x"],
+        &["bindings", "--socket", "/missing", "--realm", "bad"][..],
+        &["bindings", "--socket", "relative"],
+        &["bindings", "--pane", "3"],
+        &["bindings", "--socket", "/missing", "--pane", "03"],
+        &["bindings", "--socket", "/missing", "--pane", "3,"],
+        &["bindings", "--socket", "/missing", "--pane", "3,x"],
     ] {
-        let output = setup.command().args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(
+            setup.command().args(args).output().unwrap().status.code(),
+            Some(2)
+        );
     }
-    let output = setup
-        .command()
-        .args(["bindings", "--socket", "/missing", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let (code, response, _) = setup.cli_json(&["bindings", "--socket", "/missing", "--json"]);
+    assert_eq!(code, Some(1));
     assert_eq!(response["complete"], false);
     assert!(response["result"].get("scope").is_none());
     assert!(!setup.root().exists());
@@ -357,29 +270,21 @@ fn publish_socket_writes_identity_to_selected_tty() {
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
         0
     );
-    let rows = json!([{"pane_id":"42", "tty_name":tty}]);
-    let bin = setup.fake_wezterm("", &format!("printf '%s\\n' '{rows}'"));
-    let output = setup
-        .command()
-        .env("PATH", &bin)
-        .args([
-            "hooks",
-            "publish",
-            "--socket",
-            &setup.env["WEZTERM_UNIX_SOCKET"],
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
+    let bin = setup.fake_wezterm_rows(&json!([{"pane_id": "42", "tty_name": tty}]).to_string());
+    let (code, response, _) = setup.cli_with_path(
+        &bin,
+        &["hooks", "publish", "--socket", setup.socket(), "--json"],
+    );
+    assert_eq!(code, Some(0));
     let mut bytes = Vec::new();
-    let error = master.read_to_end(&mut bytes).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(
+        master.read_to_end(&mut bytes).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     assert!(
         !bytes.is_empty(),
         "publication wrote nothing to the selected tty"
     );
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["status"], "ok");
 }
 
@@ -389,41 +294,31 @@ fn publish_rejects_the_removed_realm_selector() {
     // path-valued alias for `--socket` on `publish`, which gave one flag two
     // opposite meanings. The separation is asserted, not merely absent.
     let setup = Setup::new();
-    let output = setup
+    let status = setup
         .command()
-        .args([
-            "hooks",
-            "publish",
-            "--realm",
-            &setup.env["WEZTERM_UNIX_SOCKET"],
-        ])
+        .args(["hooks", "publish", "--realm", setup.socket()])
         .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+        .unwrap()
+        .status;
+    assert_eq!(status.code(), Some(1));
 }
 
 #[test]
 fn socket_truncation_is_explicit_and_legacy_shape_is_preserved() {
     let setup = Setup::bound();
-    setup.start_session("session-b", "clear", "00000000000000000300");
-    let bin = setup.fake_wezterm("", "printf '%s\\n' '[{\"pane_id\":\"42\"}]'");
+    setup.start_session("session-b", "clear", 300);
+    let bin = setup.fake_wezterm_rows(r#"[{"pane_id":"42"}]"#);
     for socket_mode in [true, false] {
-        let mut command = setup.command();
-        command
-            .env("PATH", &bin)
-            .args(["bindings", "--limit", "1", "--json"]);
-        if socket_mode {
-            command.args(["--socket", &setup.env["WEZTERM_UNIX_SOCKET"]]);
-        }
-        let output = command.output().unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(response["complete"], false);
-        assert_eq!(response["result"]["scanned"], 2);
-        assert_eq!(response["result"]["returned"], 1);
+        let (code, response, stderr) =
+            run_bindings_mode(&setup, &bin, socket_mode, &["--limit", "1", "--json"]);
+        assert_eq!(code, Some(1));
+        assert_json_subset(
+            &response,
+            &json!({"complete": false, "result": {"scanned": 2, "returned": 1}}),
+        );
         assert_eq!(response["result"].get("scope").is_some(), socket_mode);
         assert_eq!(
-            String::from_utf8_lossy(&output.stderr).trim(),
+            stderr.trim(),
             "attention bindings: returned 1 of 2; raise or drop --limit"
         );
     }
@@ -432,22 +327,18 @@ fn socket_truncation_is_explicit_and_legacy_shape_is_preserved() {
 #[test]
 fn a_truncated_answer_is_still_printed_when_stderr_cannot_be_written() {
     let setup = Setup::bound();
-    setup.start_session("session-b", "clear", "00000000000000000300");
+    setup.start_session("session-b", "clear", 300);
     // A pipe nobody reads: every write to it fails with a broken pipe.
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let output = setup
-        .command()
-        .env(
-            "PATH",
-            super::unreadable_state::fake_wezterm_path(&setup, r#"[{"pane_id":"42"}]"#),
-        )
-        .args(["bindings", "--limit", "1", "--json"])
-        .stderr(writer)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let (code, response, _) = run_json(
+        setup
+            .command()
+            .env("PATH", setup.fake_wezterm_rows(r#"[{"pane_id":"42"}]"#))
+            .args(["bindings", "--limit", "1", "--json"])
+            .stderr(writer),
+    );
+    assert_eq!(code, Some(1));
     assert_eq!(response["result"]["returned"], 1);
 }
 
@@ -456,30 +347,23 @@ fn a_truncated_answer_is_still_printed_when_stderr_cannot_be_written() {
 #[test]
 fn only_a_query_that_dropped_rows_says_so_on_stderr() {
     let setup = Setup::bound();
-    setup.start_session("session-b", "clear", "00000000000000000300");
-    let bin = setup.fake_wezterm("", "printf '%s\\n' '[{\"pane_id\":\"42\"}]'");
+    setup.start_session("session-b", "clear", 300);
+    let bin = setup.fake_wezterm_rows(r#"[{"pane_id":"42"}]"#);
     for (args, complete) in [
-        (vec!["--all"], true),
-        (vec!["--limit", "2"], true),
-        (vec!["--limit", "1", "--provider", "codex"], true),
-        (vec!["--limit", "1"], false),
+        (&["bindings", "--json", "--all"][..], true),
+        (&["bindings", "--json", "--limit", "2"], true),
+        (
+            &["bindings", "--json", "--limit", "1", "--provider", "codex"],
+            true,
+        ),
+        (&["bindings", "--json", "--limit", "1"], false),
     ] {
-        let output = setup
-            .command()
-            .env("PATH", &bin)
-            .args(["bindings", "--json"])
-            .args(&args)
-            .output()
-            .unwrap();
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(response["complete"], complete, "{args:?}");
-        assert_eq!(response["result"]["truncated"], !complete, "{args:?}");
-        assert_eq!(
-            output.stderr.is_empty(),
-            complete,
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
+        let (_, response, stderr) = setup.cli_with_path(&bin, args);
+        assert_json_subset(
+            &response,
+            &json!({"complete": complete, "result": {"truncated": !complete}}),
         );
+        assert_eq!(stderr.is_empty(), complete, "{args:?}: {stderr}");
     }
 }
 
@@ -488,37 +372,20 @@ fn only_a_query_that_dropped_rows_says_so_on_stderr() {
 #[test]
 fn realm_wide_diagnostics_are_all_listed_and_never_make_the_rows_incomplete() {
     let setup = Setup::bound();
-    let root = setup.root();
-    let address = setup.address();
-    let launch = launch_dir(&root, &address, &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"]);
     for index in 0..60 {
-        let bad = launch
-            .join("bindings")
-            .join(format!("{index:064x}"))
-            .join("binding.json");
-        fs::create_dir_all(bad.parent().unwrap()).unwrap();
-        fs::write(bad, "invalid").unwrap();
+        setup.write_invalid_binding(&format!("{index:064x}"));
     }
-    let output = setup
-        .command()
-        .args(["bindings", "--json", "--all"])
-        .output()
-        .unwrap();
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["status"], "findings");
-    assert_eq!(response["complete"], true);
-    assert_eq!(response["result"]["truncated"], false);
+    let (_, response, stderr) = setup.cli_json(&["bindings", "--json", "--all"]);
+    assert_json_subset(
+        &response,
+        &json!({"status": "findings", "complete": true, "result": {"truncated": false}}),
+    );
     // The sixty unreadable records plus whatever the unscoped probe reports.
     assert!(response["diagnostics"].as_array().unwrap().len() >= 60);
-    assert!(output.stderr.is_empty());
+    assert!(stderr.is_empty());
 
     // Scoped to the socket, one unanswered probe is still incomplete.
-    fs::remove_file(
-        root.join("v2/realms")
-            .join(&address.realm_id)
-            .join("realm.json"),
-    )
-    .unwrap();
+    fs::remove_file(setup.realm_record_path()).unwrap();
     let (_, rows, diagnostics) = setup.read_socket_bindings();
     assert_eq!(rows.len(), 1);
     assert_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
@@ -527,36 +394,26 @@ fn realm_wide_diagnostics_are_all_listed_and_never_make_the_rows_incomplete() {
 #[test]
 fn selected_invalid_future_and_unreadable_binding_records_degrade_the_query() {
     let setup = Setup::bound();
-    let root = setup.root();
-    let address = setup.address();
-    let launch = &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
-    let binding = launch_dir(&root, &address, launch)
-        .join("bindings")
-        .join(binding_id("claude", "session-a", launch))
-        .join("binding.json");
-    for bytes in [b"invalid".as_slice(), br#"{"schema":99}"#.as_slice()] {
-        fs::write(&binding, bytes).unwrap();
+    let binding = setup.binding_dir().join("binding.json");
+    let assert_degraded = || {
         let (_, rows, diagnostics) = setup.read_socket_bindings();
         assert!(rows.is_empty() && !diagnostics.is_empty());
+    };
+    for bytes in [b"invalid".as_slice(), br#"{"schema":99}"#.as_slice()] {
+        fs::write(&binding, bytes).unwrap();
+        assert_degraded();
     }
     fs::remove_file(&binding).unwrap();
     fs::create_dir(&binding).unwrap();
     // A directory named binding.json must be read as a failed selected record,
     // rather than recursively treated as an empty binding inventory.
-    let (_, rows, diagnostics) = setup.read_socket_bindings();
-    assert!(rows.is_empty() && !diagnostics.is_empty());
+    assert_degraded();
 }
 
 #[test]
 fn a_selected_binding_record_that_cannot_be_read_says_its_io_is_unavailable() {
     let setup = Setup::bound();
-    let root = setup.root();
-    let address = setup.address();
-    let launch = &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
-    let binding = launch_dir(&root, &address, launch)
-        .join("bindings")
-        .join(binding_id("claude", "session-a", launch))
-        .join("binding.json");
+    let binding = setup.binding_dir().join("binding.json");
     fs::set_permissions(&binding, fs::Permissions::from_mode(0o000)).unwrap();
     let (_, rows, diagnostics) = setup.read_socket_bindings();
     // Readable again so the scratch tree can be removed.
@@ -573,16 +430,10 @@ fn a_selected_binding_record_that_cannot_be_read_says_its_io_is_unavailable() {
 #[test]
 fn socket_query_does_not_call_a_skipped_symlink_complete() {
     let setup = Setup::bound();
-    let root = setup.root();
     let (scope, _, _) = setup.read_socket_bindings();
-    let selected = root
-        .join("v2/realms")
-        .join(scope.realm_id)
-        .join("incarnations")
-        .join(scope.incarnation_id);
     symlink(
         "/does-not-exist-synthetic",
-        selected.join("unknown-subtree"),
+        setup.incarnation_dir(&scope).join("unknown-subtree"),
     )
     .unwrap();
     let (_, rows, diagnostics) = setup.read_socket_bindings();
@@ -593,91 +444,32 @@ fn socket_query_does_not_call_a_skipped_symlink_complete() {
 #[test]
 fn invalid_state_root_is_incomplete_in_socket_mode() {
     let setup = Setup::new();
-    let output = setup
-        .command()
-        .env("WEZTERM_ATTENTION_DIR", "relative")
-        .args([
-            "bindings",
-            "--socket",
-            &setup.env["WEZTERM_UNIX_SOCKET"],
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let (code, response, _) = run_json(
+        setup
+            .command()
+            .env("WEZTERM_ATTENTION_DIR", "relative")
+            .args(["bindings", "--socket", setup.socket(), "--json"]),
+    );
+    assert_ne!(code, Some(0));
     assert_eq!(response["complete"], false);
 }
 
 #[test]
 fn a_record_failure_cannot_hide_another_rows_unavailable_probe() {
     let setup = Setup::bound();
-    let root = setup.root();
-    let address = setup.address();
-    let launch = launch_dir(&root, &address, &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"]);
-    let bad = launch
-        .join("bindings")
-        .join("0".repeat(64))
-        .join("binding.json");
-    fs::create_dir_all(bad.parent().unwrap()).unwrap();
-    fs::write(bad, "invalid").unwrap();
-    fs::remove_file(
-        root.join("v2/realms")
-            .join(&address.realm_id)
-            .join("realm.json"),
-    )
-    .unwrap();
+    setup.write_invalid_binding(&"0".repeat(64));
+    fs::remove_file(setup.realm_record_path()).unwrap();
     let (_, rows, diagnostics) = setup.read_socket_bindings();
     assert_eq!(rows.len(), 1);
     assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
     assert_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
 }
 
-/// Offers one listing of every process, and counts how it is asked.
-struct ListingProcesses {
-    listing: String,
-    listings: AtomicUsize,
-    single_looks: AtomicUsize,
-}
-
-impl ListingProcesses {
-    fn new(listing: String) -> Self {
-        Self {
-            listing,
-            listings: AtomicUsize::new(0),
-            single_looks: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl ProcessProbe for ListingProcesses {
-    fn available(&self) -> bool {
-        true
-    }
-
-    fn presence(&self, _socket_path: &str, _pane_id: &str) -> Presence {
-        self.single_looks.fetch_add(1, Ordering::SeqCst);
-        Presence::Unavailable
-    }
-
-    fn pane_processes(&self) -> ProcessListing {
-        self.listings.fetch_add(1, Ordering::SeqCst);
-        ProcessListing::Listed(PaneProcessSet::from_process_listing(&self.listing))
-    }
-}
-
-fn query_with(
-    setup: &Setup,
-    processes: &ListingProcesses,
-) -> Vec<wezterm_attention::query::BindingRow> {
-    read_bindings_for_socket_with_ports(
-        &setup.root(),
-        &setup.env["WEZTERM_UNIX_SOCKET"],
-        Some(&setup.panes),
-        Some(processes),
-    )
-    .unwrap()
-    .1
+fn query_with(setup: &Setup, processes: &dyn ProcessProbe) -> Vec<BindingRow> {
+    setup
+        .socket_bindings_with(setup.socket(), &setup.panes, Some(processes))
+        .unwrap()
+        .1
 }
 
 #[test]
@@ -685,35 +477,26 @@ fn a_pane_the_mux_no_longer_lists_is_answered_from_the_process_listing() {
     let setup = Setup::bound();
     setup.panes.set(Vec::new());
 
-    let nobody = ListingProcesses::new("zsh HOME=/nowhere".to_owned());
+    let nobody = StubProcessProbe::listed("zsh HOME=/nowhere");
     let rows = query_with(&setup, &nobody);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].pane_presence, PanePresence::VerifiedAbsent);
-    assert_eq!(nobody.listings.load(Ordering::SeqCst), 1);
-    assert_eq!(nobody.single_looks.load(Ordering::SeqCst), 0);
+    assert_eq!(nobody.listings(), 1);
+    assert_eq!(nobody.single_looks(), 0);
 
-    let address = setup.address();
     // Presence is asked at the socket path the realm record holds, which is the
     // canonical one.
-    let realm: Value = serde_json::from_slice(
-        &fs::read(
-            state_root(&setup.env)
-                .unwrap()
-                .join("v2/realms")
-                .join(&address.realm_id)
-                .join("realm.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let still_running = ListingProcesses::new(format!(
+    let realm = read_json(&setup.realm_record_path());
+    let still_running = StubProcessProbe::listed(format!(
         "zsh WEZTERM_UNIX_SOCKET={} WEZTERM_PANE={}",
         realm["socket_path"].as_str().unwrap(),
-        address.pane_id
+        setup.address().pane_id
     ));
-    let rows = query_with(&setup, &still_running);
-    assert_eq!(rows[0].pane_presence, PanePresence::Present);
-    assert_eq!(still_running.single_looks.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        query_with(&setup, &still_running)[0].pane_presence,
+        PanePresence::Present
+    );
+    assert_eq!(still_running.single_looks(), 0);
 }
 
 /// A slow query says which of its phases was slow. A caller's own clock sees
@@ -722,17 +505,12 @@ fn a_pane_the_mux_no_longer_lists_is_answered_from_the_process_listing() {
 #[test]
 fn the_envelope_says_where_the_time_went() {
     let setup = Setup::bound();
-    let bin = setup.fake_wezterm("", "sleep 0.3\nprintf '%s\\n' '[{\"pane_id\":\"42\"}]'");
+    let bin = setup.fake_wezterm(
+        "slow-bin",
+        "sleep 0.3\nprintf '%s\\n' '[{\"pane_id\":\"42\"}]'",
+    );
     for socket_mode in [true, false] {
-        let mut command = setup.command();
-        command
-            .env("PATH", &bin)
-            .args(["bindings", "--all", "--json"]);
-        if socket_mode {
-            command.args(["--socket", &setup.env["WEZTERM_UNIX_SOCKET"]]);
-        }
-        let output = command.output().unwrap();
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let (_, response, _) = run_bindings_mode(&setup, &bin, socket_mode, &["--all", "--json"]);
         let timing = &response["result"]["timing_ms"];
         for phase in ["pane_list", "process_list", "records"] {
             assert!(
@@ -753,39 +531,21 @@ fn the_envelope_says_where_the_time_went() {
 #[test]
 fn the_process_probe_is_timed_only_when_it_runs() {
     let setup = Setup::bound();
-    let root = setup.root();
-    let socket = &setup.env["WEZTERM_UNIX_SOCKET"];
-    let slow = SlowListingProcesses;
+    let (root, socket) = (setup.root(), setup.socket());
+    let slow = StubProcessProbe::listed_after("", Duration::from_millis(50));
     let (_, _, _, timing) =
         read_bindings_for_socket_timed(&root, socket, None, Some(&setup.panes), Some(&slow), None)
             .unwrap();
-    assert_eq!(timing.process_list, std::time::Duration::ZERO, "{timing:?}");
+    assert_eq!(timing.process_list, Duration::ZERO, "{timing:?}");
 
-    setup.panes.0.lock().unwrap().clear();
+    setup.panes.set(Vec::new());
     let (_, rows, _, timing) =
         read_bindings_for_socket_timed(&root, socket, None, Some(&setup.panes), Some(&slow), None)
             .unwrap();
     assert_eq!(rows[0].pane_presence, PanePresence::VerifiedAbsent);
     assert!(
-        timing.process_list >= std::time::Duration::from_millis(50),
+        timing.process_list >= Duration::from_millis(50),
         "{timing:?}"
     );
     assert!(timing.records < timing.process_list, "{timing:?}");
-}
-
-struct SlowListingProcesses;
-
-impl ProcessProbe for SlowListingProcesses {
-    fn available(&self) -> bool {
-        true
-    }
-
-    fn presence(&self, _socket_path: &str, _pane_id: &str) -> Presence {
-        Presence::Unavailable
-    }
-
-    fn pane_processes(&self) -> ProcessListing {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        ProcessListing::Listed(PaneProcessSet::from_process_listing(""))
-    }
 }

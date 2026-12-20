@@ -1,29 +1,17 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wezterm_attention::observations::{
     Actor, LeadPrompts, LifecycleAvailability, LifecycleView, NativeCorrelation, PromptAnswer,
     PromptReference,
 };
-use wezterm_attention::query::{
-    PaneFacts, PanePresence, ReaderConfidence, RecordAvailability as A, ScopeRelation,
-    read_pane_facts_with_ports,
-};
+use wezterm_attention::query::{PaneFacts, RecordAvailability as A, read_pane_facts_with_ports};
 use wezterm_attention::records::{FileRecords, RecordIdentity, RecordRead, RecordReader};
 
 const SESSION: &str = "facts";
+const PARITY_NOW: &str = "99999999999999999999";
 
-fn setup() -> Setup {
-    Setup::started("claude", SESSION)
-}
-
-fn scope(setup: &Setup) -> PaneScope {
-    setup.binding_scope("claude", SESSION)
-}
-
-#[track_caller]
-fn read(setup: &Setup) -> PaneFacts {
-    read_with(setup, &scope(setup), &FileRecords)
+fn claude() -> Fixture {
+    Fixture::started("claude", SESSION)
 }
 
 #[track_caller]
@@ -40,16 +28,16 @@ fn read_with(setup: &Setup, scope: &PaneScope, reader: &dyn RecordReader) -> Pan
 }
 
 fn bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut result = BTreeMap::new();
+    let mut out = BTreeMap::new();
     for entry in fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            result.extend(bytes(&path));
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            out.extend(bytes(&p));
         } else {
-            result.insert(path.clone(), fs::read(path).unwrap());
+            out.insert(p.clone(), fs::read(p).unwrap());
         }
     }
-    result
+    out
 }
 
 /// Makes each pane listing first replace the server at the pane's socket, as a
@@ -66,76 +54,80 @@ fn replace_server_on_list(setup: &Setup) -> std::sync::Arc<Mutex<Option<UnixList
     replacement
 }
 
+#[track_caller]
+fn run_parity_smoke(setup: &Setup, name: &str, env_key: &str, payload: &Value) -> String {
+    let input = setup._scratch.0.join(format!("{name}.json"));
+    write_json_bytes(&input, payload);
+    let result = setup._scratch.0.join(format!("{name}-result"));
+    let wezterm = executables::resolve("wezterm");
+    check_wezterm_smoke(
+        wezterm_smoke(&wezterm, &result)
+            .env("PATH", "/usr/bin:/bin")
+            .env(env_key, &input),
+        &result,
+    )
+}
+
 #[test]
 fn inspect_is_scoped_read_only_and_keeps_raw_activity_after_acknowledgement() {
-    let setup = setup();
-    setup.apply_hook("claude", "PreToolUse", SESSION, json!({"tool_name":"Read","agent_id":"child-a","agent_type":"Explore","tool_use_id":"child-tool"}), 300);
-    setup.apply_hook("claude", "Stop", SESSION, json!({}), 400);
-    apply_mark_review(&setup.env, "fixture-owner").unwrap();
-    setup.apply_hook(
-        "claude",
-        "SessionEnd",
-        SESSION,
-        json!({"reason":"other"}),
-        500,
+    let fx = claude();
+    fx.hook(
+        "PreToolUse",
+        json!({"tool_name": "Read", "agent_id": "child-a", "agent_type": "Explore", "tool_use_id": "child-tool"}),
+        300,
     );
-    let dir = setup.binding_dir("claude", SESSION);
-    let activity: Value = read_json_file(dir.join("activity.json"));
-    let mut ack = json!({"kind":"acknowledgement","schema":3,"address":activity["address"],"launch_id":activity["launch_id"],"target":activity["target"],"activity_event_id":activity["event_id"],"event_id":Uuid::new_v4().to_string()});
-    atomic_replace(&dir.join("ack.json"), &ack).unwrap();
-    let before = bytes(&setup.state_root());
-    let facts = read(&setup);
+    fx.plain("Stop", 400);
+    apply_mark_review(&fx.env, "fixture-owner").unwrap();
+    fx.end(500);
+    let activity = fx.json("activity.json");
+    let ack_path = fx.file("ack.json");
+    let mut ack = json!({
+        "kind": "acknowledgement", "schema": 3, "address": activity["address"],
+        "launch_id": activity["launch_id"], "target": activity["target"],
+        "activity_event_id": activity["event_id"], "event_id": Uuid::new_v4().to_string(),
+    });
+    atomic_replace(&ack_path, &ack).unwrap();
+    let before = bytes(&fx.state_root());
+    let facts = fx.facts();
     assert!(facts.complete(), "{:?}", facts.diagnostics);
-    assert_eq!(facts.activity.availability, A::Present);
-    assert_eq!(facts.activity.record.as_ref().unwrap(), &activity);
     // The session ended, so none of its children is running any more.
-    assert_eq!(facts.children.count, 0);
-    assert_eq!(
-        facts.children.coverage,
-        wezterm_attention::query::ChildCoverage::Ended
+    assert_fields(
+        &facts,
+        json!({
+            "activity": {"availability": "present"},
+            "children": {"count": 0, "coverage": "ended"},
+            "review": {"count": 1},
+            "binding_end": {"availability": "present"},
+            "pane_presence": "present",
+            "binding": {"binding_phase": "ended"},
+            "lifecycle": {"availability": "available"},
+        }),
     );
-    assert_eq!(facts.review.count, 1);
-    assert_eq!(facts.binding_end.availability, A::Present);
-    assert_eq!(facts.pane_presence, PanePresence::Present);
-    assert_eq!(facts.binding.as_ref().unwrap().binding_phase, "ended");
+    assert_eq!(facts.activity.record.as_ref().unwrap(), &activity);
     // An acknowledgement written before the field existed reads without it.
     let badge = facts.lifecycle.badge_acknowledgement.as_ref().unwrap();
     assert!(badge.get("written_at_unix_ns").is_none(), "{badge}");
-    assert_eq!(
-        facts.lifecycle.availability,
-        LifecycleAvailability::Available
-    );
-    assert_eq!(before, bytes(&setup.state_root()));
+    assert_eq!(before, bytes(&fx.state_root()));
     ack["written_at_unix_ns"] = json!("00000000020000000000");
-    atomic_replace(&dir.join("ack.json"), &ack).unwrap();
+    atomic_replace(&ack_path, &ack).unwrap();
     assert_eq!(
-        read(&setup).lifecycle.badge_acknowledgement.unwrap()["written_at_unix_ns"],
+        fx.facts().lifecycle.badge_acknowledgement.unwrap()["written_at_unix_ns"],
         "00000000020000000000",
         "inspect gives the acknowledgement's write time"
     );
     let value = serde_json::to_value(facts).unwrap();
-    let keys = |facet: &str| {
-        value[facet]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-    };
+    let lc_keys = [
+        "availability",
+        "badge_acknowledgement",
+        "diagnostics",
+        "observations",
+        "requests",
+        "retention_floors",
+        "snapshot_id",
+    ];
+    assert_eq!(obj_keys(&value["lifecycle"]), lc_keys);
     assert_eq!(
-        keys("lifecycle"),
-        [
-            "availability",
-            "badge_acknowledgement",
-            "diagnostics",
-            "observations",
-            "requests",
-            "retention_floors",
-            "snapshot_id"
-        ]
-    );
-    assert_eq!(
-        keys("review"),
+        obj_keys(&value["review"]),
         ["availability", "count", "diagnostics", "evidence"]
     );
     assert!(
@@ -149,22 +141,21 @@ fn inspect_is_scoped_read_only_and_keeps_raw_activity_after_acknowledgement() {
             .is_some()
     );
     assert!(value["binding_end"]["record"].get("operation_id").is_none());
-    let mut end: Value = read_json_file(dir.join("end.json"));
-    let operation = Uuid::new_v4().to_string();
-    end["operation_id"] = json!(operation);
-    end["reason"] = json!("sweep_absent");
-    atomic_replace(&dir.join("end.json"), &end).unwrap();
-    assert_eq!(
-        read(&setup).binding_end.record.unwrap()["operation_id"],
-        operation
-    );
+    let end_path = fx.file("end.json");
+    let op = Uuid::new_v4().to_string();
+    patch_json_file(&end_path, |end| {
+        end["operation_id"] = json!(op);
+        end["reason"] = json!("sweep_absent");
+    });
+    assert_eq!(fx.facts().binding_end.record.unwrap()["operation_id"], op);
     // The end of an earlier binding of the same id: older, and naming that
     // binding's event rather than this one's.
-    end["observed_mono_ns"] = json!("00000000000000000001");
-    end["binding_event_id"] = json!(Uuid::new_v4().to_string());
-    atomic_replace(&dir.join("end.json"), &end).unwrap();
+    patch_json_file(&end_path, |end| {
+        end["observed_mono_ns"] = json!(ns20(1));
+        end["binding_event_id"] = json!(Uuid::new_v4().to_string());
+    });
     assert_eq!(
-        read(&setup).binding_end.availability,
+        fx.facts().binding_end.availability,
         A::Absent,
         "old end evidence cannot override a newer binding"
     );
@@ -178,21 +169,21 @@ fn inspector_rechecks_socket_and_preserves_unbound_optionality() {
     assert!(wire.get("binding_id").is_none());
     wire["binding_id"] = Value::Null;
     assert_eq!(serde_json::from_value::<PaneScope>(wire).unwrap(), scope);
-    let facts = read_with(&setup, &scope, &FileRecords);
+    let facts = setup.pane_facts(&scope);
     assert!(facts.complete());
-    assert!(facts.binding.is_none());
-    assert_eq!(facts.activity.availability, A::Absent);
+    assert_fields(
+        &facts,
+        json!({"binding": null, "activity": {"availability": "absent"}}),
+    );
     let _replacement = replace_server_on_list(&setup);
-    let facts = read_with(&setup, &scope, &FileRecords);
-    assert_eq!(facts.scope_relation, ScopeRelation::Unavailable);
+    let facts = setup.pane_facts(&scope);
+    assert_fields(
+        &facts,
+        json!({"scope_relation": "unavailable", "activity": {"availability": "unavailable"}}),
+    );
     assert_eq!(
         facts.diagnostics[0].code,
         DiagnosticCode::IncarnationChanged
-    );
-    assert_eq!(
-        facts.activity.availability,
-        A::Unavailable,
-        "mixed snapshot must be discarded"
     );
 }
 
@@ -212,124 +203,121 @@ fn a_server_shown_exited_during_the_read_leaves_the_pane_absent() {
         }
     }
     for lists in [true, false] {
-        let setup = setup();
-        let _replacement = replace_server_on_list(&setup);
+        let fx = claude();
+        let _replacement = replace_server_on_list(&fx);
         if !lists {
-            setup.panes.set(None);
+            fx.panes.set(None);
         }
         let facts = read_pane_facts_with_ports(
-            &setup.state_root(),
-            &scope(&setup),
+            &fx.state_root(),
+            &fx.scope(),
             &FileRecords,
-            &setup.clock,
-            Some(&setup.panes),
+            &fx.clock,
+            Some(&fx.panes),
             Some(&NoProcess),
         )
         .unwrap();
         assert!(facts.complete(), "lists={lists}: {:?}", facts.diagnostics);
-        assert_eq!(facts.pane_presence, PanePresence::VerifiedAbsent);
-        assert_eq!(facts.reader_confidence, ReaderConfidence::Unconfirmed);
-        let row = facts.binding.expect("the binding row");
-        assert_eq!(row.pane_presence, PanePresence::VerifiedAbsent);
+        assert_fields(
+            &facts,
+            json!({
+                "pane_presence": "verified_absent",
+                "reader_confidence": "unconfirmed",
+                "binding": {"pane_presence": "verified_absent"},
+            }),
+        );
     }
 }
 
 #[test]
 fn activity_absent_cleared_expired_and_bad_fences_are_distinct() {
-    let setup = setup();
-    let dir = setup.binding_dir("claude", SESSION);
-    assert_eq!(read(&setup).activity.availability, A::Absent);
-    assert_eq!(
-        read(&setup).lifecycle.availability,
-        LifecycleAvailability::Absent
+    let fx = claude();
+    assert_fields(
+        &fx.facts(),
+        json!({"activity": {"availability": "absent"}, "lifecycle": {"availability": "absent"}}),
     );
-    setup.apply_hook("claude", "Stop", SESSION, json!({}), 300);
-    let mut activity: Value = read_json_file(dir.join("activity.json"));
-    activity["ttl_ms"] = json!(1);
-    activity["written_at_unix_ns"] = json!("00000000000000000001");
-    atomic_replace(&dir.join("activity.json"), &activity).unwrap();
-    assert_eq!(read(&setup).activity.availability, A::Expired);
-    atomic_replace(&dir.join("activity-clear.json"),&json!({"kind":"activity_clear","schema":3,"address":activity["address"],"launch_id":activity["launch_id"],"binding_id":scope(&setup).binding_id(),"event_id":Uuid::new_v4().to_string(),"observed_mono_ns":"00000000000000000400"})).unwrap();
-    assert_eq!(read(&setup).activity.availability, A::Cleared);
-    fs::remove_file(dir.join("activity.json")).unwrap();
-    assert_eq!(read(&setup).activity.availability, A::Cleared);
-    fs::write(dir.join("activity-clear.json"), "invalid").unwrap();
-    let facts = read(&setup);
+    fx.plain("Stop", 300);
+    patch_json_file(&fx.file("activity.json"), |a| {
+        a["ttl_ms"] = json!(1);
+        a["written_at_unix_ns"] = json!(ns20(1));
+    });
+    assert_eq!(fx.facts().activity.availability, A::Expired);
+    let activity = fx.json("activity.json");
+    atomic_replace(
+        &fx.file("activity-clear.json"),
+        &json!({
+            "kind": "activity_clear", "schema": 3, "address": activity["address"],
+            "launch_id": activity["launch_id"], "binding_id": fx.scope().binding_id(),
+            "event_id": Uuid::new_v4().to_string(), "observed_mono_ns": ns20(400),
+        }),
+    )
+    .unwrap();
+    assert_eq!(fx.facts().activity.availability, A::Cleared);
+    fs::remove_file(fx.file("activity.json")).unwrap();
+    assert_eq!(fx.facts().activity.availability, A::Cleared);
+    fx.write("activity-clear.json", "invalid");
+    let facts = fx.facts();
     assert_eq!(facts.activity.availability, A::Invalid);
     assert!(!facts.complete());
 }
 
 #[test]
 fn headless_reads_distinguish_invalid_unsupported_and_io_unavailable() {
-    let setup = setup();
-    let dir = setup.binding_dir("claude", SESSION);
-    fs::write(dir.join("lifecycle.json"), "invalid").unwrap();
-    let independent = read(&setup);
-    assert_eq!(
-        independent.binding_health,
-        wezterm_attention::query::BindingHealth::Valid
-    );
-    assert_eq!(
-        independent.reader_confidence,
-        wezterm_attention::query::ReaderConfidence::Confirmed
-    );
-    assert_eq!(
-        independent.lifecycle.availability,
-        LifecycleAvailability::Invalid
+    let fx = claude();
+    fx.write("lifecycle.json", "invalid");
+    let ind = fx.facts();
+    assert_fields(
+        &ind,
+        json!({
+            "binding_health": "valid",
+            "reader_confidence": "confirmed",
+            "lifecycle": {"availability": "invalid"},
+        }),
     );
     assert!(
-        !independent.complete(),
+        !ind.complete(),
         "lifecycle validity is separate from base identity/read confidence"
     );
-    for (content, expected, lifecycle) in [
-        ("invalid", A::Invalid, LifecycleAvailability::Invalid),
-        (
-            r#"{"schema":99}"#,
-            A::Unsupported,
-            LifecycleAvailability::Unsupported,
-        ),
-    ] {
-        fs::write(dir.join("activity.json"), content).unwrap();
-        fs::write(dir.join("lifecycle.json"), content).unwrap();
-        let facts = read(&setup);
-        assert_eq!(facts.activity.availability, expected);
-        assert_eq!(facts.lifecycle.availability, lifecycle);
-        assert!(!facts.complete());
-        assert!(facts.activity.record.is_none());
+    for (content, avail) in [("invalid", "invalid"), (r#"{"schema":99}"#, "unsupported")] {
+        fx.write("activity.json", content);
+        fx.write("lifecycle.json", content);
+        let f = fx.facts();
+        assert_fields(
+            &f,
+            json!({"activity": {"availability": avail, "record": null}, "lifecycle": {"availability": avail}}),
+        );
+        assert!(!f.complete());
     }
     for name in ["activity.json", "lifecycle.json"] {
-        fs::remove_file(dir.join(name)).unwrap();
-        fs::create_dir(dir.join(name)).unwrap();
+        make_dir_blocking_file(&fx.file(name));
     }
-    let facts = read(&setup);
-    assert_eq!(facts.activity.availability, A::Unavailable);
-    assert_eq!(
-        facts.lifecycle.availability,
-        LifecycleAvailability::Unavailable
+    let f = fx.facts();
+    assert_fields(
+        &f,
+        json!({"activity": {"availability": "unavailable"}, "lifecycle": {"availability": "unavailable"}}),
     );
-    assert!(!facts.complete());
+    assert!(!f.complete());
 }
 
 #[test]
 fn inspect_refuses_changed_scope_and_a_mid_read_revision() {
-    let setup = setup();
-    let current = scope(&setup);
+    let fx = claude();
+    let current = fx.scope();
     let wrong =
         PaneScope::new(current.address().clone(), Uuid::new_v4().to_string(), None).unwrap();
-    let facts = read_with(&setup, &wrong, &FileRecords);
-    assert_eq!(facts.scope_relation, ScopeRelation::LaunchChanged);
-    assert!(facts.binding.is_none());
+    assert_fields(
+        &fx.pane_facts(&wrong),
+        json!({"scope_relation": "launch_changed", "binding": null}),
+    );
     struct Rotate {
         pointer: PathBuf,
         done: AtomicBool,
     }
     impl RecordReader for Rotate {
-        fn read(&self, path: &Path, kind: Option<&str>, identity: &RecordIdentity) -> RecordRead {
-            let result = FileRecords.read(path, kind, identity);
+        fn read(&self, path: &Path, kind: Option<&str>, id: &RecordIdentity) -> RecordRead {
+            let result = FileRecords.read(path, kind, id);
             if kind == Some("lifecycle_snapshot") && !self.done.swap(true, Ordering::SeqCst) {
-                let mut value: Value = read_json_file(&self.pointer);
-                value["binding_id"] = json!("d".repeat(64));
-                atomic_replace(&self.pointer, &value).unwrap();
+                patch_json_file(&self.pointer, |v| v["binding_id"] = json!("d".repeat(64)));
             }
             result
         }
@@ -338,14 +326,16 @@ fn inspect_refuses_changed_scope_and_a_mid_read_revision() {
         }
     }
     let reader = Rotate {
-        pointer: setup.launch_dir().join("current-binding.json"),
+        pointer: fx.launch_dir().join("current-binding.json"),
         done: AtomicBool::new(false),
     };
-    let facts = read_with(&setup, &current, &reader);
-    assert_eq!(facts.scope_relation, ScopeRelation::Unavailable);
-    assert!(facts.binding.is_none());
-    assert_eq!(facts.activity.availability, A::Unavailable);
-    assert!(facts.lifecycle.observations.is_empty());
+    assert_fields(
+        &read_with(&fx, &current, &reader),
+        json!({
+            "scope_relation": "unavailable", "binding": null,
+            "activity": {"availability": "unavailable"}, "lifecycle": {"observations": []},
+        }),
+    );
 }
 
 // Children are counted from their set, which is read whole, so a record
@@ -353,19 +343,17 @@ fn inspect_refuses_changed_scope_and_a_mid_read_revision() {
 // way is a read that failed.
 #[test]
 fn inspect_reports_a_review_gone_mid_read_and_counts_children_from_their_set() {
-    let setup = setup();
-    setup.apply_hook(
-        "claude",
+    let fx = claude();
+    fx.hook(
         "PreToolUse",
-        SESSION,
-        json!({"tool_name":"Read","agent_id":"child-a","agent_type":"Explore"}),
+        json!({"tool_name": "Read", "agent_id": "child-a", "agent_type": "Explore"}),
         300,
     );
-    apply_mark_review(&setup.env, "fixture-owner").unwrap();
+    apply_mark_review(&fx.env, "fixture-owner").unwrap();
     struct ListsOneMore;
     impl RecordReader for ListsOneMore {
-        fn read(&self, path: &Path, kind: Option<&str>, identity: &RecordIdentity) -> RecordRead {
-            FileRecords.read(path, kind, identity)
+        fn read(&self, path: &Path, kind: Option<&str>, id: &RecordIdentity) -> RecordRead {
+            FileRecords.read(path, kind, id)
         }
         fn entries(&self, path: &Path) -> wezterm_attention::protocol::Result<Vec<PathBuf>> {
             let mut entries = FileRecords.entries(path)?;
@@ -373,81 +361,71 @@ fn inspect_reports_a_review_gone_mid_read_and_counts_children_from_their_set() {
             Ok(entries)
         }
     }
-    let facts = read_with(&setup, &scope(&setup), &ListsOneMore);
-    assert_eq!(facts.children.availability, A::Present);
-    assert_eq!(facts.children.count, 1);
-    assert!(facts.children.diagnostics.is_empty());
-    assert_eq!(facts.review.availability, A::Unavailable);
+    assert_fields(
+        &read_with(&fx, &fx.scope(), &ListsOneMore),
+        json!({
+            "children": {"availability": "present", "count": 1, "diagnostics": []},
+            "review": {"availability": "unavailable"},
+        }),
+    );
 }
 
 #[test]
 fn inspect_unavailable_probe_and_collection_do_not_report_absence() {
-    let setup = setup();
-    let facts = read_pane_facts_with_ports(
-        &setup.state_root(),
-        &scope(&setup),
+    let fx = claude();
+    let f = read_pane_facts_with_ports(
+        &fx.state_root(),
+        &fx.scope(),
         &FileRecords,
-        &setup.clock,
+        &fx.clock,
         None,
         None,
     )
     .unwrap();
-    assert_eq!(facts.pane_presence, PanePresence::Unavailable);
-    assert!(!facts.complete());
-    fs::create_dir_all(setup.binding_dir("claude", SESSION).join("children.json")).unwrap();
-    let facts = read(&setup);
-    assert_eq!(facts.children.availability, A::Unavailable);
-    assert_eq!(
-        facts.children.coverage,
-        wezterm_attention::query::ChildCoverage::Unavailable
+    assert_fields(&f, json!({"pane_presence": "unavailable"}));
+    assert!(!f.complete());
+    make_dir_blocking_file(&fx.file("children.json"));
+    let f = fx.facts();
+    assert_fields(
+        &f,
+        json!({"children": {"availability": "unavailable", "coverage": "unavailable"}}),
     );
-    assert!(!facts.complete());
+    assert!(!f.complete());
 }
 
 #[test]
 fn inspector_cli_validates_scope_before_io_and_uses_public_shapes() {
-    let setup = setup();
-    let scope = serde_json::to_value(scope(&setup)).unwrap();
-    let fake = setup._scratch.0.join("wezterm");
-    fs::write(
-        &fake,
-        "#!/bin/sh\nprintf '%s\\n' '[{\"pane_id\":\"42\"}]'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let fx = claude();
+    let scope = serde_json::to_value(fx.scope()).unwrap();
+    let fake = fx.write_executable("wezterm", "printf '%s\\n' '[{\"pane_id\":\"42\"}]'");
     let run = |scope: &Value| {
         run_with_json(
-            rust_command(&setup)
+            rust_command(&fx)
                 .env("PATH", fake.parent().unwrap())
                 .args(["inspect", "--scope", "-", "--json"]),
             scope,
         )
     };
     let output = run(&scope);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["schema"], 1);
-    assert_eq!(response["result"]["scope"], scope);
+    assert_output_ok(&output);
+    let res = stdout_json(&output);
+    assert_eq!(res["schema"], 1);
+    assert_eq!(res["result"]["scope"], scope);
     assert_eq!(
-        response["result"]["activity"],
-        json!({"availability":"absent","diagnostics":[]})
+        res["result"]["activity"],
+        json!({"availability": "absent", "diagnostics": []})
     );
-    let mut bad = scope.clone();
-    bad["address"]["pane_id"] = json!("../42");
-    assert_eq!(run(&bad).status.code(), Some(2));
-    bad = scope.clone();
-    bad["address"]["extra"] = json!(true);
-    assert_eq!(run(&bad).status.code(), Some(2));
-    bad = scope;
+    for (key, val) in [("pane_id", json!("../42")), ("extra", json!(true))] {
+        let mut bad = scope.clone();
+        bad["address"][key] = val;
+        assert_eq!(run(&bad).status.code(), Some(2));
+    }
+    let mut bad = scope;
     bad["binding_id"] = json!("d".repeat(64));
     let output = run(&bad);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()["result"]["scope_relation"],
+        stdout_json(&output)["result"]["scope_relation"],
         "binding_changed"
     );
 }
@@ -458,196 +436,171 @@ fn rust_and_installed_lua_share_relation_cases_and_retention_floors() {
     let fixtures = crate::snapshot_fixtures::all();
     let relations: Value =
         serde_json::from_str(include_str!("../../fixtures/lifecycle/relations.json")).unwrap();
-    let snapshots = fixtures["cases"].as_array().unwrap();
-    let snapshot_for = |id: &Value| -> LifecycleSnapshot {
-        let value = crate::snapshot_fixtures::sample(id.as_str().unwrap());
-        serde_json::from_value(value.clone()).unwrap()
+    let assemble = |lead: Option<&LifecycleSnapshot>, ch: Option<&LifecycleSnapshot>, diags| {
+        LifecycleView::assemble(lead, ch, Some(PARITY_NOW), diags)
     };
     let mut cases = Vec::new();
-    for case in snapshots.iter().filter(|case| case["expected"] == "valid") {
-        let snapshot: LifecycleSnapshot = serde_json::from_value(case["value"].clone()).unwrap();
+    let mut add = |mut entry: Value, expected: LifecycleView| {
+        entry["now"] = json!(PARITY_NOW);
+        entry["expected"] = json!(expected);
+        cases.push(entry);
+    };
+    for case in fixtures["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["expected"] == "valid")
+    {
+        let s: LifecycleSnapshot = serde_json::from_value(case["value"].clone()).unwrap();
         // A children's snapshot is read from its own file, never as the lead's.
-        let (file, lead, children) = if snapshot.kind == "child_lifecycle_snapshot" {
-            ("children", None, Some(&snapshot))
+        let (file, lead, ch) = if s.kind == "child_lifecycle_snapshot" {
+            ("children", None, Some(&s))
         } else {
-            ("snapshot", Some(&snapshot), None)
+            ("snapshot", Some(&s), None)
         };
-        let expected =
-            LifecycleView::assemble(lead, children, Some("99999999999999999999"), vec![]);
-        cases.push(
-            json!({"id":case["id"],file:snapshot,"now":"99999999999999999999","expected":expected}),
+        add(
+            json!({"id": case["id"], file: s}),
+            assemble(lead, ch, vec![]),
         );
     }
     for (id, lead, children) in super::child_lifecycle::two_file_cases() {
-        let expected = LifecycleView::assemble(
-            lead.as_ref(),
-            children.as_ref(),
-            Some("99999999999999999999"),
-            vec![],
-        );
-        let mut case = json!({"id":id,"now":"99999999999999999999","expected":expected});
-        if let Some(lead) = lead {
-            case["snapshot"] = json!(lead);
+        let expected = assemble(lead.as_ref(), children.as_ref(), vec![]);
+        let mut entry = json!({"id": id});
+        if let Some(s) = lead {
+            entry["snapshot"] = json!(s);
         }
-        if let Some(children) = children {
-            case["children"] = json!(children);
+        if let Some(s) = children {
+            entry["children"] = json!(s);
         }
-        cases.push(case);
+        add(entry, expected);
     }
     // prompts.json against the newest prompt the pools hold: the later wins,
     // and a record alone still names the latest prompt.
-    let pooled = snapshot_for(&json!("prompt_submitted"));
+    let pooled = sample_snapshot("prompt_submitted");
     let mut unprompted = pooled.clone();
     unprompted.pools = Default::default();
-    for (id, snapshot, latest) in [
+    for (id, s, latest) in [
         ("prompts-record-newer", &pooled, "99999999999999999998"),
         ("prompts-record-older", &pooled, "00000000000000000000"),
         ("prompts-record-alone", &unprompted, "00000000000000000700"),
     ] {
-        let prompts = lead_prompts(snapshot, latest, vec![]);
-        let expected =
-            LifecycleView::assemble(Some(snapshot), None, Some("99999999999999999999"), vec![])
-                .with_prompts(Some(&prompts));
-        cases.push(json!({"id":id,"snapshot":snapshot,"prompts":prompts,"now":"99999999999999999999","expected":expected}));
+        let p = lead_prompts(s, latest, vec![]);
+        let exp = assemble(Some(s), None, vec![]).with_prompts(Some(&p));
+        add(json!({"id": id, "snapshot": s, "prompts": p}), exp);
     }
     // A question's answers come from prompts.json by call id: two answer this
     // call's questions 0 and 1, one answers another call.
-    let mut asked = snapshot_for(&json!("nonblocking-tool_result"));
-    for item in &mut asked.pools.requests.observations {
-        item.correlation = Some(NativeCorrelation {
-            tool_call_id: Some("call_asked".into()),
-            turn_id: Some("turn-a".into()),
-            ..Default::default()
-        });
-    }
-    let answer = |call: &str, index: u64, mono: &str| PromptAnswer {
-        tool_call_id: call.into(),
-        question_index: index,
-        observation_id: Uuid::new_v4().to_string(),
-        observed_mono_ns: mono.into(),
+    let mut asked = sample_snapshot("nonblocking-tool_result");
+    let asked_corr = NativeCorrelation {
+        tool_call_id: Some("call_asked".into()),
+        turn_id: Some("turn-a".into()),
+        ..Default::default()
     };
-    let prompts = lead_prompts(
-        &asked,
-        "00000000000000000900",
-        vec![
-            answer("call_asked", 0, "00000000000000000800"),
-            answer("call_other", 0, "00000000000000000850"),
-            answer("call_asked", 1, "00000000000000000900"),
-        ],
-    );
-    let expected =
-        LifecycleView::assemble(Some(&asked), None, Some("99999999999999999999"), vec![])
-            .with_prompts(Some(&prompts));
+    for item in &mut asked.pools.requests.observations {
+        item.correlation = Some(asked_corr.clone());
+    }
+    let ans = |call: &str, question_index, at| PromptAnswer {
+        tool_call_id: call.into(),
+        question_index,
+        observation_id: Uuid::new_v4().to_string(),
+        observed_mono_ns: ns20(at),
+    };
+    let answers = vec![
+        ans("call_asked", 0, 800),
+        ans("call_other", 0, 850),
+        ans("call_asked", 1, 900),
+    ];
+    let prompts = lead_prompts(&asked, &ns20(900), answers);
+    let exp = assemble(Some(&asked), None, vec![]).with_prompts(Some(&prompts));
     assert_eq!(
-        expected.requests[0]
+        exp.requests[0]
             .answer_observation_ids
             .as_ref()
             .map(Vec::len),
         Some(2)
     );
-    cases.push(json!({"id":"prompts-answers","snapshot":asked,"prompts":prompts,"now":"99999999999999999999","expected":expected}));
+    add(
+        json!({"id": "prompts-answers", "snapshot": asked, "prompts": prompts}),
+        exp,
+    );
     // A prompt record that cannot be used is reported after the lifecycle
     // files' own problems, and only in a facet that shows evidence.
     let problem = wezterm_attention::protocol::Diagnostic::new(
-        wezterm_attention::protocol::DiagnosticCode::RecordInvalid,
+        DiagnosticCode::RecordInvalid,
         "prompt record is invalid",
     );
-    let expected = LifecycleView::assemble(
-        Some(&pooled),
-        None,
-        Some("99999999999999999999"),
-        vec![problem.clone()],
+    let with_ev = assemble(Some(&pooled), None, vec![problem.clone()]);
+    add(
+        json!({"id": "prompts-problem-with-evidence", "snapshot": pooled, "prompts_problem": problem}),
+        with_ev,
     );
-    cases.push(json!({"id":"prompts-problem-with-evidence","snapshot":pooled,"prompts_problem":problem,"now":"99999999999999999999","expected":expected}));
-    cases.push(json!({"id":"prompts-problem-without-evidence","prompts_problem":problem,"now":"99999999999999999999",
-        "expected":LifecycleView::empty(LifecycleAvailability::Absent)}));
+    let absent = LifecycleView::empty(LifecycleAvailability::Absent);
+    add(
+        json!({"id": "prompts-problem-without-evidence", "prompts_problem": problem}),
+        absent,
+    );
     for case in relations["cases"].as_array().unwrap() {
-        let mut snapshot = snapshot_for(&case["request"]);
-        let result_snapshot = snapshot_for(&case["result"]);
-        let mut pre = snapshot.pools.requests.observations.remove(0);
-        let mut post = result_snapshot.pools.requests.observations[0].clone();
+        let mut s = sample_snapshot(case["request"].as_str().unwrap());
+        let mut pre = s.pools.requests.observations.remove(0);
+        let res_snap = sample_snapshot(case["result"].as_str().unwrap());
+        let mut post = res_snap.pools.requests.observations[0].clone();
         pre.observation_id = Uuid::new_v4().to_string();
         post.observation_id = Uuid::new_v4().to_string();
-        pre.observed_mono_ns = "00000000000000000500".into();
-        post.observed_mono_ns = "00000000000000000600".into();
-        let elicitation = case["request"] == "elicitation_requested";
-        let correlation = if elicitation {
-            NativeCorrelation {
-                elicitation_id: Some("native-q".into()),
-                mcp_server_name: Some("server-a".into()),
-                ..Default::default()
-            }
+        pre.observed_mono_ns = ns20(500);
+        post.observed_mono_ns = ns20(600);
+        let mut corr = NativeCorrelation::default();
+        if case["request"] == "elicitation_requested" {
+            corr.elicitation_id = Some("native-q".into());
+            corr.mcp_server_name = Some("server-a".into());
         } else {
-            NativeCorrelation {
-                tool_call_id: Some("native-q".into()),
-                ..Default::default()
-            }
-        };
-        pre.correlation = Some(correlation.clone());
-        post.correlation = Some(correlation);
+            corr.tool_call_id = Some("native-q".into());
+        }
+        pre.correlation = Some(corr.clone());
+        post.correlation = Some(corr);
         match case["variant"].as_str().unwrap() {
-            "reversed" => post.observed_mono_ns = "00000000000000000400".into(),
-            "idless" => {
-                pre.correlation = None;
-                post.correlation = None;
-            }
+            "reversed" => post.observed_mono_ns = ns20(400),
+            "idless" => (pre.correlation, post.correlation) = (None, None),
             "turn" => post.correlation.as_mut().unwrap().turn_id = Some("another-turn".into()),
             "actor" => {
                 post.actor = Actor::Child {
                     agent_id: "child".into(),
-                    agent_key: wezterm_attention::protocol::sha256_hex(b"child"),
+                    agent_key: key_hex("child"),
                 }
             }
             "mcp" => post.correlation.as_mut().unwrap().mcp_server_name = Some("server-b".into()),
             _ => {}
         }
-        snapshot.pools = Default::default();
-        let mut siblings = snapshot.clone();
+        s.pools = Default::default();
+        let mut siblings = s.clone();
         siblings.kind = "child_lifecycle_snapshot".into();
-        snapshot.reduce(pre, None).unwrap();
+        s.reduce(pre, None).unwrap();
         // A child's observation is read from the children's file.
-        let children = if post.actor == Actor::Lead {
-            snapshot.reduce(post, None).unwrap();
+        let ch = if post.actor == Actor::Lead {
+            s.reduce(post, None).unwrap();
             None
         } else {
             siblings.reduce(post, None).unwrap();
             Some(siblings)
         };
-        snapshot.pools.requests.retention_floor_mono_ns = Some("00000000000000000001".into());
-        snapshot.pools.general.retention_floor_mono_ns = Some("00000000000000000002".into());
-        let view = LifecycleView::assemble(
-            Some(&snapshot),
-            children.as_ref(),
-            Some("99999999999999999999"),
-            vec![],
-        );
-        assert_eq!(
-            view.retention_floors.keys().collect::<Vec<_>>(),
-            ["lead_general", "lead_requests"]
-        );
+        s.pools.requests.retention_floor_mono_ns = Some(ns20(1));
+        s.pools.general.retention_floor_mono_ns = Some(ns20(2));
+        let view = assemble(Some(&s), ch.as_ref(), vec![]);
+        let floors: Vec<_> = view.retention_floors.keys().collect();
+        assert_eq!(floors, ["lead_general", "lead_requests"]);
         assert_eq!(view.requests.len() as u64, case["groups"].as_u64().unwrap());
-        assert_eq!(
-            view.requests
-                .iter()
-                .map(|r| r.relations.len())
-                .sum::<usize>() as u64,
-            case["relations"].as_u64().unwrap()
-        );
-        let mut parity = json!({"id":case["id"],"snapshot":snapshot,"now":"99999999999999999999","expected":view});
-        if let Some(children) = children {
-            parity["children"] = json!(children);
+        let rels: usize = view.requests.iter().map(|r| r.relations.len()).sum();
+        assert_eq!(rels as u64, case["relations"].as_u64().unwrap());
+        let mut entry = json!({"id": case["id"], "snapshot": s});
+        if let Some(c) = ch {
+            entry["children"] = json!(c);
         }
-        cases.push(parity);
+        add(entry, view);
     }
-    let input = setup._scratch.0.join("parity.json");
-    fs::write(&input, serde_json::to_vec(&cases).unwrap()).unwrap();
-    let result = setup._scratch.0.join("parity-result");
-    let wezterm = executables::resolve("wezterm");
-    check_wezterm_smoke(
-        wezterm_smoke(&wezterm, &result)
-            .env("PATH", "/usr/bin:/bin")
-            .env("WEZTERM_ATTENTION_FACTS_PARITY", &input),
-        &result,
+    run_parity_smoke(
+        &setup,
+        "parity",
+        "WEZTERM_ATTENTION_FACTS_PARITY",
+        &Value::Array(cases),
     );
 }
 
@@ -661,11 +614,11 @@ fn inspect_and_installed_lua_count_every_shared_child_row_alike() {
         serde_json::from_str(include_str!("../../fixtures/v2/protocol-cases.json")).unwrap();
     let samples = &fixture["record_samples"];
     let patched = |sample: &str, patch: &Value| {
-        let mut value = samples[sample].clone();
-        for (field, replacement) in patch.as_object().unwrap() {
-            value[field] = replacement.clone();
-        }
-        value
+        let mut v = samples[sample].clone();
+        v.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        v
     };
     let mut answers = serde_json::Map::new();
     for case in fixture["children_coverage_cases"].as_array().unwrap() {
@@ -674,76 +627,61 @@ fn inspect_and_installed_lua_count_every_shared_child_row_alike() {
         }
         let id = case["id"].as_str().unwrap();
         let row_binding = patched("binding", &case["binding"]);
-        let provider = row_binding["provider"].as_str().unwrap();
-        let setup = Setup::started(provider, "children");
-        let directory = setup.binding_dir(provider, "children");
-        let written: Value = read_json_file(directory.join("binding.json"));
-        let mut binding = written.clone();
-        for field in ["event_id", "observed_mono_ns"] {
-            binding[field] = row_binding[field].clone();
-        }
-        atomic_replace(&directory.join("binding.json"), &binding).unwrap();
-        // The row's records, moved to the binding this setup wrote.
-        let placed = |mut record: Value| {
-            for field in ["address", "launch_id", "binding_id"] {
-                record[field] = written[field].clone();
+        let fx = Fixture::started(row_binding["provider"].as_str().unwrap(), "children");
+        let written = fx.json("binding.json");
+        patch_json_file(&fx.file("binding.json"), |b| {
+            for k in ["event_id", "observed_mono_ns"] {
+                b[k] = row_binding[k].clone();
             }
-            record
-        };
+        });
         for (field, sample, filename) in [
             ("end", "binding_end", "end.json"),
             ("children", "child_presence_set", "children.json"),
         ] {
-            let path = directory.join(filename);
+            let path = fx.file(filename);
             match case[field].as_str() {
                 Some("absent") => {}
                 // A directory in place of the record makes the read fail.
                 Some("unavailable") => fs::create_dir_all(path).unwrap(),
                 // Some rows contain records a valid writer would refuse.
-                _ => {
-                    let record = placed(patched(sample, &case[field]));
-                    fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+                Some(_) | None => {
+                    let mut rec = patched(sample, &case[field]);
+                    for k in ["address", "launch_id", "binding_id"] {
+                        rec[k] = written[k].clone();
+                    }
+                    write_json_bytes(&path, &rec);
                 }
             }
         }
-        let scope = setup.binding_scope(provider, "children");
-        let facts = read_with(&setup, &scope, &FileRecords);
-        let children = serde_json::to_value(&facts.children).unwrap();
+        let facts = fx.facts();
+        let cov = serde_json::to_value(&facts.children).unwrap()["coverage"].clone();
         let count = facts.children.count;
         let renders = if count > 0 {
             format!("+{count}")
         } else if matches!(
-            children["coverage"].as_str(),
+            cov.as_str(),
             Some("invalid" | "unsupported" | "unavailable")
         ) {
             "+?".to_owned()
         } else {
             String::new()
         };
-        let answer = json!({
-            "count": count,
-            "waiting": facts.children.waiting,
-            "coverage": children["coverage"],
-        });
+        let answer = json!({"count": count, "waiting": facts.children.waiting, "coverage": cov});
         let mut shown = answer.clone();
         shown["renders"] = json!(renders);
         assert_eq!(shown, case["expected"], "{id}");
         answers.insert(id.to_owned(), answer);
     }
     assert!(!answers.is_empty());
-    let setup = Setup::new();
-    let input = setup._scratch.0.join("children-parity.json");
-    fs::write(&input, serde_json::to_vec(&answers).unwrap()).unwrap();
-    let result = setup._scratch.0.join("children-parity-result");
-    let wezterm = executables::resolve("wezterm");
-    let result = check_wezterm_smoke(
-        wezterm_smoke(&wezterm, &result)
-            .env("PATH", "/usr/bin:/bin")
-            .env("WEZTERM_ATTENTION_CHILDREN_PARITY", &input),
-        &result,
+    let len = answers.len();
+    let result = run_parity_smoke(
+        &Setup::new(),
+        "children-parity",
+        "WEZTERM_ATTENTION_CHILDREN_PARITY",
+        &Value::Object(answers),
     );
     assert!(
-        result.contains(&format!("({} compared with Rust)", answers.len())),
+        result.contains(&format!("({len} compared with Rust)")),
         "{result}"
     );
 }
@@ -764,7 +702,7 @@ fn lead_prompts(
         latest: Some(PromptReference {
             observation_id: Uuid::new_v4().to_string(),
             observed_mono_ns: latest.into(),
-            written_at_unix_ns: "00000000000000000001".into(),
+            written_at_unix_ns: ns20(1),
             turn_id: None,
         }),
         last_execution_num: None,

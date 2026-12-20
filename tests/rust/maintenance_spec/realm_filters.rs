@@ -23,14 +23,7 @@ pub(super) fn bind_on_another_socket(
         "WEZTERM_ATTENTION_LAUNCH_ID".to_owned(),
         "00000000-0000-4000-8000-000000000703".to_owned(),
     );
-    wezterm_attention::claim_launch(&env, &setup.ports()).expect("claim on the second socket");
-    let payload = json!({
-        "session_id":session,"transcript_path":"/tmp/s.jsonl","cwd":"/tmp/project",
-        "hook_event_name":"SessionStart","source":"startup"
-    });
-    let event = parse_provider_event("claude", "SessionStart", &payload, &BTreeMap::new());
-    apply_provider_event(&event, &env, "00000000000000000210", &setup.ports())
-        .expect("bind on the second socket");
+    setup.claim_and_bind_in(&env, session, "startup", 210);
     let canonical = fs::canonicalize(&socket).expect("canonical socket");
     (listener, canonical.to_string_lossy().into_owned())
 }
@@ -57,23 +50,12 @@ fn logging_wezterm(setup: &Setup, delay: &str) -> (PathBuf, PathBuf) {
             .status()
             .is_ok_and(|status| status.success());
         if !ran {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(10));
         }
         ran
     });
     assert!(runs, "the fake wezterm never became runnable");
     (directory, log)
-}
-
-fn run_bindings(setup: &Setup, path: &Path, args: &[&str]) -> Value {
-    let output = setup
-        .command()
-        .env("PATH", path)
-        .arg("bindings")
-        .args(args)
-        .output()
-        .expect("run bindings");
-    serde_json::from_slice(&output.stdout).expect("bindings JSON")
 }
 
 #[test]
@@ -82,10 +64,9 @@ fn a_realm_filter_never_asks_another_realms_socket() {
     let (_second, second_socket) = bind_on_another_socket(&setup, "second.sock", "session-b");
     let address = setup.address();
     let (bin, log) = logging_wezterm(&setup, "0");
-    let response = run_bindings(
-        &setup,
+    let (_, response, _) = setup.cli_with_path(
         &bin,
-        &["--realm", &address.realm_id, "--all", "--json"],
+        &["bindings", "--realm", &address.realm_id, "--all", "--json"],
     );
     assert_eq!(response["result"]["returned"], 1, "{response}");
     let asked = fs::read_to_string(&log).expect("asked log");
@@ -97,7 +78,10 @@ fn a_realm_filter_never_asks_another_realms_socket() {
 
     // A provider filter that no row matches asks no socket at all.
     fs::remove_file(&log).expect("reset log");
-    let response = run_bindings(&setup, &bin, &["--provider", "codex", "--all", "--json"]);
+    let (_, response, _) = setup.cli_with_path(
+        &bin,
+        &["bindings", "--provider", "codex", "--all", "--json"],
+    );
     assert_eq!(response["result"]["returned"], 0, "{response}");
     assert!(!log.exists(), "a socket was asked for no row");
 }
@@ -108,14 +92,14 @@ fn slow_sockets_are_asked_together() {
     let (_second, _) = bind_on_another_socket(&setup, "second.sock", "session-b");
     let (bin, log) = logging_wezterm(&setup, "2");
     let started = Instant::now();
-    let response = run_bindings(&setup, &bin, &["--all", "--json"]);
+    let (_, response, _) = setup.cli_with_path(&bin, &["bindings", "--all", "--json"]);
     let elapsed = started.elapsed();
     assert_eq!(response["result"]["returned"], 2, "{response}");
     assert_eq!(fs::read_to_string(&log).expect("log").lines().count(), 2);
     // One after the other they take at least 4 s. Together they take one
     // listing's 2 s plus process start-up, which a loaded machine stretches.
     assert!(
-        elapsed < std::time::Duration::from_millis(3_800),
+        elapsed < Duration::from_millis(3_800),
         "two 2 s sockets took {elapsed:?}"
     );
 }
@@ -128,10 +112,9 @@ fn a_realm_filter_still_reports_a_conflict_with_another_realm() {
     let (_second, _) = bind_on_another_socket(&setup, "second.sock", "session-a");
     let address = setup.address();
     let (bin, _) = logging_wezterm(&setup, "0");
-    let response = run_bindings(
-        &setup,
+    let (_, response, _) = setup.cli_with_path(
         &bin,
-        &["--realm", &address.realm_id, "--all", "--json"],
+        &["bindings", "--realm", &address.realm_id, "--all", "--json"],
     );
     let rows = response["result"]["rows"].as_array().expect("rows");
     assert_eq!(rows.len(), 1, "{response}");

@@ -3,23 +3,6 @@
 
 use super::{binding_retention::old_history, *};
 
-/// Lists no panes, and on its second call records a hook's end for the
-/// binding, as a SessionEnd landing while sweep decides would.
-struct EndingPanes {
-    end_path: PathBuf,
-    end: Value,
-    calls: AtomicU8,
-}
-
-impl PaneLister for EndingPanes {
-    fn list(&self, _socket_path: &str) -> wezterm_attention::protocol::Result<Vec<PaneRow>> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
-            atomic_replace(&self.end_path, &self.end).expect("hook end");
-        }
-        Ok(Vec::new())
-    }
-}
-
 /// Sweep ends a binding only if no newer end has been recorded; it never
 /// overwrites a hook's own end with its absence verdict.
 #[test]
@@ -27,26 +10,29 @@ fn sweep_never_overwrites_a_newer_end() {
     let setup = Setup::bound();
     let binding_dir = setup.binding_dir();
     setup.pane_is_absent();
-    setup.clock.set_monotonic(1_000);
-    setup.run_sweep(true);
-    let observation = 1_000 + ABSENCE_INTERVAL_NS as u64;
+    setup.sweep_at(1_000, true);
+    let observation = 1_000 + ABSENCE_INTERVAL;
     setup.clock.set_monotonic(observation);
-    let binding = read_json(&binding_dir.join("binding.json"));
-    let end = json!({
-        "kind":"binding_end","schema":3,"address":binding["address"],
-        "launch_id":binding["launch_id"],"binding_id":binding["binding_id"],
-        "reason":"session_end","event_id":Uuid::new_v4().to_string(),
-        "observed_mono_ns":format!("{:020}", observation + 5),
-        "written_at_unix_ns":"00000000001000000000"
+    let launch = setup.launch_id();
+    let end = binding_record(
+        "binding_end",
+        &setup.address(),
+        launch,
+        &binding_id("claude", "session-a", launch),
+        json!({
+            "reason": "session_end", "event_id": Uuid::new_v4().to_string(),
+            "observed_mono_ns": mono(observation + 5), "written_at_unix_ns": mono(1_000_000_000)
+        }),
+    );
+    let end_path = binding_dir.join("end.json");
+    let panes = StubPanes::new(|call, _| {
+        if call == 1 {
+            atomic_replace(&end_path, &end).expect("hook end");
+        }
+        Ok(Vec::new())
     });
-    let panes = EndingPanes {
-        end_path: binding_dir.join("end.json"),
-        end: end.clone(),
-        calls: AtomicU8::new(0),
-    };
     setup.sweep_with(true, &panes, Some(&setup.processes));
-    let stored = read_json(&binding_dir.join("end.json"));
-    assert_eq!(stored, end, "the hook's end survives");
+    assert_eq!(read_json(&end_path), end, "the hook's end survives");
 }
 
 /// A symlink inside a binding keeps it, even one named like a record and
@@ -58,7 +44,7 @@ fn retention_keeps_a_binding_holding_a_symlink() {
     let outside = setup._scratch.0.join("outside-end.json");
     fs::rename(old_dir.join("end.json"), &outside).expect("move end outside");
     symlink(&outside, old_dir.join("end.json")).expect("link end");
-    setup.run_sweep(true);
+    setup.run_sweep_apply();
     assert!(old_dir.exists());
 }
 
@@ -71,37 +57,13 @@ fn retention_keeps_a_binding_holding_another_bindings_record() {
     let mut foreign = read_json(&old_dir.join("end.json"));
     foreign["kind"] = json!("activity_clear");
     foreign["binding_id"] = json!("d".repeat(64));
-    foreign.as_object_mut().expect("object").remove("reason");
-    foreign
-        .as_object_mut()
-        .expect("object")
-        .remove("written_at_unix_ns");
-    fs::write(
-        old_dir.join("activity-clear.json"),
-        serde_json::to_vec(&foreign).expect("JSON"),
-    )
-    .expect("foreign record");
-    let (_, diagnostics) = setup.run_sweep(true);
+    let obj = foreign.as_object_mut().expect("object");
+    obj.remove("reason");
+    obj.remove("written_at_unix_ns");
+    write_json(&old_dir.join("activity-clear.json"), &foreign);
+    let (_, diagnostics) = setup.run_sweep_apply();
     assert!(old_dir.exists());
     assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
-}
-
-/// Lists no panes, and on its first call starts a new launch in the pane, as
-/// an agent started while sweep decides would.
-struct RelaunchingPanes {
-    claim_path: PathBuf,
-    calls: AtomicU8,
-}
-
-impl PaneLister for RelaunchingPanes {
-    fn list(&self, _socket_path: &str) -> wezterm_attention::protocol::Result<Vec<PaneRow>> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            let mut claim = read_json(&self.claim_path);
-            claim["launch_id"] = json!("00000000-0000-4000-8000-000000000799");
-            atomic_replace(&self.claim_path, &claim).expect("new launch");
-        }
-        Ok(Vec::new())
-    }
 }
 
 /// A pane claimed again while sweep probed it is not the pane sweep decided
@@ -112,29 +74,39 @@ fn pane_retention_keeps_a_pane_claimed_again_during_the_decision() {
     setup.end_long_ago();
     setup.pane_is_absent();
     let pane = setup.pane_dir();
-    setup.clock.set_monotonic(1_000);
-    setup.run_sweep(true);
+    setup.sweep_at(1_000, true);
     assert!(pane.join("absence-probe.json").exists());
-    setup
-        .clock
-        .set_monotonic(1_000 + ABSENCE_INTERVAL_NS as u64);
-    let panes = RelaunchingPanes {
-        claim_path: pane.join("claim.json"),
-        calls: AtomicU8::new(0),
-    };
+    setup.clock.set_monotonic(1_000 + ABSENCE_INTERVAL);
+    let claim_path = pane.join("claim.json");
+    let panes = StubPanes::new(|call, _| {
+        if call == 0 {
+            patch_json_atomic(&claim_path, |claim| {
+                claim["launch_id"] = json!("00000000-0000-4000-8000-000000000799");
+            });
+        }
+        Ok(Vec::new())
+    });
     let (result, diagnostics) = setup.sweep_with(true, &panes, Some(&setup.processes));
-    assert!(pane.join("claim.json").exists(), "{:?}", result.details);
+    assert!(claim_path.exists(), "{:?}", result.details);
     assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
 }
 
-/// Moves the state root's `v2/` outside it and leaves a symlink in its place.
-/// Returns where the records now are.
-fn move_v2_outside(setup: &Setup) -> PathBuf {
-    let root = setup.root();
+#[track_caller]
+fn assert_probe_kept_across_symlink(setup: &Setup, kind: &str) {
+    let probe = setup.pane_dir().join("absence-probe.json");
+    assert!(probe.exists());
+    let relative = probe
+        .strip_prefix(setup.root().join("v2"))
+        .unwrap()
+        .to_path_buf();
     let outside = setup._scratch.0.join("outside-v2");
-    fs::rename(root.join("v2"), &outside).expect("move v2 outside");
-    symlink(&outside, root.join("v2")).expect("link v2");
-    outside
+    fs::rename(setup.root().join("v2"), &outside).expect("move v2 outside");
+    symlink(&outside, setup.root().join("v2")).expect("link v2");
+    setup.set_pane_ids(&["42"]);
+    let (result, diagnostics) = setup.run_sweep_apply();
+    assert!(outside.join(&relative).exists(), "{diagnostics:?}");
+    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
+    assert_sweep_actions(&result.details, kind, &["keep"]);
 }
 
 /// The absence probe a present pane clears is removed only inside the root.
@@ -142,23 +114,8 @@ fn move_v2_outside(setup: &Setup) -> PathBuf {
 fn an_absence_probe_is_never_cleared_through_a_symlinked_state_directory() {
     let setup = Setup::bound();
     setup.pane_is_absent();
-    setup.clock.set_monotonic(1_000);
-    setup.run_sweep(true);
-    let probe = setup.pane_dir().join("absence-probe.json");
-    assert!(probe.exists());
-    let relative = probe
-        .strip_prefix(setup.root().join("v2"))
-        .expect("probe below v2")
-        .to_path_buf();
-    let outside = move_v2_outside(&setup);
-    setup.panes.set(vec![pane_row("42", "/dev/ttys888")]);
-    let (result, diagnostics) = setup.run_sweep(true);
-    assert!(outside.join(&relative).exists(), "{diagnostics:?}");
-    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
-    assert_eq!(
-        super::pane_retention::actions(&result.details, "absence"),
-        [&json!("keep")]
-    );
+    setup.sweep_at(1_000, true);
+    assert_probe_kept_across_symlink(&setup, "absence");
 }
 
 /// Pane retention clears a retention probe the same way, and reports it the
@@ -168,24 +125,6 @@ fn a_retention_probe_is_never_cleared_through_a_symlinked_state_directory() {
     let setup = Setup::bound();
     setup.end_long_ago();
     setup.pane_is_absent();
-    setup.clock.set_monotonic(1_000);
-    let (first, _) = setup.run_sweep(true);
-    assert_eq!(
-        super::pane_retention::actions(&first.details, "pane_retention"),
-        [&json!("first_absence")]
-    );
-    let probe = setup.pane_dir().join("absence-probe.json");
-    let relative = probe
-        .strip_prefix(setup.root().join("v2"))
-        .expect("probe below v2")
-        .to_path_buf();
-    let outside = move_v2_outside(&setup);
-    setup.panes.set(vec![pane_row("42", "/dev/ttys888")]);
-    let (result, diagnostics) = setup.run_sweep(true);
-    assert!(outside.join(&relative).exists(), "{diagnostics:?}");
-    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
-    assert_eq!(
-        super::pane_retention::actions(&result.details, "pane_retention"),
-        [&json!("keep")]
-    );
+    setup.assert_sweep_at(1_000, true, "pane_retention", &["first_absence"]);
+    assert_probe_kept_across_symlink(&setup, "pane_retention");
 }

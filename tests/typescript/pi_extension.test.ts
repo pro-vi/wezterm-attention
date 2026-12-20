@@ -151,16 +151,16 @@ function parseRecord(text: string): Record<string, unknown> {
 	return parsed;
 }
 
-// A checkout whose bin/attention logs each call's arguments and the payload it
-// was given, one line each, to the returned log.
-function fakeWriter(prefix: string): string {
+// A checkout whose bin/attention runs `script` (default: logs each call's
+// arguments and payload, one line each, to the returned log).
+function fakeWriter(
+	prefix: string,
+	script = '#!/bin/sh\nIFS= read -r payload || :\nprintf "%s\\n%s\\n" "$*" "$payload" >> "$WEZTERM_ATTENTION_TEST_LOG"\n',
+): string {
 	const root = tempDir(prefix);
 	const log = join(root, "calls.log");
 	mkdirSync(join(root, "bin"));
-	writeFileSync(
-		join(root, "bin", "attention"),
-		'#!/bin/sh\nIFS= read -r payload || :\nprintf "%s\\n%s\\n" "$*" "$payload" >> "$WEZTERM_ATTENTION_TEST_LOG"\n',
-	);
+	writeFileSync(join(root, "bin", "attention"), script);
 	chmodSync(join(root, "bin", "attention"), 0o755);
 	process.env.WEZTERM_ATTENTION_ROOT = root;
 	process.env.WEZTERM_ATTENTION_TEST_LOG = log;
@@ -227,17 +227,7 @@ test("registration: the extension registers no commands", () => {
 });
 
 test("v2 dispatch: Pi lifecycle and bus requests use the serialized attention process queue", async () => {
-	const root = tempDir("wez-v2-dispatch-");
-	const bin = join(root, "bin");
-	const log = join(root, "calls.log");
-	mkdirSync(bin);
-	writeFileSync(
-		join(bin, "attention"),
-		'#!/bin/sh\nprintf "%s\\n" "$*" >> "$WEZTERM_ATTENTION_TEST_LOG"\nIFS= read -r payload\nprintf "%s\\n" "$payload" >> "$WEZTERM_ATTENTION_TEST_LOG"\n',
-	);
-	chmodSync(join(bin, "attention"), 0o755);
-	process.env.WEZTERM_ATTENTION_ROOT = root;
-	process.env.WEZTERM_ATTENTION_TEST_LOG = log;
+	const log = fakeWriter("wez-v2-dispatch-");
 	const h = loadExt();
 
 	await h.lifecycle["session_start"]!();
@@ -249,10 +239,8 @@ test("v2 dispatch: Pi lifecycle and bus requests use the serialized attention pr
 	await h.emit("clear");
 	await h.lifecycle["session_shutdown"]!();
 
-	const lines = readFileSync(log, "utf8").trim().split("\n");
-	const commands = lines.filter((_, index) => index % 2 === 0);
-	const payloads = lines.filter((_, index) => index % 2 === 1).map(parseRecord);
-	expect(commands).toEqual([
+	const calls = loggedCalls(log);
+	expect(calls.map((c) => c.command)).toEqual([
 		"hooks event pi session_start",
 		"hooks event pi agent_start",
 		"hooks event pi tool_execution_start",
@@ -262,6 +250,7 @@ test("v2 dispatch: Pi lifecycle and bus requests use the serialized attention pr
 		"hooks event pi bus",
 		"hooks event pi session_shutdown",
 	]);
+	const payloads = calls.map((c) => c.payload);
 	expect(payloads.every((payload) => payload.session_id === "pi-test-session")).toBe(true);
 	expect(payloads[0]?.start_source).toBe("startup");
 	expect(payloads[4]?.state).toBe("notify");
@@ -272,17 +261,10 @@ test("v2 dispatch: Pi lifecycle and bus requests use the serialized attention pr
 });
 
 test("v2 dispatch: the writer is told Pi's own pid as its host, whatever Pi inherited", async () => {
-	const root = tempDir("wez-v2-host-");
-	const bin = join(root, "bin");
-	const log = join(root, "calls.log");
-	mkdirSync(bin);
-	writeFileSync(
-		join(bin, "attention"),
+	const log = fakeWriter(
+		"wez-v2-host-",
 		'#!/bin/sh\nprintf "%s %s\\n" "${WEZTERM_ATTENTION_HOST_PID-unset}" "${WEZTERM_ATTENTION_LAUNCH_ID-unset}" >> "$WEZTERM_ATTENTION_TEST_LOG"\ncat > /dev/null\n',
 	);
-	chmodSync(join(bin, "attention"), 0o755);
-	process.env.WEZTERM_ATTENTION_ROOT = root;
-	process.env.WEZTERM_ATTENTION_TEST_LOG = log;
 	// A value Pi inherited names whoever started Pi, not Pi.
 	process.env.WEZTERM_ATTENTION_HOST_PID = "1";
 	const h = loadExt();
@@ -299,26 +281,16 @@ test("v2 dispatch: the writer is told Pi's own pid as its host, whatever Pi inhe
 });
 
 test("v2 dispatch: Pi reload drains queued writes without sending an end event or warning", async () => {
-	const root = tempDir("wez-v2-reload-");
-	const bin = join(root, "bin");
-	const log = join(root, "calls.log");
-	mkdirSync(bin);
-	writeFileSync(
-		join(bin, "attention"),
+	const log = fakeWriter(
+		"wez-v2-reload-",
 		'#!/bin/sh\nprintf "%s\\n" "$*" >> "$WEZTERM_ATTENTION_TEST_LOG"\nIFS= read -r payload\nprintf "%s\\n" "$payload" >> "$WEZTERM_ATTENTION_TEST_LOG"\ncase "$*" in *session_shutdown*) printf "%s\\n" "attention: record_invalid: stand-in refusal" >&2;; esac\n',
 	);
-	chmodSync(join(bin, "attention"), 0o755);
-	process.env.WEZTERM_ATTENTION_ROOT = root;
-	process.env.WEZTERM_ATTENTION_TEST_LOG = log;
 	const h = loadExt();
 
 	await h.lifecycle["session_start"]!();
 	await h.lifecycle["session_shutdown"]!({ type: "session_shutdown", reason: "reload" }, testContext);
 
-	const lines = readFileSync(log, "utf8").trim().split("\n");
-	expect(lines.filter((_, index) => index % 2 === 0)).toEqual([
-		"hooks event pi session_start",
-	]);
+	expect(loggedCalls(log).map((c) => c.command)).toEqual(["hooks event pi session_start"]);
 	expect(notifications).toEqual([]);
 });
 
@@ -352,19 +324,14 @@ test("writer: outside a WezTerm pane an unset checkout root records nothing and 
 // The writer cannot name a pane without WEZTERM_PANE, so a root exported
 // outside WezTerm changes nothing.
 test("writer: outside a WezTerm pane a set checkout root is not run and says nothing", async () => {
-	const root = tempDir("wez-root-outside-pane-");
-	const ran = join(root, "ran");
-	mkdirSync(join(root, "bin"));
-	writeFileSync(join(root, "bin", "attention"), `#!/bin/sh\nIFS= read -r payload || :\n: > '${ran}'\nexit 0\n`);
-	chmodSync(join(root, "bin", "attention"), 0o755);
-	process.env.WEZTERM_ATTENTION_ROOT = root;
+	const log = fakeWriter("wez-root-outside-pane-");
 	delete process.env.WEZTERM_PANE;
 	const { lifecycle, emit } = loadExt();
 	await lifecycle["session_start"]!();
 	await lifecycle["agent_start"]!();
 	await emit("notify");
 	await lifecycle["session_shutdown"]!();
-	expect(existsSync(ran)).toBe(false);
+	expect(existsSync(log)).toBe(false);
 	expect(notifications).toEqual([]);
 });
 
@@ -380,11 +347,7 @@ test("writer: a configured checkout without a writer logs once", async () => {
 });
 
 test("writer: an invoked writer exit logs once", async () => {
-	const root = tempDir("wez-root-exit-");
-	mkdirSync(join(root, "bin"));
-	writeFileSync(join(root, "bin", "attention"), "#!/bin/sh\nIFS= read -r payload || :\nexit 3\n");
-	chmodSync(join(root, "bin", "attention"), 0o755);
-	process.env.WEZTERM_ATTENTION_ROOT = root;
+	fakeWriter("wez-root-exit-", "#!/bin/sh\nIFS= read -r payload || :\nexit 3\n");
 	const { lifecycle } = loadExt();
 	await lifecycle["session_start"]!();
 	await lifecycle["agent_start"]!();
@@ -394,14 +357,10 @@ test("writer: an invoked writer exit logs once", async () => {
 });
 
 test("writer: the writer's first diagnostic line is reported without control characters", async () => {
-	const root = tempDir("wez-root-line-");
-	mkdirSync(join(root, "bin"));
-	writeFileSync(
-		join(root, "bin", "attention"),
+	fakeWriter(
+		"wez-root-line-",
 		`#!/bin/sh\nIFS= read -r payload || :\nprintf 'attention: claim_stale: \\033]0;title\\007%s\\r\\nhelp: attention doctor\\n' '${"x".repeat(300)}' >&2\nexit 1\n`,
 	);
-	chmodSync(join(root, "bin", "attention"), 0o755);
-	process.env.WEZTERM_ATTENTION_ROOT = root;
 	const { lifecycle } = loadExt();
 	await lifecycle["session_start"]!();
 	await lifecycle["session_shutdown"]!();
@@ -414,14 +373,10 @@ test("writer: the writer's first diagnostic line is reported without control cha
 });
 
 test("writer: an exit-zero hook diagnostic is reported and never treated as success", async () => {
-	const root = tempDir("wez-root-diagnostic-");
-	mkdirSync(join(root, "bin"));
-	writeFileSync(
-		join(root, "bin", "attention"),
+	fakeWriter(
+		"wez-root-diagnostic-",
 		"#!/bin/sh\nIFS= read -r payload || :\nprintf '%s\\n' 'attention: identity_unpublished: test rejection' >&2\nexit 0\n",
 	);
-	chmodSync(join(root, "bin", "attention"), 0o755);
-	process.env.WEZTERM_ATTENTION_ROOT = root;
 	const { lifecycle } = loadExt();
 	await lifecycle["session_start"]!();
 	await lifecycle["agent_start"]!();
@@ -541,14 +496,8 @@ test("session_shutdown drains in-flight writes before returning", async () => {
 test("env: a configured writer is never started with a root that is not UTF-8", async () => {
 	// The child is given the decoded text, U+FFFD encoded as valid UTF-8, so the
 	// writer would take it as a root that no reader resolves.
-	const root = tempDir("wez-utf8-writer-");
-	const log = join(root, "calls.log");
+	const log = fakeWriter("wez-utf8-writer-");
 	const scratch = tempDir("wez-utf8-writer-root-");
-	mkdirSync(join(root, "bin"));
-	writeFileSync(join(root, "bin", "attention"), '#!/bin/sh\nIFS= read -r payload || :\nprintf "%s\\n" "$*" >> "$WEZTERM_ATTENTION_TEST_LOG"\n');
-	chmodSync(join(root, "bin", "attention"), 0o755);
-	process.env.WEZTERM_ATTENTION_ROOT = root;
-	process.env.WEZTERM_ATTENTION_TEST_LOG = log;
 	process.env.WEZTERM_PANE = "42";
 	const broken = join(scratch, "x�y");
 	const cases: Array<{ dir?: string; stateHome?: string; refused?: string }> = [
@@ -574,7 +523,7 @@ test("env: a configured writer is never started with a root that is not UTF-8", 
 			expect(await reportedNotifications(1)).toHaveLength(1);
 			expect(notifications[0]?.message).toBe(`wezterm-attention: ${refused} is not UTF-8`);
 		} else {
-			expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+			expect(loggedCalls(log).map((c) => c.command)).toEqual([
 				"hooks event pi session_start",
 				"hooks event pi session_shutdown",
 			]);

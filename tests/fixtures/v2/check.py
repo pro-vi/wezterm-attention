@@ -24,6 +24,8 @@ UUID = re.compile(
 )
 DECIMAL_NS20 = re.compile(r"^[0-9]{20}$")
 CANONICAL_DECIMAL = re.compile(r"^(0|[1-9][0-9]*)$")
+HOLD_ANSWER = re.compile(r"[a-z][a-z0-9_]*")
+HOLD_NAME = re.compile(r"[a-z][a-z0-9_-]*")
 
 
 class InvalidRecord(ValueError):
@@ -89,174 +91,146 @@ def validate_target(value: Any) -> None:
         raise InvalidRecord("invalid binding target")
 
 
+def _check(condition: bool, message: str) -> None:
+    if not condition:
+        raise InvalidRecord(message)
+
+
+def _validate_hold_note(value: Any, manifest: dict[str, Any], _kind: str | None) -> None:
+    validate_shape(value, manifest["lifecycle_shapes"]["hold_note"], manifest, None)
+    xor = (value.get("hold") is True and "quiet" not in value) or (
+        value.get("quiet") is True and "hold" not in value
+    )
+    _check(xor and bool(HOLD_ANSWER.fullmatch(value["answer"])), "invalid hold note")
+
+
+def _validate_hold_notes(value: Any, manifest: dict[str, Any], _kind: str | None) -> None:
+    _check(isinstance(value, dict) and bool(value), "invalid hold notes")
+    limit = manifest["limits"]["safe_label_max_bytes"]
+    for name, note in value.items():
+        _check(is_safe_text(name, limit) and bool(HOLD_NAME.fullmatch(name)), "invalid hold name")
+        _validate_hold_note(note, manifest, None)
+
+
+def _validate_hold_checks(value: Any, manifest: dict[str, Any], _kind: str | None) -> None:
+    _check(isinstance(value, list), "invalid check array")
+    shape = manifest["lifecycle_shapes"]["hold_check_outcome"]
+    for check in value:
+        validate_shape(check, shape, manifest, None)
+        bypassed = check["stage"] == "not_dispatched"
+        _check(
+            bool(HOLD_NAME.fullmatch(check["name"]))
+            and bypassed == ("reason" in check)
+            and bypassed == ("check_id" not in check)
+            and not (bypassed and check["elapsed_ms"] != 0)
+            and not ((bypassed or check["stage"] == "not_started") and "exit_code" in check)
+            and not (check["stage"] == "completed" and check.get("exit_code") != 0)
+            and not ("note" in check and (check["stage"] != "completed" or check.get("exit_code") != 0)),
+            "invalid check outcome",
+        )
+
+
+def _validate_turn_end(value: Any, manifest: dict[str, Any], _kind: str | None) -> None:
+    validate_shape(value, manifest["lifecycle_shapes"]["turn_end"], manifest, None)
+    names = [check["name"] for check in value["hold_checks"]]
+    held = any(check.get("note", {}).get("hold") is True for check in value["hold_checks"])
+    _check(len(names) == len(set(names)), "duplicate check name")
+    if value["status"] == "unconfirmed":
+        _check("held" not in value, "unconfirmed hold claim")
+    else:
+        _check(value.get("held") is (value["status"] == "recorded" and held), "hold state disagrees")
+
+
+def _validate_actor(value: Any, manifest: dict[str, Any], _kind: str | None) -> None:
+    _check(isinstance(value, dict) and value.get("kind") in {"lead", "child"}, "invalid actor")
+    validate_shape(value, manifest["lifecycle_shapes"][value["kind"]], manifest, value["kind"])
+
+
+def _validate_observations(value: Any, manifest: dict[str, Any], _kind: str | None) -> None:
+    _check(
+        isinstance(value, list) and len(value) <= manifest["limits"]["lifecycle_pool_max_count"],
+        "invalid observation array",
+    )
+    variants = manifest["lifecycle_variants"]
+    for item in value:
+        _check(isinstance(item, dict) and item.get("kind") in variants, "invalid observation kind")
+        validate_shape(item, variants[item["kind"]], manifest, item["kind"])
+
+
+def _shape_array(shape_name: str, max_key: str | None, message: str) -> Any:
+    def check(value: Any, manifest: dict[str, Any], _kind: str | None) -> None:
+        _check(isinstance(value, list) and (max_key is None or len(value) <= manifest["limits"][max_key]), message)
+        shape = manifest["lifecycle_shapes"][shape_name]
+        for item in value:
+            validate_shape(item, shape, manifest, None)
+    return check
+
+
+def _pred(fn: Any, message: str) -> Any:
+    return lambda value, manifest, kind: _check(bool(fn(value, manifest, kind)), message)
+
+
+FIELD_VALIDATORS: dict[str, Any] = {
+    "hold_note": _validate_hold_note,
+    "hold_notes": _validate_hold_notes,
+    "hold_check_array": _validate_hold_checks,
+    "turn_end": _validate_turn_end,
+    "lifecycle_actor": _validate_actor,
+    "observation_array": _validate_observations,
+    "pane_address": lambda v, m, _k: validate_address(v, m),
+    "activity_target": lambda v, _m, _k: validate_target(v),
+    "child_presence_entries": _shape_array("child_presence_entry", None, "live children must be an array"),
+    "prompt_answers": _shape_array("prompt_answer", "lifecycle_pool_max_count", "invalid prompt answers"),
+    "record_kind": _pred(lambda v, _m, k: v == k, "record kind mismatch"),
+    "record_schema": _pred(lambda v, m, _k: v == m["record_schema"], "record schema mismatch"),
+    "wire_version": _pred(lambda v, m, _k: v == m["wire_version"], "wire version mismatch"),
+    "subagent_ttl_ms": _pred(lambda v, m, _k: v == m["limits"]["subagent_ttl_ms"], "invalid subagent ttl"),
+    "boolean": _pred(lambda v, _m, _k: isinstance(v, bool), "invalid boolean"),
+    "absolute_path": _pred(lambda v, m, _k: is_safe_text(v, m["limits"]["path_max_bytes"]) and v.startswith("/"), "invalid absolute path"),
+    "canonical_decimal": _pred(lambda v, m, _k: isinstance(v, str) and CANONICAL_DECIMAL.fullmatch(v) and len(v) <= m["limits"]["canonical_decimal_max_digits"], "invalid canonical decimal"),
+    "child_agent_ids": _pred(lambda v, m, _k: isinstance(v, list) and all(is_safe_text(i, m["limits"]["safe_label_max_bytes"]) for i in v), "invalid child agent ids"),
+    **{t: (lambda v, m, _k, s=s: validate_shape(v, m["lifecycle_shapes"][s], m, None)) for t, s in (
+        ("lifecycle_pools", "pools"), ("observation_pool", "pool"), ("native_correlation", "correlation"),
+        ("child_parent_clear", "child_parent_clear"), ("child_lifetime_end", "child_lifetime_end"),
+        ("prompt_reference", "prompt_reference"), ("unseen_stop", "unseen_stop"),
+    )},
+    **{t: _pred(lambda v, _m, _k, p=p: isinstance(v, str) and p.fullmatch(v), f"invalid {t}") for t, p in (
+        ("decimal_ns20", DECIMAL_NS20), ("monotonic_ns20", DECIMAL_NS20), ("unix_ns20", DECIMAL_NS20),
+        ("hex64", HEX64), ("uuid", UUID),
+    )},
+    **{t: _pred(lambda v, m, _k, lim=lim: is_safe_text(v, m["limits"][lim]), msg) for t, lim, msg in (
+        ("safe_label", "safe_label_max_bytes", "invalid safe label"),
+        ("model", "model_max_bytes", "invalid model"),
+        ("writer_version", "writer_version_max_bytes", "invalid writer version"),
+    )},
+    **{t: _pred(lambda v, m, _k, e=e: isinstance(v, str) and v in enum_set(m, e), msg) for t, e, msg in (
+        ("provider", "providers", "invalid provider"),
+        ("subagent_provider", "subagent_providers", "invalid subagent provider"),
+        ("subagent_status", "subagent_statuses", "invalid subagent status"),
+        ("activity_type", "activity_types", "invalid activity type"),
+        ("end_reason", "end_reasons", "invalid end reason"),
+        ("child_presence_event", "child_presence_events", "invalid child last event"),
+        ("child_presence_status", "child_presence_statuses", "invalid child status"),
+    )},
+    **{t: _pred(lambda v, m, _k, lo=lo, hi=hi: type(v) is int and lo <= v <= (m["limits"][hi] if isinstance(hi, str) else hi), msg) for t, lo, hi, msg in (
+        ("unsigned_integer", 0, 2**64 - 1, "invalid unsigned integer"),
+        ("exit_code", -(2**31), 2**31 - 1, "invalid exit code"),
+        ("nonnegative_integer", 0, "frame_max", "invalid nonnegative integer"),
+        ("positive_integer", 1, "ttl_ms_max", "invalid positive integer"),
+    )},
+}
+
+
 def validate_typed_field(
     field_type: str,
     value: Any,
     manifest: dict[str, Any],
     expected_kind: str | None,
 ) -> None:
-    limits = manifest["limits"]
-    if field_type == "hold_note":
-        validate_shape(value, manifest["lifecycle_shapes"]["hold_note"], manifest, None)
-        if not ((value.get("hold") is True and "quiet" not in value) or (value.get("quiet") is True and "hold" not in value)) or not re.fullmatch(r"[a-z][a-z0-9_]*", value["answer"]):
-            raise InvalidRecord("invalid hold note")
-    elif field_type == "hold_notes":
-        if not isinstance(value, dict) or not value:
-            raise InvalidRecord("invalid hold notes")
-        for name, note in value.items():
-            if not is_safe_text(name, limits["safe_label_max_bytes"]) or not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
-                raise InvalidRecord("invalid hold name")
-            validate_typed_field("hold_note", note, manifest, None)
-    elif field_type == "hold_check_array":
-        if not isinstance(value, list):
-            raise InvalidRecord("invalid check array")
-        for check in value:
-            validate_shape(check, manifest["lifecycle_shapes"]["hold_check_outcome"], manifest, None)
-            bypassed = check["stage"] == "not_dispatched"
-            if (not re.fullmatch(r"[a-z][a-z0-9_-]*", check["name"])
-                or bypassed != ("reason" in check) or bypassed != ("check_id" not in check)
-                or (bypassed and check["elapsed_ms"] != 0)
-                or ((bypassed or check["stage"] == "not_started") and "exit_code" in check)
-                or (check["stage"] == "completed" and check.get("exit_code") != 0)
-                or ("note" in check and (check["stage"] != "completed" or check.get("exit_code") != 0))):
-                raise InvalidRecord("invalid check outcome")
-    elif field_type == "turn_end":
-        validate_shape(value, manifest["lifecycle_shapes"]["turn_end"], manifest, None)
-        names = [check["name"] for check in value["hold_checks"]]
-        held = any(check.get("note", {}).get("hold") is True for check in value["hold_checks"])
-        if len(names) != len(set(names)):
-            raise InvalidRecord("duplicate check name")
-        if value["status"] == "unconfirmed":
-            if "held" in value: raise InvalidRecord("unconfirmed hold claim")
-        elif value.get("held") is not (value["status"] == "recorded" and held):
-            raise InvalidRecord("hold state disagrees")
-    elif field_type == "unsigned_integer":
-        if type(value) is not int or not 0 <= value <= 2**64 - 1:
-            raise InvalidRecord("invalid unsigned integer")
-    elif field_type == "exit_code":
-        if type(value) is not int or not -(2**31) <= value < 2**31:
-            raise InvalidRecord("invalid exit code")
-    elif field_type in {"lifecycle_pools", "observation_pool", "native_correlation"}:
-        name = {"lifecycle_pools": "pools", "observation_pool": "pool", "native_correlation": "correlation"}[field_type]
-        validate_shape(value, manifest["lifecycle_shapes"][name], manifest, None)
-    elif field_type == "lifecycle_actor":
-        if not isinstance(value, dict) or value.get("kind") not in {"lead", "child"}:
-            raise InvalidRecord("invalid actor")
-        validate_shape(value, manifest["lifecycle_shapes"][value["kind"]], manifest, value["kind"])
-    elif field_type == "observation_array":
-        if not isinstance(value, list) or len(value) > limits["lifecycle_pool_max_count"]:
-            raise InvalidRecord("invalid observation array")
-        for item in value:
-            if not isinstance(item, dict) or item.get("kind") not in manifest["lifecycle_variants"]:
-                raise InvalidRecord("invalid observation kind")
-            validate_shape(item, manifest["lifecycle_variants"][item["kind"]], manifest, item["kind"])
+    if validator := FIELD_VALIDATORS.get(field_type):
+        validator(value, manifest, expected_kind)
     elif field_type in manifest.get("lifecycle_enums", {}):
-        if not isinstance(value, str) or value not in manifest["lifecycle_enums"][field_type]:
-            raise InvalidRecord("unsupported lifecycle enum")
-    elif field_type == "record_kind":
-        if value != expected_kind:
-            raise InvalidRecord("record kind mismatch")
-    elif field_type == "record_schema":
-        if value != manifest["record_schema"]:
-            raise InvalidRecord("record schema mismatch")
-    elif field_type == "wire_version":
-        if value != manifest["wire_version"]:
-            raise InvalidRecord("wire version mismatch")
-    elif field_type in {"decimal_ns20", "monotonic_ns20", "unix_ns20"}:
-        if not isinstance(value, str) or not DECIMAL_NS20.fullmatch(value):
-            raise InvalidRecord(f"invalid {field_type}")
-    elif field_type == "hex64":
-        if not isinstance(value, str) or not HEX64.fullmatch(value):
-            raise InvalidRecord("invalid hex64")
-    elif field_type == "uuid":
-        if not isinstance(value, str) or not UUID.fullmatch(value):
-            raise InvalidRecord("invalid uuid")
-    elif field_type == "canonical_decimal":
-        if (
-            not isinstance(value, str)
-            or not CANONICAL_DECIMAL.fullmatch(value)
-            or len(value) > limits["canonical_decimal_max_digits"]
-        ):
-            raise InvalidRecord("invalid canonical decimal")
-    elif field_type == "pane_address":
-        validate_address(value, manifest)
-    elif field_type == "activity_target":
-        validate_target(value)
-    elif field_type == "absolute_path":
-        if (
-            not is_safe_text(value, limits["path_max_bytes"])
-            or not value.startswith("/")
-        ):
-            raise InvalidRecord("invalid absolute path")
-    elif field_type == "safe_label":
-        if not is_safe_text(value, limits["safe_label_max_bytes"]):
-            raise InvalidRecord("invalid safe label")
-    elif field_type == "model":
-        if not is_safe_text(value, limits["model_max_bytes"]):
-            raise InvalidRecord("invalid model")
-    elif field_type == "writer_version":
-        if not is_safe_text(value, limits["writer_version_max_bytes"]):
-            raise InvalidRecord("invalid writer version")
-    elif field_type == "boolean":
-        if not isinstance(value, bool):
-            raise InvalidRecord("invalid boolean")
-    elif field_type == "nonnegative_integer":
-        if (
-            not isinstance(value, int)
-            or isinstance(value, bool)
-            or value < 0
-            or value > limits["frame_max"]
-        ):
-            raise InvalidRecord("invalid nonnegative integer")
-    elif field_type == "positive_integer":
-        if (
-            not isinstance(value, int)
-            or isinstance(value, bool)
-            or value <= 0
-            or value > limits["ttl_ms_max"]
-        ):
-            raise InvalidRecord("invalid positive integer")
-    elif field_type == "subagent_ttl_ms":
-        if value != limits["subagent_ttl_ms"]:
-            raise InvalidRecord("invalid subagent ttl")
-    elif field_type == "provider":
-        if value not in enum_set(manifest, "providers"):
-            raise InvalidRecord("invalid provider")
-    elif field_type == "subagent_provider":
-        if value not in enum_set(manifest, "subagent_providers"):
-            raise InvalidRecord("invalid subagent provider")
-    elif field_type == "subagent_status":
-        if value not in enum_set(manifest, "subagent_statuses"):
-            raise InvalidRecord("invalid subagent status")
-    elif field_type == "activity_type":
-        if value not in enum_set(manifest, "activity_types"):
-            raise InvalidRecord("invalid activity type")
-    elif field_type == "end_reason":
-        if value not in enum_set(manifest, "end_reasons"):
-            raise InvalidRecord("invalid end reason")
-    elif field_type == "child_presence_entries":
-        if not isinstance(value, list):
-            raise InvalidRecord("live children must be an array")
-        for item in value:
-            validate_shape(item, manifest["lifecycle_shapes"]["child_presence_entry"], manifest, None)
-    elif field_type in {"child_parent_clear", "child_lifetime_end", "prompt_reference", "unseen_stop"}:
-        validate_shape(value, manifest["lifecycle_shapes"][field_type], manifest, None)
-    elif field_type == "child_agent_ids":
-        if not isinstance(value, list) or not all(
-            is_safe_text(item, limits["safe_label_max_bytes"]) for item in value
-        ):
-            raise InvalidRecord("invalid child agent ids")
-    elif field_type == "child_presence_event":
-        if value not in enum_set(manifest, "child_presence_events"):
-            raise InvalidRecord("invalid child last event")
-    elif field_type == "child_presence_status":
-        if value not in enum_set(manifest, "child_presence_statuses"):
-            raise InvalidRecord("invalid child status")
-    elif field_type == "prompt_answers":
-        if not isinstance(value, list) or len(value) > limits["lifecycle_pool_max_count"]:
-            raise InvalidRecord("invalid prompt answers")
-        for item in value:
-            validate_shape(item, manifest["lifecycle_shapes"]["prompt_answer"], manifest, None)
+        _check(isinstance(value, str) and value in manifest["lifecycle_enums"][field_type], "unsupported lifecycle enum")
     else:
         raise InvalidRecord(f"manifest names unsupported field type {field_type!r}")
 
@@ -371,35 +345,6 @@ def compact_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def read_lifecycle_record(path: Path, manifest: dict[str, Any]) -> str:
-    """Read one bounded record, rejecting deep containers before JSON decoding."""
-    with path.open("rb") as handle:
-        raw = handle.read(manifest["limits"]["lifecycle_max_json_bytes"] + 1)
-    if len(raw) > manifest["limits"]["lifecycle_max_json_bytes"]:
-        return "record_invalid"
-    depth, quoted, escaped = 0, False, False
-    for byte in raw:
-        if quoted:
-            if escaped:
-                escaped = False
-            elif byte == 92:
-                escaped = True
-            elif byte == 34:
-                quoted = False
-        elif byte == 34:
-            quoted = True
-        elif byte in (91, 123):
-            depth += 1
-            if depth > manifest["limits"]["lifecycle_max_depth"]:
-                return "record_invalid"
-        elif byte in (93, 125):
-            depth -= 1
-    try:
-        return parse_record(json.loads(raw), manifest)
-    except (ValueError, UnicodeError):
-        return "record_invalid"
-
-
 def validate_lifecycle(value: dict[str, Any], manifest: dict[str, Any]) -> None:
     if type(value["schema"]) is not int:
         raise InvalidRecord("lifecycle schema must be an integer")
@@ -475,25 +420,73 @@ def validate_lifecycle(value: dict[str, Any], manifest: dict[str, Any]) -> None:
 
 def assign_path(value: dict[str, Any], dotted: str, replacement: Any) -> None:
     parts = dotted.split(".")
-    cursor: dict[str, Any] = value
+    cursor: Any = value
     for part in parts[:-1]:
-        nested = cursor.get(part)
-        if not isinstance(nested, dict):
-            nested = {}
-            cursor[part] = nested
-        cursor = nested
-    cursor[parts[-1]] = replacement
+        if isinstance(cursor, list):
+            cursor = cursor[int(part)]
+        else:
+            nested = cursor.get(part)
+            if not isinstance(nested, (dict, list)):
+                nested = {}
+                cursor[part] = nested
+            cursor = nested
+    last = parts[-1]
+    if isinstance(cursor, list):
+        cursor[int(last)] = copy.deepcopy(replacement)
+    else:
+        cursor[last] = copy.deepcopy(replacement)
 
 
 def remove_path(value: dict[str, Any], dotted: str) -> None:
     parts = dotted.split(".")
     cursor: Any = value
     for part in parts[:-1]:
-        if not isinstance(cursor, dict) or part not in cursor:
+        if isinstance(cursor, list):
+            cursor = cursor[int(part)]
+        elif isinstance(cursor, dict) and part in cursor:
+            cursor = cursor[part]
+        else:
             return
-        cursor = cursor[part]
     if isinstance(cursor, dict):
         cursor.pop(parts[-1], None)
+
+
+def expand_lifecycle_cases(
+    lifecycle: dict[str, Any],
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    snapshot_defaults = lifecycle["snapshot_defaults"]
+    observation_defaults = lifecycle["observation_defaults"]
+    by_id: dict[str, dict[str, Any]] = {}
+    expanded: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for case in lifecycle["cases"]:
+        cid = case["id"]
+        assert cid not in by_id, f"duplicate lifecycle fixture id: {cid}"
+        if "base" in case:
+            assert not any(
+                key in case for key in ("kind", "schema", "provider", "requests", "general")
+            ), cid
+            value = copy.deepcopy(by_id[case["base"]])
+        else:
+            value = copy.deepcopy(snapshot_defaults)
+            for field in ("kind", "schema", "provider"):
+                if field in case:
+                    value[field] = copy.deepcopy(case[field])
+            for pool_name in ("requests", "general"):
+                if pool_name in case:
+                    value["pools"][pool_name]["observations"] = [
+                        {**copy.deepcopy(observation_defaults), **copy.deepcopy(obs)}
+                        for obs in case[pool_name]
+                    ]
+        for dotted, replacement in case.get("patch", {}).items():
+            assert replacement is not None, f"use set_null instead of null patch at {cid}.{dotted}"
+            assign_path(value, dotted, replacement)
+        for dotted in case.get("remove", []):
+            remove_path(value, dotted)
+        for dotted in case.get("set_null", []):
+            assign_path(value, dotted, None)
+        by_id[cid] = value
+        expanded.append((case, value))
+    return expanded
 
 
 def case_value(case: dict[str, Any], fixture: dict[str, Any]) -> Any:
@@ -718,16 +711,13 @@ def main() -> int:
     result = run(args.render)
     manifest = load_json(MANIFEST_PATH)
     lifecycle = load_json(ROOT / "tests/fixtures/lifecycle/observations.json")
-    cases = lifecycle["cases"]
-    fields = lifecycle["snapshot_fields"]
-    assert len({case["id"] for case in cases}) == len(cases), "duplicate lifecycle fixture id"
-    for case in cases:
-        assert fields.keys().isdisjoint(case["value"]), case["id"]
-        actual = parse_record({**fields, **case["value"]}, manifest)
+    expanded = expand_lifecycle_cases(lifecycle)
+    for case, value in expanded:
+        actual = parse_record(value, manifest)
         if actual != case["expected"]:
             print(f"not ok - lifecycle {case['id']}: {actual}", file=sys.stderr)
             result = 1
-    print(f"checked {len(cases)} lifecycle protocol rows")
+    print(f"checked {len(expanded)} lifecycle protocol rows")
     for case in lifecycle["raw_cases"]:
         actual = parse_record(json.loads(case["raw"]), manifest)
         if actual != case["expected"]:

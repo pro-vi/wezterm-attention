@@ -1,6 +1,5 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::time::Instant;
 use wezterm_attention::consumer::{self, DeliveryEffect, DeliveryStage};
 use wezterm_attention::hook_content::HookContent::{self, NotRequested};
@@ -10,15 +9,8 @@ use wezterm_attention::lifecycle::{HookOutcome, apply_provider_event_with_outcom
 const SESSION: &str = "consumer-session";
 const STRICT_CONSUMER: &[&str] = &["--consumer-timeout-ms", "10000", "--strict"];
 
-fn bound(provider: &str) -> Setup {
-    Setup::started(provider, SESSION)
-}
-
-fn executable(setup: &Setup, name: &str, body: &str) -> PathBuf {
-    let path = setup._scratch.0.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    path
+fn bound(provider: &str) -> Fixture {
+    Fixture::started(provider, SESSION)
 }
 
 fn hook(
@@ -27,23 +19,14 @@ fn hook(
     payload: &Value,
     consumers: &[PathBuf],
     extra: &[&str],
-) -> std::process::Output {
-    let mut command = rust_command(setup);
-    command.args([
-        "hooks",
-        "event",
-        provider,
-        payload["hook_event_name"].as_str().unwrap(),
-        "--debug",
-    ]);
-    for consumer in consumers {
-        command.arg("--consumer").arg(consumer);
+) -> Output {
+    let name = payload["hook_event_name"].as_str().unwrap();
+    let mut cmd = rust_command(setup);
+    cmd.args(["hooks", "event", provider, name, "--debug"]);
+    for c in consumers {
+        cmd.arg("--consumer").arg(c);
     }
-    run_with_json(command.args(extra), payload)
-}
-
-fn apply(setup: &Setup, event: &ProviderEvent, order: &str) -> HookOutcome {
-    apply_provider_event_with_outcome(event, &setup.env, order, &setup.ports())
+    run_with_json(cmd.args(extra), payload)
 }
 
 fn delivery(
@@ -52,15 +35,7 @@ fn delivery(
     prompt: HookContent,
 ) -> Result<Value, consumer::NotDispatchedReason> {
     consumer::delivery_bytes(outcome, reply, prompt)
-        .map(|bytes| serde_json::from_slice(&bytes).expect("delivery JSON"))
-}
-
-fn write_future_lifecycle(setup: &Setup) {
-    fs::write(
-        setup.binding_dir("claude", SESSION).join("lifecycle.json"),
-        r#"{"schema":99}"#,
-    )
-    .unwrap();
+        .map(|b| serde_json::from_slice(&b).expect("delivery JSON"))
 }
 
 fn maximum_json_bytes() -> usize {
@@ -70,359 +45,246 @@ fn maximum_json_bytes() -> usize {
         .max_json_bytes
 }
 
-fn availability(status: &str) -> Value {
-    json!({"availability":status})
+fn avail(status: &str) -> Value {
+    json!({"availability": status})
 }
 
-fn assert_no_content(root: &Path, text: &str) {
-    for entry in fs::read_dir(root).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            assert_no_content(&path, text);
-        } else {
-            assert!(!String::from_utf8_lossy(&fs::read(path).unwrap()).contains(text));
-        }
+fn large_content(len: usize) -> HookContent {
+    HookContent::Available {
+        text: "x".repeat(len),
     }
+}
+
+#[track_caller]
+fn bounded_delivery(outcome: &HookOutcome, reply: HookContent, prompt: HookContent) -> Value {
+    let bytes = consumer::delivery_bytes(outcome, reply, prompt).unwrap();
+    assert!(bytes.len() <= maximum_json_bytes());
+    serde_json::from_slice(&bytes).unwrap()
 }
 
 #[test]
 fn admitted_content_is_transient_scoped_and_runs_after_locks_release() {
-    for (name, field, content, other, flag) in [
-        (
-            "Stop",
-            "last_assistant_message",
-            "reply",
-            "prompt",
-            "--include-reply",
-        ),
-        (
-            "UserPromptSubmit",
-            "prompt",
-            "prompt",
-            "reply",
-            "--include-prompt",
-        ),
-    ] {
+    let sentinel = "SYNTHETIC-CONTENT-ONLY";
+    let text = "SYNTHETIC-CONTENT-ONLY\nUnicode 中文 🧪\n";
+    let check = |name: &str, field: &str, content: &str, other: &str, flag: &str| {
         for provider in ["claude", "codex"] {
-            let setup = bound(provider);
-            let sink = setup._scratch.0.join("delivery.json");
-            let consumer = executable(
-                &setup,
-                "consumer",
-                &format!(
-                    "set -e\n/bin/cat > '{}'\n'{}' mark thinking --json >/dev/null\nprintf 'CHILD-OUTPUT-MUST-NOT-LEAK'\nprintf 'CHILD-ERROR-MUST-NOT-LEAK' >&2",
-                    sink.display(),
-                    env!("CARGO_BIN_EXE_attention")
-                ),
+            let fx = bound(provider);
+            let sink = fx._scratch.0.join("delivery.json");
+            let script = format!(
+                "set -e\n/bin/cat > '{}'\n'{}' mark thinking --json >/dev/null\nprintf 'CHILD-OUTPUT-MUST-NOT-LEAK'\nprintf 'CHILD-ERROR-MUST-NOT-LEAK' >&2",
+                sink.display(),
+                env!("CARGO_BIN_EXE_attention")
             );
-            let text = "SYNTHETIC-CONTENT-ONLY\nUnicode 中文 🧪\n";
-            let payload = json!({"hook_event_name":name, "session_id":SESSION, field:text});
-            let output = hook(
-                &setup,
-                provider,
-                &payload,
-                &[consumer],
-                &[flag, "--consumer-timeout-ms", "10000", "--strict"],
+            let consumer = fx.write_executable("consumer", &script);
+            let body = json!({"hook_event_name": name, "session_id": SESSION, field: text});
+            let flags = [flag, "--consumer-timeout-ms", "10000", "--strict"];
+            let out = hook(&fx, provider, &body, &[consumer], &flags);
+            assert_output_ok(&out);
+            assert!(out.stdout.is_empty());
+            let diag = String::from_utf8(out.stderr).unwrap();
+            for bad in [sentinel, "CHILD-OUTPUT", "CHILD-ERROR"] {
+                assert!(!diag.contains(bad), "{bad} leaked");
+            }
+            let delivered = json_record(&sink);
+            let bid = binding_id(provider, SESSION, fx.launch_id());
+            assert_fields(
+                &delivered,
+                json!({
+                    content: {"availability": "available", "text": text},
+                    other: {"availability": "not_requested"},
+                    "scope": {"launch_id": fx.launch_id(), "target": {"binding_id": bid}},
+                    "persistence": {"native_state": "confirmed", "activity": "confirmed", "lifecycle": "confirmed"},
+                }),
             );
             assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
+                delivered.get("observation_id").is_some() && delivered.get("correlation").is_none()
             );
-            assert!(output.stdout.is_empty());
-            let diagnostics = String::from_utf8(output.stderr).unwrap();
-            assert!(
-                !diagnostics.contains("SYNTHETIC-CONTENT-ONLY")
-                    && !diagnostics.contains("CHILD-OUTPUT")
-                    && !diagnostics.contains("CHILD-ERROR")
+            assert_no_sentinel_under(&fx.state_root(), sentinel);
+            let report: Value = serde_json::from_str(&diag).unwrap();
+            assert_fields(
+                &report["result"]["consumers"][0],
+                json!({"stage": "completed", "effect": "possible"}),
             );
-            let delivery = json_record(&sink);
-            assert_eq!(
-                delivery[content],
-                json!({"availability":"available", "text":text})
-            );
-            assert_eq!(
-                delivery["scope"]["launch_id"],
-                setup.env["WEZTERM_ATTENTION_LAUNCH_ID"]
-            );
-            assert_eq!(
-                delivery["scope"]["target"]["binding_id"],
-                binding_id(provider, SESSION, &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"])
-            );
-            assert_eq!(
-                delivery["persistence"],
-                json!({"native_state":"confirmed", "activity":"confirmed", "lifecycle":"confirmed"})
-            );
-            assert!(delivery.get("observation_id").is_some());
-            assert!(delivery.get("correlation").is_none());
-            assert_eq!(delivery[other], availability("not_requested"));
-            assert_no_content(&state_root(&setup.env).unwrap(), "SYNTHETIC-CONTENT-ONLY");
-            let diagnostics: Value = serde_json::from_str(&diagnostics).unwrap();
-            assert_eq!(diagnostics["result"]["consumers"][0]["stage"], "completed");
-            assert_eq!(diagnostics["result"]["consumers"][0]["effect"], "possible");
         }
-    }
+    };
+    check(
+        "Stop",
+        "last_assistant_message",
+        "reply",
+        "prompt",
+        "--include-reply",
+    );
+    check(
+        "UserPromptSubmit",
+        "prompt",
+        "prompt",
+        "reply",
+        "--include-prompt",
+    );
 }
 
 #[test]
 fn consumer_startup_and_exit_failures_preserve_facts_and_continue() {
-    let setup = bound("claude");
-    let missing = setup._scratch.0.join("missing");
-    let denied = executable(&setup, "denied", "exit 0");
+    let fx = bound("claude");
+    let missing = fx._scratch.0.join("missing");
+    let denied = fx.write_executable("denied", "exit 0");
     fs::set_permissions(&denied, fs::Permissions::from_mode(0o600)).unwrap();
-    let invalid = executable(&setup, "invalid", "");
+    let invalid = fx.write_executable("invalid", "");
     fs::write(&invalid, "invalid executable bytes").unwrap();
-    let interpreter = executable(&setup, "interpreter", "");
-    fs::write(&interpreter, "#!/nonexistent-synthetic-interpreter\n").unwrap();
-    let failed = executable(&setup, "failed", "/bin/cat >/dev/null\nexit 7");
-    let sink = setup._scratch.0.join("sink");
-    let successful = executable(
-        &setup,
-        "successful",
-        &format!("/bin/cat > '{}'", sink.display()),
-    );
-    let output = hook(
-        &setup,
+    let interp = fx.write_executable("interpreter", "");
+    fs::write(&interp, "#!/nonexistent-synthetic-interpreter\n").unwrap();
+    let failed = fx.write_executable("failed", "/bin/cat >/dev/null\nexit 7");
+    let sink = fx._scratch.0.join("sink");
+    let ok = fx.write_executable("successful", &format!("/bin/cat > '{}'", sink.display()));
+    let body = json!({"hook_event_name": "Stop", "session_id": SESSION});
+    let out = hook(
+        &fx,
         "claude",
-        &json!({"hook_event_name":"Stop","session_id":SESSION}),
-        &[missing, denied, invalid, interpreter, failed, successful],
+        &body,
+        &[missing, denied, invalid, interp, failed, ok],
         STRICT_CONSUMER,
     );
-    assert_eq!(output.status.code(), Some(1));
-    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let report = stderr_json(&out);
     let outcomes = report["result"]["consumers"].as_array().unwrap();
     for outcome in &outcomes[..4] {
-        assert_eq!(outcome["stage"], "not_started");
-        assert_eq!(outcome["effect"], "none");
+        assert_fields(outcome, json!({"stage": "not_started", "effect": "none"}));
         assert!(outcome.get("exit_code").is_none());
     }
-    assert_eq!(outcomes[4]["stage"], "failed");
-    assert_eq!(outcomes[4]["exit_code"], 7);
+    assert_fields(&outcomes[4], json!({"stage": "failed", "exit_code": 7}));
     assert_eq!(outcomes[5]["stage"], "completed");
     assert_eq!(report["result"]["persistence"]["lifecycle"], "confirmed");
-    assert!(
-        sink.exists()
-            && setup
-                .binding_dir("claude", SESSION)
-                .join("lifecycle.json")
-                .exists()
-    );
+    assert!(sink.exists() && fx.has("lifecycle.json"));
 }
 
 #[test]
 fn consumer_deadline_covers_blocked_stdin_and_child_exit() {
     let setup = Setup::new();
-    let never_reads = executable(&setup, "never-reads", "exec /bin/sleep 5");
+    let payload = vec![b'x'; 1024 * 1024];
+    let never_reads = setup.write_executable("never-reads", "exec /bin/sleep 5");
     let started = Instant::now();
-    let outcome = consumer::dispatch(
+    let out = consumer::dispatch(
         never_reads.to_str().unwrap(),
-        &vec![b'x'; 1024 * 1024],
+        &payload,
         Duration::from_millis(60),
     );
-    assert_eq!(outcome.stage, DeliveryStage::TimedOut);
-    assert_eq!(outcome.effect, DeliveryEffect::Possible);
-    assert!(outcome.exit_code.is_none());
-    assert!(started.elapsed() < Duration::from_secs(2));
-    let closes_pipe = executable(&setup, "closed-stdin", "exec 0<&-\nexec /bin/sleep 60");
-    let outcome = consumer::dispatch(
-        closes_pipe.to_str().unwrap(),
-        &vec![b'x'; 1024 * 1024],
-        Duration::from_secs(10),
+    assert_eq!(
+        (out.stage, out.effect, out.exit_code),
+        (DeliveryStage::TimedOut, DeliveryEffect::Possible, None)
     );
-    assert_eq!(outcome.stage, DeliveryStage::StdinFailed);
-    assert_eq!(outcome.effect, DeliveryEffect::Possible);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let closes = setup.write_executable("closed-stdin", "exec 0<&-\nexec /bin/sleep 60");
+    let out = consumer::dispatch(closes.to_str().unwrap(), &payload, Duration::from_secs(10));
+    assert_eq!(
+        (out.stage, out.effect),
+        (DeliveryStage::StdinFailed, DeliveryEffect::Possible)
+    );
 }
 
 #[test]
 fn reply_availability_and_optionality_are_exact() {
-    let setup = bound("codex");
-    let event = event("codex", "Stop", SESSION, json!({}));
-    let outcome = apply(&setup, &event, "00000000000000000300");
-    for (payload, requested, expected) in [
-        (
-            json!({"last_assistant_message":"hidden"}),
-            false,
-            availability("not_requested"),
-        ),
-        (json!({}), true, availability("absent")),
-        // Codex declares the field nullable and sends null for a turn that
-        // ended without final text, which is a normal turn, not bad input.
-        (
-            json!({"last_assistant_message":null}),
-            true,
-            availability("absent"),
-        ),
-        (
-            json!({"last_assistant_message":3}),
-            true,
-            availability("invalid"),
-        ),
-        (
-            json!({"last_assistant_message":""}),
-            true,
-            json!({"availability":"available","text":""}),
-        ),
-    ] {
-        let reply = wezterm_attention::providers::reply_content(&event, &payload, requested);
-        assert_eq!(
-            delivery(&outcome, reply, NotRequested).unwrap()["reply"],
-            expected,
-            "requested={requested}, payload={payload}"
-        );
-    }
-    let maximum = maximum_json_bytes();
-    let bytes = consumer::delivery_bytes(
-        &outcome,
-        HookContent::Available {
-            text: "x".repeat(maximum),
-        },
-        NotRequested,
-    )
-    .unwrap();
-    assert!(bytes.len() <= maximum);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&bytes).unwrap()["reply"],
-        availability("too_large")
-    );
-    let pi = super::event("pi", "agent_settled", "p", json!({}));
-    assert_eq!(
-        serde_json::to_value(wezterm_attention::providers::reply_content(
-            &pi,
-            &json!({"last_assistant_message":"not supported"}),
-            true
-        ))
-        .unwrap(),
-        availability("unsupported")
-    );
+    use wezterm_attention::providers::reply_content;
+    let fx = bound("codex");
+    let ev = fx.ev("Stop", json!({}));
+    let outcome = fx.outcome("Stop", json!({}), 300);
+    let check = |val: Option<Value>, req: bool, expected: Value| {
+        let body = val.map_or_else(|| json!({}), |v| json!({"last_assistant_message": v}));
+        let reply = reply_content(&ev, &body, req);
+        let got = &delivery(&outcome, reply, NotRequested).unwrap()["reply"];
+        assert_eq!(got, &expected, "{body}");
+    };
+    check(Some(json!("hidden")), false, avail("not_requested"));
+    check(None, true, avail("absent"));
+    // Codex declares the field nullable and sends null for a turn that
+    // ended without final text, which is a normal turn, not bad input.
+    check(Some(Value::Null), true, avail("absent"));
+    check(Some(json!(3)), true, avail("invalid"));
+    let empty_ok = json!({"availability": "available", "text": ""});
+    check(Some(json!("")), true, empty_ok);
+    let max = maximum_json_bytes();
+    let big = bounded_delivery(&outcome, large_content(max), NotRequested);
+    assert_eq!(big["reply"], avail("too_large"));
+    let pi = event("pi", "agent_settled", "p", json!({}));
+    let body = json!({"last_assistant_message": "not supported"});
+    assert_eq!(json!(reply_content(&pi, &body, true)), avail("unsupported"));
 }
 
 #[test]
 fn prompt_availability_and_independent_requests_are_exact() {
     use wezterm_attention::providers::{prompt_content, reply_content};
-    let setup = bound("codex");
-    let submit = event("codex", "UserPromptSubmit", SESSION, json!({}));
-    let outcome = apply(&setup, &submit, "00000000000000000300");
-    for (payload, requested, expected) in [
-        (
-            json!({"prompt":"hidden"}),
-            false,
-            availability("not_requested"),
-        ),
-        (json!({}), true, availability("absent")),
-        (json!({"prompt":null}), true, availability("invalid")),
-        (json!({"prompt":3}), true, availability("invalid")),
-        (json!({"prompt":false}), true, availability("invalid")),
-        (json!({"prompt":[]}), true, availability("invalid")),
-        (json!({"prompt":{}}), true, availability("invalid")),
-        (
-            json!({"prompt":""}),
-            true,
-            json!({"availability":"available","text":""}),
-        ),
-    ] {
-        let delivery = delivery(
-            &outcome,
-            reply_content(&submit, &payload, true),
-            prompt_content(&submit, &payload, requested),
-        )
-        .unwrap();
-        assert_eq!(
-            delivery["prompt"], expected,
-            "requested={requested}, payload={payload}"
-        );
-        assert_eq!(delivery["reply"], availability("unsupported"));
+    let fx = bound("codex");
+    let submit = fx.ev("UserPromptSubmit", json!({}));
+    let outcome = fx.outcome("UserPromptSubmit", json!({}), 300);
+    let check = |val: Option<Value>, req: bool, expected: Value| {
+        let body = val.map_or_else(|| json!({}), |v| json!({"prompt": v}));
+        let r = reply_content(&submit, &body, true);
+        let d = delivery(&outcome, r, prompt_content(&submit, &body, req)).unwrap();
+        assert_eq!(d["prompt"], expected, "requested={req}, payload={body}");
+        assert_eq!(d["reply"], avail("unsupported"));
+    };
+    check(Some(json!("hidden")), false, avail("not_requested"));
+    check(None, true, avail("absent"));
+    for bad in [json!(null), json!(3), json!(false), json!([]), json!({})] {
+        check(Some(bad), true, avail("invalid"));
     }
-    for (provider, name, patch) in [
-        ("claude", "Stop", json!({})),
-        ("codex", "PreToolUse", json!({"tool_name":"Read"})),
-        ("claude", "UserPromptSubmit", json!({"agent_id":"child"})),
-        ("codex", "UserPromptSubmit", json!({"agent_id":"child"})),
-        ("pi", "input", json!({"source":"interactive"})),
-    ] {
-        let event = event(provider, name, SESSION, patch);
-        assert_eq!(
-            serde_json::to_value(prompt_content(
-                &event,
-                &json!({"prompt":"not supported"}),
-                true
-            ))
-            .unwrap(),
-            availability("unsupported")
+    let empty_ok = json!({"availability": "available", "text": ""});
+    check(Some(json!("")), true, empty_ok);
+    let pjson = |ev: &ProviderEvent, body: Value, req| json!(prompt_content(ev, &body, req));
+    let unsupported = json!([
+        ["claude", "Stop", {}],
+        ["codex", "PreToolUse", {"tool_name": "Read"}],
+        ["claude", "UserPromptSubmit", {"agent_id": "child"}],
+        ["codex", "UserPromptSubmit", {"agent_id": "child"}],
+        ["pi", "input", {"source": "interactive"}],
+    ]);
+    for row in unsupported.as_array().unwrap() {
+        let ev = event(
+            row[0].as_str().unwrap(),
+            row[1].as_str().unwrap(),
+            SESSION,
+            row[2].clone(),
         );
         assert_eq!(
-            serde_json::to_value(prompt_content(&event, &json!({}), false)).unwrap(),
-            availability("not_requested")
+            pjson(&ev, json!({"prompt": "not supported"}), true),
+            avail("unsupported")
         );
+        assert_eq!(pjson(&ev, json!({}), false), avail("not_requested"));
     }
-    let maximum = maximum_json_bytes();
+    let max = maximum_json_bytes();
     assert_eq!(
-        serde_json::to_value(prompt_content(
-            &submit,
-            &json!({"prompt":"x".repeat(maximum + 1)}),
-            true
-        ))
-        .unwrap(),
-        availability("too_large")
+        pjson(&submit, json!({"prompt": "x".repeat(max + 1)}), true),
+        avail("too_large")
     );
-    for prompt_large in [true, false] {
-        let large = HookContent::Available {
-            text: "x".repeat(maximum),
-        };
-        let (reply, prompt) = if prompt_large {
-            (HookContent::Unsupported, large)
-        } else {
-            (large, NotRequested)
-        };
-        let bytes = consumer::delivery_bytes(&outcome, reply, prompt).unwrap();
-        assert!(bytes.len() <= maximum);
-        let delivery: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            delivery[if prompt_large { "prompt" } else { "reply" }],
-            availability("too_large")
-        );
-        assert_eq!(
-            delivery[if prompt_large { "reply" } else { "prompt" }],
-            json!({"availability":if prompt_large { "unsupported" } else { "not_requested" }})
-        );
-    }
-    let bytes = consumer::delivery_bytes(
-        &outcome,
-        HookContent::Available {
-            text: "x".repeat(maximum),
-        },
-        HookContent::Available {
-            text: "y".repeat(maximum),
-        },
-    )
-    .unwrap();
-    let delivery: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(delivery["reply"], availability("too_large"));
-    assert_eq!(delivery["prompt"], availability("too_large"));
+    let check_large = |r, p, r_st, p_st| {
+        let d = bounded_delivery(&outcome, r, p);
+        assert_fields(&d, json!({"reply": avail(r_st), "prompt": avail(p_st)}));
+    };
+    let lc = || large_content(max);
+    check_large(HookContent::Unsupported, lc(), "unsupported", "too_large");
+    check_large(lc(), NotRequested, "too_large", "not_requested");
+    let big_y = HookContent::Available {
+        text: "y".repeat(max),
+    };
+    check_large(lc(), big_y, "too_large", "too_large");
     let mut oversized = outcome;
     let persistence = oversized.persistence.clone();
-    for field in ["native_state", "activity", "lifecycle"] {
-        for value in [Persistence::Rejected, Persistence::Unconfirmed] {
+    for i in 0..3 {
+        for v in [Persistence::Rejected, Persistence::Unconfirmed] {
             oversized.persistence = persistence.clone();
-            match field {
-                "native_state" => oversized.persistence.native_state = value,
-                "activity" => oversized.persistence.activity = value,
-                "lifecycle" => oversized.persistence.lifecycle = value,
-                _ => unreachable!(),
-            }
-            assert!(
-                consumer::delivery_bytes(
-                    &oversized,
-                    NotRequested,
-                    HookContent::Available {
-                        text: "SYNTHETIC-BLOCKED".into()
-                    }
-                )
-                .is_err()
-            );
+            let slot = match i {
+                0 => &mut oversized.persistence.native_state,
+                1 => &mut oversized.persistence.activity,
+                _ => &mut oversized.persistence.lifecycle,
+            };
+            *slot = v;
+            let blocked = HookContent::Available {
+                text: "SYNTHETIC-BLOCKED".into(),
+            };
+            assert!(consumer::delivery_bytes(&oversized, NotRequested, blocked).is_err());
         }
     }
     oversized.persistence = persistence;
-    oversized.admission.as_mut().unwrap().source_event = "x".repeat(maximum);
+    oversized.admission.as_mut().unwrap().source_event = "x".repeat(max);
     assert!(matches!(
         consumer::delivery_bytes(&oversized, NotRequested, HookContent::Absent),
         Err(consumer::NotDispatchedReason::EnvelopeTooLarge)
@@ -431,110 +293,73 @@ fn prompt_availability_and_independent_requests_are_exact() {
 
 #[test]
 fn prompt_cli_opt_in_limits_and_rejection_do_not_leak_content() {
-    let setup = bound("claude");
-    let sink = setup._scratch.0.join("prompt.json");
-    let consumer = executable(
-        &setup,
-        "prompt-sink",
-        &format!("/bin/cat > '{}'", sink.display()),
-    );
-    let payload = json!({"hook_event_name":"UserPromptSubmit", "session_id":SESSION, "prompt":"SYNTHETIC-PROMPT-SENTINEL"});
-    for (flags, expected) in [
-        (vec![], availability("not_requested")),
-        (vec!["--include-reply"], availability("not_requested")),
-        (
-            vec!["--include-prompt", "--include-reply"],
-            json!({"availability":"available", "text":"SYNTHETIC-PROMPT-SENTINEL"}),
-        ),
-    ] {
+    let fx = bound("claude");
+    let sink = fx._scratch.0.join("prompt.json");
+    let consumer = fx.write_executable("prompt-sink", &format!("/bin/cat > '{}'", sink.display()));
+    let sentinel = "SYNTHETIC-PROMPT-SENTINEL";
+    let input =
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": SESSION, "prompt": sentinel});
+    let send = |f: &Fixture, body: &Value, flags: &[&str]| {
         let mut args = STRICT_CONSUMER.to_vec();
-        args.extend(flags);
-        let output = hook(
-            &setup,
-            "claude",
-            &payload,
-            std::slice::from_ref(&consumer),
-            &args,
-        );
-        assert!(output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC-PROMPT-SENTINEL"));
-        let delivery = json_record(&sink);
-        assert_eq!(delivery["prompt"], expected);
-        fs::remove_file(&sink).unwrap();
-    }
-    let maximum = maximum_json_bytes();
-    let mut large = payload.clone();
-    // Native JSON fits, but the admitted scope/persistence envelope does not.
-    large["prompt"] = json!("x".repeat(maximum - 200));
-    assert!(serde_json::to_vec(&large).unwrap().len() < maximum);
-    let args = [
-        "--consumer-timeout-ms",
-        "10000",
-        "--include-prompt",
-        "--include-reply",
-        "--strict",
-    ];
-    let send = |setup: &Setup, input: &Value| {
-        hook(
-            setup,
-            "claude",
-            input,
-            std::slice::from_ref(&consumer),
-            &args,
-        )
+        args.extend_from_slice(flags);
+        hook(f, "claude", body, std::slice::from_ref(&consumer), &args)
     };
-    let output = send(&setup, &large);
-    assert!(output.status.success());
-    let delivery = json_record(&sink);
-    assert_eq!(delivery["prompt"], availability("too_large"));
-    assert_eq!(delivery["reply"], availability("unsupported"));
-    fs::remove_file(&sink).unwrap();
-    large["prompt"] = json!("x".repeat(maximum));
-    assert!(!send(&setup, &large).status.success());
-    assert!(!sink.exists());
-    // A lifecycle file a newer writer wrote is refused, never overwritten.
-    write_future_lifecycle(&setup);
-    let output = send(&setup, &payload);
-    assert!(!output.status.success());
-    assert!(!sink.exists());
-    assert!(!String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC-PROMPT-SENTINEL"));
-    assert_no_content(
-        &state_root(&setup.env).unwrap(),
-        "SYNTHETIC-PROMPT-SENTINEL",
+    let check_flags = |flags: &[&str], expected: Value| {
+        let out = send(&fx, &input, flags);
+        assert!(out.status.success() && out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(sentinel));
+        assert_eq!(json_record(&sink)["prompt"], expected);
+        fs::remove_file(&sink).unwrap();
+    };
+    check_flags(&[], avail("not_requested"));
+    check_flags(&["--include-reply"], avail("not_requested"));
+    let both = ["--include-prompt", "--include-reply"];
+    check_flags(
+        &both,
+        json!({"availability": "available", "text": sentinel}),
     );
-
+    let max = maximum_json_bytes();
+    let mut large = input.clone();
+    // Native JSON fits, but the admitted scope/persistence envelope does not.
+    large["prompt"] = json!("x".repeat(max - 200));
+    assert!(serde_json::to_vec(&large).unwrap().len() < max);
+    assert!(send(&fx, &large, &both).status.success());
+    let exp = json!({"prompt": avail("too_large"), "reply": avail("unsupported")});
+    assert_fields(&json_record(&sink), exp);
+    fs::remove_file(&sink).unwrap();
+    large["prompt"] = json!("x".repeat(max));
+    assert!(!send(&fx, &large, &both).status.success() && !sink.exists());
+    // A lifecycle file a newer writer wrote is refused, never overwritten.
+    fx.write("lifecycle.json", r#"{"schema":99}"#);
+    let out = send(&fx, &input, &both);
+    assert!(!out.status.success() && !sink.exists());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(sentinel));
+    assert_no_sentinel_under(&fx.state_root(), sentinel);
     // Distinguishable chunks expose a skipped or repeated short write.
     let fresh = bound("claude");
-    large["prompt"] = json!((0..maximum / 16).map(|i| i.to_string()).collect::<String>());
-    assert!(send(&fresh, &large).status.success());
-    assert!(json_record(&sink)["prompt"]["text"] == large["prompt"]);
+    large["prompt"] = json!((0..max / 16).map(|i| i.to_string()).collect::<String>());
+    assert!(send(&fresh, &large, &both).status.success());
+    assert_eq!(json_record(&sink)["prompt"]["text"], large["prompt"]);
 }
 
 #[test]
 fn rejected_and_partial_native_application_never_dispatch() {
-    let setup = bound("claude");
+    let fx = bound("claude");
     // A lifecycle file a newer writer wrote is refused, never overwritten.
-    write_future_lifecycle(&setup);
-    let event = event("claude", "Stop", SESSION, json!({}));
-    let outcome = apply(&setup, &event, "00000000000000000300");
+    fx.write("lifecycle.json", r#"{"schema":99}"#);
+    let ev = fx.ev("Stop", json!({}));
+    let outcome = fx.outcome("Stop", json!({}), 300);
     assert_eq!(outcome.persistence.native_state, Persistence::Confirmed);
     assert_eq!(outcome.persistence.activity, Persistence::Confirmed);
     assert_eq!(outcome.persistence.lifecycle, Persistence::Rejected);
     assert!(consumer::delivery_bytes(&outcome, NotRequested, NotRequested).is_err());
-    let mut stale = setup.env.clone();
-    stale.insert(
-        "WEZTERM_ATTENTION_LAUNCH_ID".into(),
-        Uuid::new_v4().to_string(),
-    );
-    let outcome =
-        apply_provider_event_with_outcome(&event, &stale, "00000000000000000400", &setup.ports());
-    assert!(outcome.admission.is_none());
-    let mut legacy = setup.env.clone();
+    let stale = fx.with_launch_id(Uuid::new_v4().to_string());
+    let mut legacy = fx.env.clone();
     legacy.remove("WEZTERM_ATTENTION_LAUNCH_ID");
-    let outcome =
-        apply_provider_event_with_outcome(&event, &legacy, "00000000000000000500", &setup.ports());
-    assert!(outcome.admission.is_none());
+    for (env, at) in [(&stale, 400), (&legacy, 500)] {
+        let out = apply_provider_event_with_outcome(&ev, env, &ns20(at), &fx.ports());
+        assert!(out.admission.is_none());
+    }
 }
 
 // An invalid lifecycle file, or one naming another provider, is moved aside
@@ -543,29 +368,23 @@ fn rejected_and_partial_native_application_never_dispatch() {
 #[test]
 fn an_invalid_lifecycle_file_is_started_again_and_its_event_delivered() {
     for case in ["corrupt", "foreign"] {
-        let setup = bound("claude");
-        let path = setup.binding_dir("claude", SESSION).join("lifecycle.json");
+        let fx = bound("claude");
         let content = if case == "corrupt" {
             b"invalid".to_vec()
         } else {
-            setup.apply(
-                &event(
-                    "claude",
-                    "PreToolUse",
-                    SESSION,
-                    json!({"tool_name":"Bash","tool_use_id":"tool-1"}),
-                ),
-                "00000000000000000300",
+            fx.hook(
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": "tool-1"}),
+                300,
             );
-            let mut snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            snapshot["provider"] = json!("codex");
-            snapshot["pools"] =
-                json!({"requests":{"observations":[]},"general":{"observations":[]}});
-            serde_json::to_vec(&snapshot).unwrap()
+            let mut snap = fx.json("lifecycle.json");
+            snap["provider"] = json!("codex");
+            snap["pools"] =
+                json!({"requests": {"observations": []}, "general": {"observations": []}});
+            serde_json::to_vec(&snap).unwrap()
         };
-        fs::write(&path, &content).unwrap();
-        let stop = event("claude", "Stop", SESSION, json!({}));
-        let outcome = apply(&setup, &stop, "00000000000000000400");
+        let path = fx.write("lifecycle.json", &content);
+        let outcome = fx.outcome("Stop", json!({}), 400);
         assert_eq!(
             outcome.persistence.lifecycle,
             Persistence::Confirmed,
@@ -575,82 +394,77 @@ fn an_invalid_lifecycle_file_is_started_again_and_its_event_delivered() {
             consumer::delivery_bytes(&outcome, NotRequested, NotRequested).is_ok(),
             "{case}"
         );
-        let diagnostic = outcome.result.as_ref().unwrap().diagnostic.clone().unwrap();
-        assert_eq!(
-            (diagnostic.code.as_str(), diagnostic.message.as_str()),
-            (
-                "record_invalid",
-                "an invalid lifecycle snapshot was moved aside and started again"
-            ),
-            "{case}"
+        let d = outcome
+            .result
+            .as_ref()
+            .unwrap()
+            .diagnostic
+            .as_ref()
+            .unwrap();
+        assert_eq!(d.code.as_str(), "record_invalid", "{case}");
+        let msg = "an invalid lifecycle snapshot was moved aside and started again";
+        assert_eq!(d.message, msg, "{case}");
+        assert_quarantined(&path, Some(&content));
+        let snap = fx.json("lifecycle.json");
+        let floor = ns20(399);
+        assert_fields(
+            &snap,
+            json!({"provider": "claude", "pools": {"requests": {"retention_floor_mono_ns": floor}, "general": {"retention_floor_mono_ns": floor}}}),
         );
-        let aside = super::child_presence::moved_aside(&path);
-        assert_eq!(aside.len(), 1, "{case}");
-        assert_eq!(fs::read(&aside[0]).unwrap(), content, "{case}");
-        let snapshot: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(snapshot["provider"], "claude", "{case}");
-        for pool in ["requests", "general"] {
-            assert_eq!(
-                snapshot["pools"][pool]["retention_floor_mono_ns"], "00000000000000000399",
-                "{case}: {pool}"
-            );
-        }
-        let observations = [
-            &snapshot["pools"]["requests"]["observations"],
-            &snapshot["pools"]["general"]["observations"],
-        ]
-        .iter()
-        .map(|pool| pool.as_array().unwrap().len())
-        .sum::<usize>();
-        assert_eq!(observations, 1, "{case}");
+        let obs: usize = ["requests", "general"]
+            .iter()
+            .map(|p| snap["pools"][p]["observations"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(obs, 1, "{case}");
     }
 }
 
 #[test]
 fn non_lifecycle_mutations_have_explicit_native_persistence() {
     for (provider, name, patch) in [
-        ("claude", "SessionStart", json!({"source":"startup"})),
-        ("claude", "SessionEnd", json!({"reason":"other"})),
-        ("pi", "bus", json!({"state":"review"})),
-        ("pi", "bus", json!({"state":"clear"})),
+        ("claude", "SessionStart", json!({"source": "startup"})),
+        ("claude", "SessionEnd", json!({"reason": "other"})),
+        ("pi", "bus", json!({"state": "review"})),
+        ("pi", "bus", json!({"state": "clear"})),
     ] {
-        let setup = bound(provider);
-        let event = event(provider, name, SESSION, patch);
-        let outcome = apply(&setup, &event, "00000000000000000300");
+        let fx = bound(provider);
+        let outcome = fx.outcome(name, patch, 300);
         assert_eq!(
             outcome.persistence.native_state,
             Persistence::Confirmed,
             "{provider}/{name}"
         );
-        assert_eq!(outcome.persistence.lifecycle, Persistence::NotRequested);
-        let delivery = delivery(&outcome, NotRequested, NotRequested).unwrap();
-        assert!(delivery.get("observation_id").is_none());
+        assert_eq!(
+            outcome.persistence.lifecycle,
+            Persistence::NotRequested,
+            "{provider}/{name}"
+        );
+        assert!(
+            delivery(&outcome, NotRequested, NotRequested)
+                .unwrap()
+                .get("observation_id")
+                .is_none()
+        );
     }
 }
 
 #[test]
 fn delivery_retains_admitted_identity_after_rotation_and_duplicates_are_distinct() {
-    let mut setup = bound("claude");
-    let event = event("claude", "UserPromptSubmit", SESSION, json!({}));
-    let outcome = apply(&setup, &event, "00000000000000000300");
-    let old = setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].clone();
-    setup.env.insert(
-        "WEZTERM_ATTENTION_LAUNCH_ID".into(),
-        Uuid::new_v4().to_string(),
-    );
-    setup.clock.monotonic = "00000000000000000400";
-    setup.claim();
-    let a = delivery(
-        &outcome,
-        NotRequested,
-        HookContent::Available {
-            text: "SYNTHETIC-ROTATED".into(),
-        },
-    )
-    .unwrap();
+    let mut fx = bound("claude");
+    let outcome = fx.outcome("UserPromptSubmit", json!({}), 300);
+    let old = fx.launch_id().to_owned();
+    fx.env = fx.with_launch_id(Uuid::new_v4().to_string());
+    fx.clock.monotonic = "00000000000000000400";
+    fx.claim();
+    let prompt = HookContent::Available {
+        text: "SYNTHETIC-ROTATED".into(),
+    };
+    let a = delivery(&outcome, NotRequested, prompt).unwrap();
     let b = delivery(&outcome, NotRequested, NotRequested).unwrap();
-    assert_eq!(a["scope"]["launch_id"], old);
-    assert_eq!(a["prompt"]["text"], "SYNTHETIC-ROTATED");
+    assert_fields(
+        &a,
+        json!({"scope": {"launch_id": old}, "prompt": {"text": "SYNTHETIC-ROTATED"}}),
+    );
     assert_ne!(a["delivery_id"], b["delivery_id"]);
 }
 
@@ -659,20 +473,19 @@ fn delivery_names_the_session_file_the_callback_named() {
     for (provider, name, patch, expected) in [
         ("claude", "Stop", json!({}), Some("/tmp/session.jsonl")),
         // As of Codex 0.162.0, Stop's `transcript_path` is nullable.
-        ("codex", "Stop", json!({"transcript_path":null}), None),
+        ("codex", "Stop", json!({"transcript_path": null}), None),
         (
             "pi",
             "bus",
-            json!({"state":"review"}),
+            json!({"state": "review"}),
             Some("/tmp/pi.jsonl"),
         ),
     ] {
-        let setup = bound(provider);
-        let event = event(provider, name, SESSION, patch);
-        let outcome = apply(&setup, &event, "00000000000000000300");
-        let delivery = super::self_claim::delivered(&outcome).expect("the event is delivered");
+        let fx = bound(provider);
+        let delivered =
+            super::self_claim::delivered(&fx.outcome(name, patch, 300)).expect("delivered");
         assert_eq!(
-            delivery.get("transcript_path").and_then(Value::as_str),
+            delivered.get("transcript_path").and_then(Value::as_str),
             expected,
             "{provider} {name}"
         );
@@ -681,39 +494,25 @@ fn delivery_names_the_session_file_the_callback_named() {
 
 #[test]
 fn malformed_consumer_arguments_fail_before_native_application() {
-    let setup = bound("claude");
-    let payload = json!({"hook_event_name":"Stop","session_id":SESSION});
+    let fx = bound("claude");
+    let input = json!({"hook_event_name": "Stop", "session_id": SESSION});
     for (path, extra) in [
-        ("relative", vec!["--consumer-timeout-ms", "100"]),
-        ("/missing", vec![]),
-        ("/missing", vec!["--consumer-timeout-ms", "0"]),
+        ("relative", &["--consumer-timeout-ms", "100"][..]),
+        ("/missing", &[]),
+        ("/missing", &["--consumer-timeout-ms", "0"]),
     ] {
-        let output = hook(&setup, "claude", &payload, &[PathBuf::from(path)], &extra);
-        assert_eq!(output.status.code(), Some(0));
-        assert!(output.stdout.is_empty());
-        assert!(
-            !setup
-                .binding_dir("claude", SESSION)
-                .join("activity.json")
-                .exists()
-        );
+        let out = hook(&fx, "claude", &input, &[PathBuf::from(path)], extra);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stdout.is_empty() && !fx.has("activity.json"));
     }
 }
 
-fn apply_running_turn_prompt(
-    setup: &Setup,
-    provider: &str,
-    id_field: &str,
-    prompt: &str,
-    at: &str,
-) -> HookOutcome {
-    let submit = event(
-        provider,
+fn running_turn_prompt(fx: &Fixture, id_field: &str, prompt: &str, at: u64) -> HookOutcome {
+    fx.outcome(
         "UserPromptSubmit",
-        SESSION,
-        json!({ "prompt": prompt, id_field: "turn-1" }),
-    );
-    apply(setup, &submit, at)
+        json!({"prompt": prompt, id_field: "turn-1"}),
+        at,
+    )
 }
 
 // A prompt typed while a turn runs carries that turn's id, and the general
@@ -723,27 +522,21 @@ fn apply_running_turn_prompt(
 #[test]
 fn a_prompt_typed_while_the_turn_runs_reaches_consumers_with_its_turn_id() {
     for (provider, id_field) in [("codex", "turn_id"), ("claude", "prompt_id")] {
-        let setup = bound(provider);
-        let mut delivered = Vec::new();
-        for (prompt, at) in [
-            ("start the work", "00000000000000000300"),
-            ("and also this", "00000000000000000400"),
-        ] {
-            let outcome = apply_running_turn_prompt(&setup, provider, id_field, prompt, at);
+        let fx = bound(provider);
+        let mut ids = Vec::new();
+        for (prompt, at) in [("start the work", 300), ("and also this", 400)] {
+            let outcome = running_turn_prompt(&fx, id_field, prompt, at);
             assert_eq!(
                 outcome.persistence.lifecycle,
                 Persistence::Confirmed,
                 "{provider} {prompt}"
             );
-            let delivery = delivery(&outcome, NotRequested, NotRequested)
-                .unwrap_or_else(|reason| panic!("{provider} {prompt}: {reason:?}"));
-            delivered.push(delivery);
-        }
-        for delivery in &delivered {
-            assert_eq!(delivery["correlation"]["turn_id"], "turn-1", "{provider}");
+            let d = delivery(&outcome, NotRequested, NotRequested).unwrap();
+            assert_eq!(d["correlation"]["turn_id"], "turn-1", "{provider}");
+            ids.push(d["observation_id"].clone());
         }
         assert_ne!(
-            delivered[0]["observation_id"], delivered[1]["observation_id"],
+            ids[0], ids[1],
             "{provider}: each prompt keeps its own observation id"
         );
     }
@@ -758,45 +551,31 @@ fn a_prompt_typed_while_the_turn_runs_reaches_consumers_with_its_turn_id() {
 #[test]
 fn a_prompt_typed_while_the_turn_runs_reaches_consumers_only_once_its_record_is_written() {
     for (provider, id_field) in [("codex", "turn_id"), ("claude", "prompt_id")] {
-        let setup = bound(provider);
-        let apply = |prompt, at| apply_running_turn_prompt(&setup, provider, id_field, prompt, at);
-        apply("start the work", "00000000000000000300");
-        let record = setup.binding_dir(provider, SESSION).join("prompts.json");
-        let flag = |flag: &str| {
-            assert!(
-                Command::new("chflags")
-                    .arg(flag)
-                    .arg(&record)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        };
-        flag("uchg");
-        let unwritten = apply("and also this", "00000000000000000400");
-        flag("nouchg");
+        let fx = bound(provider);
+        running_turn_prompt(&fx, id_field, "start the work", 300);
+        let record = fx.file("prompts.json");
+        let unwritten = with_immutable_file(&record, || {
+            running_turn_prompt(&fx, id_field, "and also this", 400)
+        });
         assert_eq!(
             unwritten.persistence.lifecycle,
             Persistence::Unconfirmed,
             "{provider}"
         );
         assert!(unwritten.observation_id.is_none(), "{provider}");
-        assert!(
-            matches!(
-                consumer::delivery_bytes(&unwritten, NotRequested, NotRequested),
-                Err(consumer::NotDispatchedReason::LifecycleUnconfirmed)
-            ),
-            "{provider}"
-        );
-        let written = apply("and this too", "00000000000000000500");
+        assert!(matches!(
+            consumer::delivery_bytes(&unwritten, NotRequested, NotRequested),
+            Err(consumer::NotDispatchedReason::LifecycleUnconfirmed)
+        ));
+        let written = running_turn_prompt(&fx, id_field, "and this too", 500);
         assert_eq!(
             written.persistence.lifecycle,
             Persistence::Confirmed,
             "{provider}"
         );
-        let prompts: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        let latest = fx.json("prompts.json")["latest"]["observation_id"].clone();
         assert_eq!(
-            prompts["latest"]["observation_id"].as_str(),
+            latest.as_str(),
             written.observation_id.as_deref(),
             "{provider}"
         );

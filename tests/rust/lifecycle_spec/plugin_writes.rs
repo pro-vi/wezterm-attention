@@ -8,138 +8,175 @@ use super::*;
 const LAUNCH: &str = "00000000-0000-4000-8000-000000000401";
 const OTHER_LAUNCH: &str = "00000000-0000-4000-8000-000000000499";
 
-fn bound() -> Setup {
-    Setup::started("claude", "plugin")
-}
-
-/// `attention plugin <action>` for the pane the setup claimed, as the plugin
-/// runs it: the state root handed over, and nothing of the pane's own.
-fn plugin(setup: &Setup, action: &str, launch_id: &str, extra: &[&str]) -> (i32, Value) {
-    let (address, _) = pane_address(&setup.env).expect("address");
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+/// `attention plugin <action>` for `setup`'s pane, handing over only the state
+/// root and nothing of the pane's own environment.
+fn run_plugin(
+    setup: &Setup,
+    action: &str,
+    realm: Option<&str>,
+    launch: Option<&str>,
+    extra: &[&str],
+) -> (i32, Value) {
+    let (addr, _) = pane_address(&setup.env).expect("address");
+    let mut args = vec![
+        "plugin",
+        action,
+        "--realm-id",
+        realm.unwrap_or(&addr.realm_id),
+        "--incarnation-id",
+        &addr.incarnation_id,
+        "--pane-id",
+        &addr.pane_id,
+    ];
+    if let Some(id) = launch {
+        args.extend(["--launch-id", id]);
+    }
+    args.extend(extra);
+    let out = Command::new(env!("CARGO_BIN_EXE_attention"))
         .env_clear()
         .env("HOME", &setup.env["HOME"])
         .env("WEZTERM_ATTENTION_DIR", &setup.env["WEZTERM_ATTENTION_DIR"])
-        .args(["plugin", action])
-        .args(["--realm-id", &address.realm_id])
-        .args(["--incarnation-id", &address.incarnation_id])
-        .args(["--pane-id", &address.pane_id])
-        .args(["--launch-id", launch_id])
-        .args(extra)
+        .args(&args)
         .output()
         .expect("run plugin command");
-    let response = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+    let res = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
         panic!(
             "plugin {action} printed no envelope: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         )
     });
-    (output.status.code().expect("exit code"), response)
+    (out.status.code().expect("exit code"), res)
 }
 
-fn review_path(setup: &Setup, owner: &str) -> PathBuf {
-    let (address, _) = pane_address(&setup.env).unwrap();
-    pane_dir(&state_root(&setup.env).unwrap(), &address)
-        .join("reviews")
-        .join(format!(
-            "{}.json",
-            wezterm_attention::protocol::sha256_hex(owner.as_bytes())
-        ))
+#[track_caller]
+fn check_ok((code, res): (i32, Value), disposition: &str) -> Value {
+    assert_eq!(code, 0, "{res}");
+    assert_eq!(res["result"]["disposition"], disposition, "{res}");
+    res
 }
 
-fn mute_path(setup: &Setup) -> PathBuf {
-    let (address, _) = pane_address(&setup.env).unwrap();
-    pane_dir(&state_root(&setup.env).unwrap(), &address).join("mute.json")
+#[track_caller]
+fn check_err((code, res): (i32, Value), diag: &str) {
+    assert_eq!(code, 1, "{res}");
+    assert_eq!(res["diagnostics"][0]["code"], diag, "{res}");
 }
 
-/// The current activity's event id, after a Stop.
-fn stopped(setup: &Setup, observation: &str) -> String {
-    setup.apply(
-        &event(
-            "claude",
-            "Stop",
-            "plugin",
-            json!({"stop_hook_active":false}),
-        ),
-        observation,
-    );
-    let activity = json_record(&setup.binding_dir("claude", "plugin").join("activity.json"));
-    assert_eq!(activity["type"], "stop");
-    activity["event_id"].as_str().expect("event id").to_owned()
+fn future_review(address: Value, event_id: &str) -> Value {
+    json!({"kind": "review", "schema": 999, "address": address, "owner_id": "user", "owner_key": key_hex("user"), "event_id": event_id})
+}
+
+struct Client(Fixture);
+
+impl std::ops::Deref for Client {
+    type Target = Fixture;
+    fn deref(&self) -> &Fixture {
+        &self.0
+    }
+}
+
+impl Client {
+    fn bound() -> Self {
+        Self(Fixture::started("claude", "plugin"))
+    }
+    fn run(&self, action: &str, launch: &str, extra: &[&str]) -> (i32, Value) {
+        run_plugin(self, action, None, Some(launch), extra)
+    }
+    #[track_caller]
+    fn ok(&self, action: &str, disposition: &str) -> Value {
+        check_ok(self.run(action, LAUNCH, &[]), disposition)
+    }
+    #[track_caller]
+    fn ok_with(&self, action: &str, launch: &str, extra: &[&str], disposition: &str) -> Value {
+        check_ok(self.run(action, launch, extra), disposition)
+    }
+    #[track_caller]
+    fn err(&self, action: &str, launch: &str, extra: &[&str], diag: &str) {
+        check_err(self.run(action, launch, extra), diag);
+    }
+    #[track_caller]
+    fn locked(&self, lock: &Path, action: &str, extra: &[&str]) -> (i32, Value) {
+        with_lock(lock, Duration::from_secs(5), || {
+            Ok(self.run(action, LAUNCH, extra))
+        })
+        .unwrap()
+    }
+    #[track_caller]
+    fn locked_unavailable(&self, lock: &Path, action: &str, extra: &[&str]) -> Duration {
+        let started = std::time::Instant::now();
+        check_err(self.locked(lock, action, extra), "probe_unavailable");
+        started.elapsed()
+    }
+    #[track_caller]
+    fn assert_locked_pair(&self, locks: &[PathBuf], set: &str, clear: &str, file: &Path) {
+        for lock in locks {
+            self.locked_unavailable(lock, set, &[]);
+            assert!(!file.exists());
+        }
+        self.run(set, LAUNCH, &[]);
+        for lock in locks {
+            assert_eq!(self.locked(lock, clear, &[]).0, 1);
+            assert!(file.exists());
+        }
+    }
+    fn user_review(&self) -> PathBuf {
+        self.review_path("user")
+    }
+    fn mute(&self) -> PathBuf {
+        self.pane_dir().join("mute.json")
+    }
+    /// The current activity's event id, after a Stop.
+    fn stopped(&self, at: u64) -> String {
+        self.stop(at);
+        let a = self.json("activity.json");
+        assert_eq!(a["type"], "stop");
+        a["event_id"].as_str().expect("event id").to_owned()
+    }
 }
 
 #[test]
 fn the_plugin_sets_and_clears_the_users_review_on_the_pane_it_names() {
-    let setup = bound();
-    let (code, response) = plugin(&setup, "set-review", LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(response["command"], "plugin set-review");
-    assert_eq!(response["status"], "ok");
-    assert_eq!(response["result"]["disposition"], "applied");
-    let review = json_record(&review_path(&setup, "user"));
-    assert_eq!(review["owner_id"], "user");
-    assert_eq!(review["event_id"], response["result"]["event_id"]);
-
-    let (code, response) = plugin(&setup, "clear-review", LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(response["result"]["disposition"], "applied");
-    assert!(!review_path(&setup, "user").exists());
-    let (_, again) = plugin(&setup, "clear-review", LAUNCH, &[]);
-    assert_eq!(again["result"]["disposition"], "skipped");
+    let c = Client::bound();
+    let res = c.ok("set-review", "applied");
+    assert_fields(
+        &res,
+        json!({"command": "plugin set-review", "status": "ok"}),
+    );
+    assert_fields(
+        &json_record(&c.user_review()),
+        json!({"owner_id": "user", "event_id": res["result"]["event_id"]}),
+    );
+    c.ok("clear-review", "applied");
+    assert!(!c.user_review().exists());
+    c.ok("clear-review", "skipped");
 }
 
 // A reader shows nothing for a pane whose claim is not the launch the pane
 // published, so a flag written then would light nothing.
 #[test]
 fn the_users_review_is_refused_where_the_claim_names_another_launch() {
-    let setup = bound();
-    let (code, response) = plugin(&setup, "set-review", OTHER_LAUNCH, &[]);
-    assert_eq!(code, 1, "{response}");
-    assert_eq!(response["diagnostics"][0]["code"], "claim_stale");
-    assert!(!review_path(&setup, "user").exists());
+    let c = Client::bound();
+    c.err("set-review", OTHER_LAUNCH, &[], "claim_stale");
+    assert!(!c.user_review().exists());
 }
 
 #[test]
 fn the_plugin_leaves_no_trace_on_a_pane_with_no_records() {
     let setup = Setup::new();
-    let (address, _) = pane_address(&setup.env).unwrap();
-    let pane = pane_dir(&state_root(&setup.env).unwrap(), &address);
+    let pane = setup.pane_dir();
     assert!(!pane.exists(), "the pane starts with no records");
-
-    let (code, response) = plugin(&setup, "set-review", LAUNCH, &[]);
-    assert_eq!(
-        (code, response["diagnostics"][0]["code"].as_str()),
-        (1, Some("claim_stale"))
-    );
-    let (code, response) = plugin(&setup, "clear-review", LAUNCH, &[]);
-    assert_eq!(
-        (code, response["result"]["disposition"].as_str()),
-        (0, Some("skipped"))
-    );
-    let (code, response) = plugin(&setup, "set-mute", LAUNCH, &[]);
-    assert_eq!(
-        (code, response["diagnostics"][0]["code"].as_str()),
-        (1, Some("claim_stale"))
-    );
-    let (code, response) = plugin(&setup, "clear-mute", LAUNCH, &[]);
-    assert_eq!(
-        (code, response["result"]["disposition"].as_str()),
-        (0, Some("skipped"))
-    );
-    let (code, response) = plugin(
-        &setup,
-        "acknowledge",
-        LAUNCH,
-        &[
-            "--activity-event-id",
-            "00000000-0000-4000-8000-000000000402",
-        ],
-    );
-    assert_eq!(
-        (code, response["diagnostics"][0]["code"].as_str()),
-        (1, Some("claim_stale"))
-    );
+    let call = |action, extra: &[&str]| run_plugin(&setup, action, None, Some(LAUNCH), extra);
+    for action in ["set-review", "set-mute"] {
+        check_err(call(action, &[]), "claim_stale");
+    }
+    for action in ["clear-review", "clear-mute"] {
+        check_ok(call(action, &[]), "skipped");
+    }
+    let ack = [
+        "--activity-event-id",
+        "00000000-0000-4000-8000-000000000402",
+    ];
+    check_err(call("acknowledge", &ack), "claim_stale");
     assert!(
         !pane.exists(),
         "no command creates the pane's directory or its locks"
@@ -150,15 +187,14 @@ fn the_plugin_leaves_no_trace_on_a_pane_with_no_records() {
 // two languages: each has to name the owner the other does.
 #[test]
 fn the_review_key_finds_the_flag_the_command_sets() {
-    let setup = bound();
+    let c = Client::bound();
     assert_eq!(
-        mark_clear::plugin_reader_answer(&setup, "user_review"),
+        mark_clear::plugin_reader_answer(&c, "user_review"),
         "user_review=false"
     );
-    let (code, response) = plugin(&setup, "set-review", LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
+    c.ok("set-review", "applied");
     assert_eq!(
-        mark_clear::plugin_reader_answer(&setup, "user_review"),
+        mark_clear::plugin_reader_answer(&c, "user_review"),
         "user_review=true"
     );
 }
@@ -167,144 +203,100 @@ fn the_review_key_finds_the_flag_the_command_sets() {
 // review key finds on disk is one the key can take back.
 #[test]
 fn the_users_review_is_withdrawn_whatever_launch_the_claim_names() {
-    let setup = bound();
-    let (code, response) = plugin(&setup, "set-review", LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
-    let (code, response) = plugin(&setup, "clear-review", OTHER_LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(response["result"]["disposition"], "applied");
-    assert!(!review_path(&setup, "user").exists());
+    let c = Client::bound();
+    c.ok("set-review", "applied");
+    c.ok_with("clear-review", OTHER_LAUNCH, &[], "applied");
+    assert!(!c.user_review().exists());
 }
 
 // The plugin is not a process in the pane: the launch it names is the one the
 // pane published, whichever kind of claim holds it.
 #[test]
 fn a_claim_an_agent_holds_for_itself_takes_the_users_review() {
-    let setup = bound();
-    self_claim::install(
-        &setup,
-        &self_claim::self_owned_claim(&setup, LAUNCH, AGENT_PID),
-    );
-    let (code, response) = plugin(&setup, "set-review", LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
-    assert!(review_path(&setup, "user").exists());
+    let c = Client::bound();
+    let claim = self_claim::self_owned_claim(&c, LAUNCH, AGENT_PID);
+    self_claim::install(&c, &claim);
+    c.ok("set-review", "applied");
+    assert!(c.user_review().exists());
 }
 
 // A review is withdrawn only by its owner.
 #[test]
 fn clearing_the_users_review_leaves_another_owners() {
-    let setup = bound();
-    apply_mark_review(&setup.env, "build").expect("build's review");
-    plugin(&setup, "set-review", LAUNCH, &[]);
-    let (code, response) = plugin(&setup, "clear-review", LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
-    assert!(!review_path(&setup, "user").exists());
-    assert!(review_path(&setup, "build").exists());
+    let c = Client::bound();
+    apply_mark_review(&c.env, "build").expect("build's review");
+    c.run("set-review", LAUNCH, &[]);
+    c.ok("clear-review", "applied");
+    assert!(!c.user_review().exists() && c.review_path("build").exists());
 }
 
 #[test]
 fn the_users_review_is_written_and_removed_only_under_the_review_locks() {
-    let setup = bound();
-    let (address, _) = pane_address(&setup.env).unwrap();
-    let pane = pane_dir(&state_root(&setup.env).unwrap(), &address);
-    let owner_lock = pane.join("reviews").join(format!(
-        ".{}.lock",
-        wezterm_attention::protocol::sha256_hex(b"user")
-    ));
-    for lock in [pane.join(".claim.lock"), owner_lock.clone()] {
-        let (code, response) = with_lock(&lock, Duration::from_secs(5), || {
-            Ok(plugin(&setup, "set-review", LAUNCH, &[]))
-        })
-        .unwrap();
-        assert_eq!(code, 1, "{response}");
-        assert_eq!(response["diagnostics"][0]["code"], "probe_unavailable");
-        assert!(!review_path(&setup, "user").exists());
-    }
-    plugin(&setup, "set-review", LAUNCH, &[]);
-    for lock in [pane.join(".claim.lock"), owner_lock] {
-        let (code, _) = with_lock(&lock, Duration::from_secs(5), || {
-            Ok(plugin(&setup, "clear-review", LAUNCH, &[]))
-        })
-        .unwrap();
-        assert_eq!(code, 1);
-        assert!(review_path(&setup, "user").exists());
-    }
+    let c = Client::bound();
+    let pane = c.pane_dir();
+    let locks = [
+        pane.join(".claim.lock"),
+        pane.join("reviews")
+            .join(format!(".{}.lock", key_hex("user"))),
+    ];
+    c.assert_locked_pair(&locks, "set-review", "clear-review", &c.user_review());
 }
 
 #[test]
 fn the_plugin_sets_and_clears_the_users_mute_on_the_pane_it_names() {
-    let setup = bound();
-    let (code, response) = plugin(&setup, "set-mute", LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(response["command"], "plugin set-mute");
-    assert_eq!(response["result"]["disposition"], "applied");
-    let (address, _) = pane_address(&setup.env).unwrap();
-    let mute = json_record(&mute_path(&setup));
-    assert_eq!(mute["kind"], "mute");
-    assert_eq!(mute["address"], json!(address));
-    assert_eq!(mute["event_id"], response["result"]["event_id"]);
+    let c = Client::bound();
+    let res = c.ok("set-mute", "applied");
+    assert_eq!(res["command"], "plugin set-mute");
+    let (addr, _) = pane_address(&c.env).unwrap();
+    let mute = json_record(&c.mute());
+    assert_fields(
+        &mute,
+        json!({"kind": "mute", "address": addr, "event_id": res["result"]["event_id"]}),
+    );
     wezterm_attention::protocol::validate_record(&mute, Some("mute")).expect("a valid mute");
-
-    let (code, response) = plugin(&setup, "clear-mute", LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(response["command"], "plugin clear-mute");
-    assert_eq!(response["result"]["disposition"], "applied");
-    assert!(!mute_path(&setup).exists());
-    let (_, again) = plugin(&setup, "clear-mute", LAUNCH, &[]);
-    assert_eq!(again["result"]["disposition"], "skipped");
+    assert_eq!(
+        c.ok("clear-mute", "applied")["command"],
+        "plugin clear-mute"
+    );
+    assert!(!c.mute().exists());
+    c.ok("clear-mute", "skipped");
 }
 
 // The mute follows the review's claim rule: setting it needs the launch the
 // pane published, and taking it back needs nothing, since it lights nothing.
 #[test]
 fn the_users_mute_is_set_only_under_the_published_launch_and_withdrawn_under_any() {
-    let setup = bound();
-    let (code, response) = plugin(&setup, "set-mute", OTHER_LAUNCH, &[]);
-    assert_eq!(code, 1, "{response}");
-    assert_eq!(response["diagnostics"][0]["code"], "claim_stale");
-    assert!(!mute_path(&setup).exists());
-
-    plugin(&setup, "set-mute", LAUNCH, &[]);
-    let (code, response) = plugin(&setup, "clear-mute", OTHER_LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(response["result"]["disposition"], "applied");
-    assert!(!mute_path(&setup).exists());
+    let c = Client::bound();
+    c.err("set-mute", OTHER_LAUNCH, &[], "claim_stale");
+    assert!(!c.mute().exists());
+    c.run("set-mute", LAUNCH, &[]);
+    c.ok_with("clear-mute", OTHER_LAUNCH, &[], "applied");
+    assert!(!c.mute().exists());
 }
 
 #[test]
 fn the_users_mute_is_written_and_removed_only_under_the_claim_lock() {
-    let setup = bound();
-    let (address, _) = pane_address(&setup.env).unwrap();
-    let lock = pane_dir(&state_root(&setup.env).unwrap(), &address).join(".claim.lock");
-    let (code, response) = with_lock(&lock, Duration::from_secs(5), || {
-        Ok(plugin(&setup, "set-mute", LAUNCH, &[]))
-    })
-    .unwrap();
-    assert_eq!(code, 1, "{response}");
-    assert_eq!(response["diagnostics"][0]["code"], "probe_unavailable");
-    assert!(!mute_path(&setup).exists());
-    plugin(&setup, "set-mute", LAUNCH, &[]);
-    let (code, _) = with_lock(&lock, Duration::from_secs(5), || {
-        Ok(plugin(&setup, "clear-mute", LAUNCH, &[]))
-    })
-    .unwrap();
-    assert_eq!(code, 1);
-    assert!(mute_path(&setup).exists());
+    let c = Client::bound();
+    c.assert_locked_pair(
+        &[c.pane_dir().join(".claim.lock")],
+        "set-mute",
+        "clear-mute",
+        &c.mute(),
+    );
 }
 
 // The command writes the mute and the plugin reads it, in two languages:
 // each has to name the file the other does.
 #[test]
 fn the_mute_key_and_the_tab_find_the_mute_the_command_sets() {
-    let setup = bound();
+    let c = Client::bound();
     assert_eq!(
-        mark_clear::plugin_reader_answer(&setup, "muted"),
+        mark_clear::plugin_reader_answer(&c, "muted"),
         "user_mute=false muted=false"
     );
-    let (code, response) = plugin(&setup, "set-mute", LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
+    c.ok("set-mute", "applied");
     assert_eq!(
-        mark_clear::plugin_reader_answer(&setup, "muted"),
+        mark_clear::plugin_reader_answer(&c, "muted"),
         "user_mute=true muted=true"
     );
 }
@@ -314,336 +306,202 @@ fn the_mute_key_and_the_tab_find_the_mute_the_command_sets() {
 // worked silences the turn's end.
 #[test]
 fn a_delivery_says_whether_the_user_has_muted_the_pane() {
-    let setup = bound();
-    let stop = |observation: &str| {
-        let outcome = wezterm_attention::lifecycle::apply_provider_event_with_outcome(
-            &event(
-                "claude",
-                "Stop",
-                "plugin",
-                json!({"stop_hook_active":false}),
-            ),
-            &setup.env,
-            observation,
-            &setup.ports(),
-        );
-        super::self_claim::delivered(&outcome).expect("the turn end is delivered")
+    let c = Client::bound();
+    let stop = |at| {
+        let out = c.outcome("Stop", json!({"stop_hook_active": false}), at);
+        super::self_claim::delivered(&out).expect("the turn end is delivered")
     };
-    assert_eq!(stop("00000000000000000300")["muted"], false);
-    let (code, response) = plugin(&setup, "set-mute", LAUNCH, &[]);
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(stop("00000000000000000310")["muted"], true);
-    plugin(&setup, "clear-mute", LAUNCH, &[]);
-    assert_eq!(stop("00000000000000000320")["muted"], false);
+    assert_eq!(stop(300)["muted"], false);
+    c.ok("set-mute", "applied");
+    assert_eq!(stop(310)["muted"], true);
+    c.run("clear-mute", LAUNCH, &[]);
+    assert_eq!(stop(320)["muted"], false);
 }
 
 #[test]
 fn the_plugin_acknowledges_the_activity_the_user_saw() {
-    let setup = bound();
-    let event_id = stopped(&setup, "00000000000000000300");
-    let wall_ns20 = || {
-        let elapsed = std::time::SystemTime::now()
+    let c = Client::bound();
+    let id = c.stopped(300);
+    let wall = || {
+        let d = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap();
-        format!("{:020}", elapsed.as_nanos())
+        format!("{:020}", d.as_nanos())
     };
-    let before = wall_ns20();
-    let (code, response) = plugin(
-        &setup,
-        "acknowledge",
-        LAUNCH,
-        &["--activity-event-id", &event_id],
+    let args = ["--activity-event-id", id.as_str()];
+    let before = wall();
+    let res = c.ok_with("acknowledge", LAUNCH, &args, "applied");
+    let after = wall();
+    assert_eq!(res["command"], "plugin acknowledge");
+    let ack = c.json("ack.json");
+    assert_fields(
+        &ack,
+        json!({
+            "activity_event_id": id, "target": c.json("activity.json")["target"],
+            "event_id": res["result"]["event_id"],
+        }),
     );
-    let after = wall_ns20();
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(response["command"], "plugin acknowledge");
-    assert_eq!(response["result"]["disposition"], "applied");
-    let directory = setup.binding_dir("claude", "plugin");
-    let ack = json_record(&directory.join("ack.json"));
-    assert_eq!(ack["activity_event_id"], event_id.as_str());
-    assert_eq!(
-        ack["target"],
-        json_record(&directory.join("activity.json"))["target"]
-    );
-    assert_eq!(ack["event_id"], response["result"]["event_id"]);
     // The UTC time the acknowledgement was written.
-    let written_at = ack["written_at_unix_ns"].as_str().unwrap();
+    let written = ack["written_at_unix_ns"].as_str().unwrap();
     assert!(
-        before.as_str() <= written_at && written_at <= after.as_str(),
-        "{before} <= {written_at} <= {after}"
+        before.as_str() <= written && written <= after.as_str(),
+        "{before} <= {written} <= {after}"
     );
-    let (_, again) = plugin(
-        &setup,
-        "acknowledge",
-        LAUNCH,
-        &["--activity-event-id", &event_id],
-    );
-    assert_eq!(again["result"]["disposition"], "skipped");
+    c.ok_with("acknowledge", LAUNCH, &args, "skipped");
 }
 
 // The user saw one activity; a newer one is still unseen, and acknowledging
 // the older one must not hide it.
 #[test]
 fn an_acknowledgement_for_an_activity_that_moved_on_writes_nothing() {
-    let setup = bound();
-    let seen = stopped(&setup, "00000000000000000300");
-    setup.apply(
-        &event("claude", "UserPromptSubmit", "plugin", json!({})),
-        "00000000000000000400",
-    );
-    let current = stopped(&setup, "00000000000000000500");
-    assert_ne!(seen, current);
-    let (code, response) = plugin(
-        &setup,
+    let c = Client::bound();
+    let seen = c.stopped(300);
+    c.plain("UserPromptSubmit", 400);
+    assert_ne!(seen, c.stopped(500));
+    c.ok_with(
         "acknowledge",
         LAUNCH,
         &["--activity-event-id", &seen],
+        "ignored",
     );
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(response["result"]["disposition"], "ignored");
-    assert!(
-        !setup
-            .binding_dir("claude", "plugin")
-            .join("ack.json")
-            .exists()
-    );
+    assert!(!c.has("ack.json"));
 }
 
 #[test]
 fn an_acknowledgement_is_refused_where_the_claim_names_another_launch() {
-    let setup = bound();
-    let event_id = stopped(&setup, "00000000000000000300");
-    let (code, response) = plugin(
-        &setup,
+    let c = Client::bound();
+    let id = c.stopped(300);
+    c.err(
         "acknowledge",
         OTHER_LAUNCH,
-        &["--activity-event-id", &event_id],
+        &["--activity-event-id", &id],
+        "claim_stale",
     );
-    assert_eq!(code, 1, "{response}");
-    assert_eq!(response["diagnostics"][0]["code"], "claim_stale");
-    assert!(
-        !setup
-            .binding_dir("claude", "plugin")
-            .join("ack.json")
-            .exists()
-    );
+    assert!(!c.has("ack.json"));
 }
 
 #[test]
 fn an_acknowledgement_is_written_only_under_the_activity_locks() {
-    let setup = bound();
-    let event_id = stopped(&setup, "00000000000000000300");
-    let root = state_root(&setup.env).unwrap();
-    let (address, _) = pane_address(&setup.env).unwrap();
+    let c = Client::bound();
+    let id = c.stopped(300);
+    let args = ["--activity-event-id", id.as_str()];
     for lock in [
-        launch_dir(&root, &address, LAUNCH).join(".lock"),
-        pane_dir(&root, &address).join(".claim.lock"),
+        c.launch_dir().join(".lock"),
+        c.pane_dir().join(".claim.lock"),
     ] {
-        let (code, response) = with_lock(&lock, Duration::from_secs(5), || {
-            Ok(plugin(
-                &setup,
-                "acknowledge",
-                LAUNCH,
-                &["--activity-event-id", &event_id],
-            ))
-        })
-        .unwrap();
-        assert_eq!(code, 1, "{response}");
-        assert_eq!(response["diagnostics"][0]["code"], "probe_unavailable");
+        c.locked_unavailable(&lock, "acknowledge", &args);
     }
-    assert!(
-        !setup
-            .binding_dir("claude", "plugin")
-            .join("ack.json")
-            .exists()
-    );
+    assert!(!c.has("ack.json"));
 }
 
 // The plugin waits for the answer on the GUI's thread, so a held lock costs
 // it a short wait, not the one a hook's agent can afford.
 #[test]
 fn a_plugin_write_behind_a_held_lock_answers_at_once() {
-    let setup = bound();
-    let event_id = stopped(&setup, "00000000000000000300");
-    let root = state_root(&setup.env).unwrap();
-    let (address, _) = pane_address(&setup.env).unwrap();
-    let cases: [(PathBuf, &str, &[&str]); 3] = [
-        (
-            launch_dir(&root, &address, LAUNCH).join(".lock"),
-            "acknowledge",
-            &["--activity-event-id", &event_id],
-        ),
-        (
-            pane_dir(&root, &address).join(".claim.lock"),
-            "acknowledge",
-            &["--activity-event-id", &event_id],
-        ),
-        (
-            pane_dir(&root, &address).join(".claim.lock"),
-            "set-review",
-            &[],
-        ),
-    ];
-    for (lock, action, extra) in cases {
-        let started = std::time::Instant::now();
-        let (code, response) = with_lock(&lock, Duration::from_secs(5), || {
-            Ok(plugin(&setup, action, LAUNCH, extra))
-        })
-        .unwrap();
-        let waited = started.elapsed();
-        assert_eq!(code, 1, "{response}");
-        assert_eq!(response["diagnostics"][0]["code"], "probe_unavailable");
+    let c = Client::bound();
+    let id = c.stopped(300);
+    let ack = ["--activity-event-id", id.as_str()];
+    let claim = c.pane_dir().join(".claim.lock");
+    let check = |lock: &Path, action, extra: &[&str]| {
+        let waited = c.locked_unavailable(lock, action, extra);
         assert!(
             waited < wezterm_attention::records::LOCK_TIMEOUT / 2,
             "plugin {action} waited {waited:?} behind {}",
             lock.display()
         );
-    }
+    };
+    check(&c.launch_dir().join(".lock"), "acknowledge", &ack);
+    check(&claim, "acknowledge", &ack);
+    check(&claim, "set-review", &[]);
 }
 
 #[test]
 fn the_plugin_command_refuses_a_target_it_cannot_name() {
-    let setup = bound();
-    let (code, response) = plugin(&setup, "set-review", "not-a-uuid", &[]);
-    assert_eq!(code, 2, "{response}");
-    assert_eq!(response["status"], "usage_error");
-    assert!(!review_path(&setup, "user").exists());
+    let c = Client::bound();
+    let (code, res) = c.run("set-review", "not-a-uuid", &[]);
+    assert_eq!(code, 2, "{res}");
+    assert_eq!(res["status"], "usage_error");
+    assert!(!c.user_review().exists());
 }
 
 // A record of a newer schema is not this version's to replace or remove.
 #[test]
 fn the_plugin_never_writes_over_a_record_it_cannot_read() {
-    let setup = bound();
-    let future = |mut record: Value| {
-        record["schema"] = json!(999);
-        serde_json::to_vec(&record).unwrap()
+    let c = Client::bound();
+    let addr = json!(pane_address(&c.env).unwrap().0);
+    let id = c.stopped(300);
+    let ack = ["--activity-event-id", id.as_str()];
+    let check = |path: PathBuf, record: Value, actions: &[&str], extra: &[&str]| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = write_json_bytes(&path, &record);
+        for action in actions {
+            c.err(action, LAUNCH, extra, "future_schema");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     };
-    let (address, _) = pane_address(&setup.env).unwrap();
-    let review = review_path(&setup, "user");
-    fs::create_dir_all(review.parent().unwrap()).unwrap();
-    let review_bytes = future(json!({
-        "kind": "review", "address": address, "owner_id": "user",
-        "owner_key": wezterm_attention::protocol::sha256_hex(b"user"),
-        "event_id": "00000000-0000-4000-8000-000000000501",
-    }));
-    fs::write(&review, &review_bytes).unwrap();
-    for action in ["set-review", "clear-review"] {
-        let (code, response) = plugin(&setup, action, LAUNCH, &[]);
-        assert_eq!(code, 1, "{response}");
-        assert_eq!(response["diagnostics"][0]["code"], "future_schema");
-        assert_eq!(fs::read(&review).unwrap(), review_bytes);
-    }
-
-    let mute_bytes = future(json!({
-        "kind": "mute", "address": address,
-        "event_id": "00000000-0000-4000-8000-000000000504",
-    }));
-    fs::write(mute_path(&setup), &mute_bytes).unwrap();
-    for action in ["set-mute", "clear-mute"] {
-        let (code, response) = plugin(&setup, action, LAUNCH, &[]);
-        assert_eq!(code, 1, "{response}");
-        assert_eq!(response["diagnostics"][0]["code"], "future_schema");
-        assert_eq!(fs::read(mute_path(&setup)).unwrap(), mute_bytes);
-    }
-
-    let event_id = stopped(&setup, "00000000000000000300");
-    let ack = setup.binding_dir("claude", "plugin").join("ack.json");
-    let activity = json_record(&setup.binding_dir("claude", "plugin").join("activity.json"));
-    let ack_bytes = future(json!({
-        "kind": "acknowledgement", "address": address, "launch_id": LAUNCH,
-        "target": activity["target"], "activity_event_id": "00000000-0000-4000-8000-000000000502",
+    let rev = future_review(addr.clone(), "00000000-0000-4000-8000-000000000501");
+    check(c.user_review(), rev, &["set-review", "clear-review"], &[]);
+    let mute = json!({"kind": "mute", "schema": 999, "address": addr, "event_id": "00000000-0000-4000-8000-000000000504"});
+    check(c.mute(), mute, &["set-mute", "clear-mute"], &[]);
+    let ack_rec = json!({
+        "kind": "acknowledgement", "schema": 999, "address": addr, "launch_id": LAUNCH,
+        "target": c.json("activity.json")["target"],
+        "activity_event_id": "00000000-0000-4000-8000-000000000502",
         "event_id": "00000000-0000-4000-8000-000000000503",
-    }));
-    fs::write(&ack, &ack_bytes).unwrap();
-    let (code, response) = plugin(
-        &setup,
-        "acknowledge",
-        LAUNCH,
-        &["--activity-event-id", &event_id],
-    );
-    assert_eq!(code, 1, "{response}");
-    assert_eq!(response["diagnostics"][0]["code"], "future_schema");
-    assert_eq!(fs::read(&ack).unwrap(), ack_bytes);
+    });
+    check(c.file("ack.json"), ack_rec, &["acknowledge"], &ack);
 }
 
 #[test]
 fn the_plugin_sets_and_clears_review_without_launch_id_and_preserves_it_across_claim() {
     let setup = Setup::new();
-    let (address, _) = pane_address(&setup.env).expect("address");
-    let root = state_root(&setup.env).expect("root");
-    let run_unclaimed = |action: &str, realm: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_attention"))
-            .env_clear()
-            .env("HOME", &setup.env["HOME"])
-            .env("WEZTERM_ATTENTION_DIR", &setup.env["WEZTERM_ATTENTION_DIR"])
-            .args(["plugin", action])
-            .args(["--realm-id", realm])
-            .args(["--incarnation-id", &address.incarnation_id])
-            .args(["--pane-id", &address.pane_id])
-            .output()
-            .expect("run unclaimed plugin command");
-        let response: Value = serde_json::from_slice(&output.stdout).expect("envelope");
-        (output.status.code().unwrap_or(-1), response)
-    };
+    let addr = json!(pane_address(&setup.env).expect("address").0);
+    let root = setup.state_root();
+    let unclaimed = |action, realm| run_plugin(&setup, action, realm, None, &[]);
+    let review = setup.review_path("user");
 
     // Invalid address without --launch-id still fails as bad usage.
-    let (bad_code, bad_response) = run_unclaimed("set-review", "not-hex");
-    assert_eq!(bad_code, 2, "{bad_response}");
+    let (bad_code, bad_res) = unclaimed("set-review", Some("not-hex"));
+    assert_eq!(bad_code, 2, "{bad_res}");
     assert!(!root.join("v2").exists());
 
     // Clearing an unclaimed pane with no directory skips and creates nothing.
-    let (code, response) = run_unclaimed("clear-review", &address.realm_id);
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(response["result"]["disposition"], "skipped");
+    check_ok(unclaimed("clear-review", None), "skipped");
     assert!(!root.join("v2").exists());
 
     // Setting without --launch-id writes the review and seeds session-index completeness.
-    let (code, response) = run_unclaimed("set-review", &address.realm_id);
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(response["result"]["disposition"], "applied");
-    let saved = json_record(&review_path(&setup, "user"));
-    assert_eq!(saved["owner_id"], "user");
-    assert_eq!(saved["event_id"], response["result"]["event_id"]);
+    let res = check_ok(unclaimed("set-review", None), "applied");
+    assert_fields(
+        &json_record(&review),
+        json!({"owner_id": "user", "event_id": res["result"]["event_id"]}),
+    );
     assert!(
         wezterm_attention::records::session_index_path(&root).is_file(),
         "starting a fresh v2 store must keep the session index marked complete"
     );
 
     // Clearing without --launch-id removes the flag.
-    let (code, response) = run_unclaimed("clear-review", &address.realm_id);
-    assert_eq!(code, 0, "{response}");
-    assert_eq!(response["result"]["disposition"], "applied");
-    assert!(!review_path(&setup, "user").exists());
+    check_ok(unclaimed("clear-review", None), "applied");
+    assert!(!review.exists());
 
     // Flagging before an agent claims preserves the flag once the pane is claimed and bound.
-    let (code, set_resp) = run_unclaimed("set-review", &address.realm_id);
-    assert_eq!(code, 0, "{set_resp}");
-    let kept_event_id = set_resp["result"]["event_id"].as_str().unwrap().to_owned();
+    let kept = check_ok(unclaimed("set-review", None), "applied")["result"]["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     setup.claim();
-    setup.apply(
-        &event("agy", "SessionStart", "agy-1", json!({})),
-        "00000000000000000200",
-    );
-    let after_claim = json_record(&review_path(&setup, "user"));
-    assert_eq!(after_claim["event_id"], kept_event_id);
+    setup.apply_hook("agy", "SessionStart", "agy-1", json!({}), 200);
+    assert_eq!(json_record(&review)["event_id"], kept);
 
     // Setting without --launch-id still works if a claim arrived after the plugin read unclaimed.
-    let (code, raced) = run_unclaimed("set-review", &address.realm_id);
-    assert_eq!(code, 0, "{raced}");
-    assert_eq!(raced["result"]["disposition"], "applied");
-    assert_ne!(raced["result"]["event_id"], kept_event_id);
+    let raced = check_ok(unclaimed("set-review", None), "applied");
+    assert_ne!(raced["result"]["event_id"], kept);
 
     // Future-schema review is still never overwritten without --launch-id.
-    let review = review_path(&setup, "user");
-    let future_bytes = serde_json::to_vec(&json!({
-        "kind": "review", "schema": 999, "address": address, "owner_id": "user",
-        "owner_key": wezterm_attention::protocol::sha256_hex(b"user"),
-        "event_id": "00000000-0000-4000-8000-000000000599",
-    }))
-    .unwrap();
-    fs::write(&review, &future_bytes).unwrap();
-    let (code, response) = run_unclaimed("set-review", &address.realm_id);
-    assert_eq!(code, 1, "{response}");
-    assert_eq!(response["diagnostics"][0]["code"], "future_schema");
-    assert_eq!(fs::read(&review).unwrap(), future_bytes);
+    let future = write_json_bytes(
+        &review,
+        &future_review(addr, "00000000-0000-4000-8000-000000000599"),
+    );
+    check_err(unclaimed("set-review", None), "future_schema");
+    assert_eq!(fs::read(&review).unwrap(), future);
 }

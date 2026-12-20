@@ -6,25 +6,15 @@
 use super::*;
 
 fn bindings(home: &Path, extra: &[(&str, &Path)]) -> (Value, Option<i32>) {
-    let output = Command::new(env!("CARGO_BIN_EXE_attention"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_attention"));
+    command
         .env_clear()
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .envs(extra.iter().copied())
-        .args(["bindings", "--json"])
-        .output()
-        .expect("run bindings");
-    let response = serde_json::from_slice(&output.stdout).expect("JSON envelope");
-    (response, output.status.code())
-}
-
-fn missing(response: &Value) -> Vec<&Value> {
-    response["diagnostics"]
-        .as_array()
-        .expect("diagnostics")
-        .iter()
-        .filter(|diagnostic| diagnostic["code"] == "state_root_missing")
-        .collect()
+        .args(["bindings", "--json"]);
+    let (code, response, _) = run_json(&mut command);
+    (response, code)
 }
 
 #[test]
@@ -41,21 +31,17 @@ fn bindings_names_a_missing_root_and_the_variable_that_chose_it() {
             scratch.0.join(".local/state/wezterm-attention"),
         ),
     ] {
-        let extra: Vec<(&str, &Path)> = value
-            .map(|path| (variable, path.as_path()))
-            .into_iter()
-            .collect();
+        let extra: Vec<(&str, &Path)> =
+            value.map(|p| (variable, p.as_path())).into_iter().collect();
         let (response, code) = bindings(&scratch.0, &extra);
-        assert_eq!(response["status"], "findings", "{variable}: {response}");
-        assert_eq!(response["complete"], true, "{variable}: {response}");
+        assert_json_subset(&response, &json!({"status": "findings", "complete": true}));
         assert_eq!(code, Some(0), "{variable}");
-        let found = missing(&response);
+        let found = cli_diagnostics_of(&response, "state_root_missing");
         assert_eq!(found.len(), 1, "{variable}: {response}");
-        assert_eq!(
-            found[0]["context"]["state_root"],
-            root.display().to_string()
+        assert_json_subset(
+            &found[0]["context"],
+            &json!({"state_root": root.display().to_string(), "variable": variable}),
         );
-        assert_eq!(found[0]["context"]["variable"], variable);
     }
 }
 
@@ -66,6 +52,6 @@ fn an_existing_root_with_nothing_in_it_answers_ok() {
     fs::create_dir_all(&root).expect("root");
     let (response, code) = bindings(&scratch.0, &[("WEZTERM_ATTENTION_DIR", &root)]);
     assert_eq!(response["status"], "ok", "{response}");
-    assert!(missing(&response).is_empty());
+    assert!(cli_diagnostics_of(&response, "state_root_missing").is_empty());
     assert_eq!(code, Some(0));
 }

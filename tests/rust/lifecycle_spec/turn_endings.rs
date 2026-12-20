@@ -1,16 +1,21 @@
-use super::child_presence::{
-    SESSION, apply_child, child, diagnostic_code, lead, mono, set_path, shown, shown_for,
-};
+use super::child_presence::{SESSION, child, lead, mono};
 use super::*;
 use wezterm_attention::lifecycle::LifecycleResult;
 
-fn prompted_session(provider: &str, session: &str) -> Setup {
-    let setup = Setup::started(provider, session);
-    setup.apply(
-        &event(provider, "UserPromptSubmit", session, json!({})),
-        &mono(300),
-    );
-    setup
+const CHILD_PROVIDERS: [(&str, &str, &str); 2] = [
+    ("claude", "Explore", "Task"),
+    ("codex", "worker", "wait_agent"),
+];
+
+const TURN_PROVIDERS: [(&str, &str, &str); 2] = [
+    ("codex", "turn_id", "shell"),
+    ("claude", "prompt_id", "Bash"),
+];
+
+fn prompted_session(provider: &str, session: &str) -> Fixture {
+    let fx = Fixture::started(provider, session);
+    fx.plain("UserPromptSubmit", 300);
+    fx
 }
 
 // Claude sends StopFailure instead of Stop when an API error (rate limit,
@@ -18,108 +23,77 @@ fn prompted_session(provider: &str, session: &str) -> Setup {
 // would otherwise stay on the tab; the user has to act, which is notify.
 #[test]
 fn a_failed_claude_turn_asks_for_the_user_and_keeps_its_observation() {
-    let setup = prompted_session("claude", "failed");
-    let failure = event(
-        "claude",
-        "StopFailure",
-        "failed",
-        json!({"error":"rate_limit"}),
-    );
+    let fx = prompted_session("claude", "failed");
+    let failure = fx.ev("StopFailure", json!({"error": "rate_limit"}));
     assert_eq!(failure.action, ProviderAction::Activity);
-    assert_eq!(setup.apply(&failure, &mono(400)).disposition, "applied");
-    let directory = setup.binding_dir("claude", "failed");
-    assert_eq!(
-        json_record(&directory.join("activity.json"))["type"],
-        "notify"
-    );
-    let raw = fs::read_to_string(directory.join("lifecycle.json")).unwrap();
-    assert!(raw.contains("attempt_outcome"), "{raw}");
-
-    let child = event(
-        "claude",
+    assert_eq!(fx.apply_at(&failure, 400).disposition, "applied");
+    assert_eq!(fx.shown(), "notify");
+    assert!(fx.text("lifecycle.json").contains("attempt_outcome"));
+    let child_ev = fx.ev(
         "StopFailure",
-        "failed",
-        json!({"error":"overloaded","agent_id":"child-a","agent_type":"Explore"}),
+        json!({"error": "overloaded", "agent_id": "child-a", "agent_type": "Explore"}),
     );
-    assert_eq!(child.action, ProviderAction::Observation);
+    assert_eq!(child_ev.action, ProviderAction::Observation);
 }
 
 // Codex runs no Stop after an interrupted turn. The user interrupted it, so
 // there is nothing left to report: the lead activity is cleared.
 #[test]
 fn an_interrupted_codex_turn_clears_its_activity_and_keeps_its_observation() {
-    let setup = prompted_session("codex", "interrupted");
-    apply_mark_review(&setup.env, "pi-bus").expect("review from another writer");
-    let interrupt = event(
-        "codex",
-        "Interrupt",
-        "interrupted",
-        json!({"turn_id":"turn-1"}),
-    );
+    let fx = prompted_session("codex", "interrupted");
+    apply_mark_review(&fx.env, "pi-bus").expect("review from another writer");
+    let interrupt = fx.ev("Interrupt", json!({"turn_id": "turn-1"}));
     assert_eq!(interrupt.action, ProviderAction::Clear);
-    assert_eq!(setup.apply(&interrupt, &mono(400)).disposition, "applied");
-    let directory = setup.binding_dir("codex", "interrupted");
-    let activity = json_record(&directory.join("activity.json"));
-    let clear = json_record(&directory.join("activity-clear.json"));
+    assert_eq!(fx.apply_at(&interrupt, 400).disposition, "applied");
     assert!(
-        activity["observed_mono_ns"].as_str() <= clear["observed_mono_ns"].as_str(),
+        fx.json("activity.json")["observed_mono_ns"].as_str()
+            <= fx.json("activity-clear.json")["observed_mono_ns"].as_str(),
         "the prompt's thinking is hidden"
     );
-    let raw = fs::read_to_string(directory.join("lifecycle.json")).unwrap();
-    assert!(raw.contains("user_interrupt"), "{raw}");
-    let (address, _) = pane_address(&setup.env).unwrap();
-    let review = pane_dir(&state_root(&setup.env).unwrap(), &address)
-        .join("reviews")
-        .join(format!(
-            "{}.json",
-            wezterm_attention::protocol::sha256_hex(b"pi-bus")
-        ));
+    assert!(fx.text("lifecycle.json").contains("user_interrupt"));
     assert!(
-        review.exists(),
+        fx.review_path("pi-bus").exists(),
         "a Codex interrupt leaves Pi's review alone"
     );
-
-    let next = event("codex", "UserPromptSubmit", "interrupted", json!({}));
-    setup.apply(&next, &mono(500));
-    assert_eq!(
-        json_record(&directory.join("activity.json"))["type"],
-        "thinking"
-    );
+    fx.plain("UserPromptSubmit", 500);
+    assert_eq!(fx.shown(), "thinking");
 }
 
 fn turn_end_opens_history(provider: &str, invalid: Option<&str>) -> bool {
-    let setup = prompted_session(provider, SESSION);
-    let dir = setup.binding_dir(provider, SESSION);
+    let fx = prompted_session(provider, SESSION);
     let (end, history) = match provider {
         "claude" => (lead(provider, "Stop"), "lifecycle.json"),
         "codex" => {
             // Without a snapshot, an interrupt can rule out a replay
             // without looking at prompts.
-            fs::remove_file(dir.join("lifecycle.json")).unwrap();
-            let interrupt = event(provider, "Interrupt", SESSION, json!({"turn_id":"turn-1"}));
-            (interrupt, "prompts.json")
+            fs::remove_file(fx.file("lifecycle.json")).unwrap();
+            (
+                fx.ev("Interrupt", json!({"turn_id": "turn-1"})),
+                "prompts.json",
+            )
         }
         _ => unreachable!(),
     };
     if let Some(name) = invalid {
-        fs::write(dir.join(name), br#"{"schema":99}"#).unwrap();
+        fx.write(name, br#"{"schema":99}"#);
     }
-    let path = dir.join(history);
+    let path = fx.file(history);
     let saved = delay_history(&path);
+    let setup = fx.setup;
     let hook = thread::spawn(move || {
-        let result = apply_provider_event(&end, &setup.env, &mono(400), &setup.ports());
-        (setup, result) // Keep the directory alive until the observer is done.
+        let res = setup.apply_raw(&end, 400);
+        (setup, res) // Keep the directory alive until the observer is done.
     });
     let opened = history_opened(&path, &saved, &hook);
-    let (_setup, result) = hook.join().unwrap();
+    let (_setup, res) = hook.join().unwrap();
     if let Some(name) = invalid {
         assert_eq!(
-            result.unwrap_err().diagnostic.code,
+            res.unwrap_err().diagnostic.code,
             DiagnosticCode::FutureSchema,
             "{name}"
         );
     } else {
-        assert_eq!(result.unwrap().disposition, "applied");
+        assert_eq!(res.unwrap().disposition, "applied");
     }
     opened
 }
@@ -169,20 +143,63 @@ pub(super) fn history_opened<T>(path: &Path, saved: &Path, hook: &thread::JoinHa
 
 #[test]
 fn a_stop_checks_activity_and_clear_before_opening_history() {
-    let invalid_records = [None, Some("activity.json"), Some("activity-clear.json")];
-    assert_eq!(
-        invalid_records.map(|bad| turn_end_opens_history("claude", bad)),
-        [true, false, false]
-    );
+    let got = [None, Some("activity.json"), Some("activity-clear.json")]
+        .map(|bad| turn_end_opens_history("claude", bad));
+    assert_eq!(got, [true, false, false]);
 }
 
 #[test]
 fn an_interrupt_without_a_snapshot_checks_activity_and_end_before_opening_prompts() {
-    let invalid_records = [None, Some("activity.json"), Some("end.json")];
-    assert_eq!(
-        invalid_records.map(|bad| turn_end_opens_history("codex", bad)),
-        [true, false, false]
-    );
+    let got = [None, Some("activity.json"), Some("end.json")]
+        .map(|bad| turn_end_opens_history("codex", bad));
+    assert_eq!(got, [true, false, false]);
+}
+
+struct ChildTurn {
+    fx: Fixture,
+    agent_type: &'static str,
+    tool: &'static str,
+}
+
+impl std::ops::Deref for ChildTurn {
+    type Target = Fixture;
+    fn deref(&self) -> &Fixture {
+        &self.fx
+    }
+}
+
+impl ChildTurn {
+    fn child(&self, name: &str, agent: &str, at: u64) -> LifecycleResult {
+        let ev = child(&self.provider, name, agent, Some(self.agent_type));
+        self.apply_at(&ev, at)
+    }
+    fn ask(&self, agent: &str, at: u64) -> LifecycleResult {
+        self.child("PermissionRequest", agent, at)
+    }
+    fn pre(&self, agent: &str, at: u64) -> LifecycleResult {
+        self.child("PreToolUse", agent, at)
+    }
+    fn lead_tool(&self, at: u64) -> LifecycleResult {
+        self.hook("PreToolUse", json!({"tool_name": self.tool}), at)
+    }
+}
+
+fn for_child_providers(mut f: impl FnMut(&ChildTurn)) {
+    for (provider, agent_type, tool) in CHILD_PROVIDERS {
+        let c = ChildTurn {
+            fx: prompted_session(provider, SESSION),
+            agent_type,
+            tool,
+        };
+        f(&c);
+    }
+}
+
+fn for_waiting_child(mut f: impl FnMut(&ChildTurn)) {
+    for_child_providers(|c| {
+        c.ask("child-a", 400);
+        f(c);
+    });
 }
 
 // A sub-agent blocked on a permission prompt is waiting for the user just as
@@ -190,54 +207,27 @@ fn an_interrupt_without_a_snapshot_checks_activity_and_end_before_opening_prompt
 // signal that the tab needs attention.
 #[test]
 fn a_child_waiting_for_permission_asks_for_the_user() {
-    for (provider, agent_type, _) in CHILD_PROVIDERS {
-        let setup = prompted_session(provider, SESSION);
-        let request = child(provider, "PermissionRequest", "child-a", Some(agent_type));
-        assert_eq!(request.action, ProviderAction::Activity, "{provider}");
+    for_child_providers(|c| {
+        let req = child(
+            &c.provider,
+            "PermissionRequest",
+            "child-a",
+            Some(c.agent_type),
+        );
+        assert_eq!(req.action, ProviderAction::Activity, "{}", c.provider);
         assert_eq!(
-            setup.apply(&request, &mono(400)).disposition,
+            c.apply_at(&req, 400).disposition,
             "applied",
-            "{provider}"
+            "{}",
+            c.provider
         );
-        let directory = setup.binding_dir(provider, SESSION);
-        assert_eq!(
-            json_record(&directory.join("activity.json"))["type"],
-            "notify",
-            "{provider}"
-        );
-        let raw = fs::read_to_string(directory.join("children-lifecycle.json")).unwrap();
-        assert!(raw.contains("approval_requested"), "{provider}: {raw}");
+        assert_eq!(c.shown(), "notify", "{}", c.provider);
+        let raw = c.text("children-lifecycle.json");
         assert!(
-            raw.contains("child-a"),
-            "{provider}: the actor stays the child"
+            raw.contains("approval_requested") && raw.contains("child-a"),
+            "{raw}"
         );
-    }
-}
-
-const CHILD_PROVIDERS: [(&str, &str, &str); 2] = [
-    ("claude", "Explore", "Task"),
-    ("codex", "worker", "wait_agent"),
-];
-
-fn lead_tool(provider: &str, tool: &str) -> ProviderEvent {
-    event(provider, "PreToolUse", SESSION, json!({"tool_name":tool}))
-}
-
-fn request_child_permission(setup: &Setup, provider: &str, agent_type: &str) -> LifecycleResult {
-    apply_child(
-        setup,
-        provider,
-        "PermissionRequest",
-        "child-a",
-        agent_type,
-        400,
-    )
-}
-
-fn session_with_waiting_child(provider: &str, agent_type: &str) -> Setup {
-    let setup = prompted_session(provider, SESSION);
-    request_child_permission(&setup, provider, agent_type);
-    setup
+    });
 }
 
 // While a lead waits on a sub-agent it keeps calling tools (Codex polls
@@ -245,49 +235,35 @@ fn session_with_waiting_child(provider: &str, agent_type: &str) -> Setup {
 // still waiting for the user, so its notify stays until that child moves on.
 #[test]
 fn a_waiting_childs_notify_outlasts_the_leads_tool_calls() {
-    for (provider, agent_type, tool) in CHILD_PROVIDERS {
-        let setup = session_with_waiting_child(provider, agent_type);
-        apply_child(&setup, provider, "PreToolUse", "child-b", agent_type, 450);
-        let held = setup.apply(&lead_tool(provider, tool), &mono(500));
-        assert_eq!(held.disposition, "ignored", "{provider}");
-        assert_eq!(shown(&setup, provider), "notify", "{provider}");
-        let raw = fs::read_to_string(setup.binding_dir(provider, SESSION).join("lifecycle.json"))
-            .unwrap();
-        assert!(
-            raw.contains(tool),
-            "{provider}: the held call keeps its observation"
-        );
-
-        apply_child(&setup, provider, "PreToolUse", "child-a", agent_type, 600);
-        setup.apply(&lead_tool(provider, tool), &mono(700));
-        assert_eq!(
-            shown(&setup, provider),
-            "thinking",
-            "{provider}: the child's next event says its request was answered"
-        );
-    }
+    for_waiting_child(|c| {
+        c.pre("child-b", 450);
+        assert_eq!(c.lead_tool(500).disposition, "ignored", "{}", c.provider);
+        assert_eq!(c.shown(), "notify", "{}", c.provider);
+        assert!(c.text("lifecycle.json").contains(c.tool), "{}", c.provider);
+        c.pre("child-a", 600);
+        c.lead_tool(700);
+        assert_eq!(c.shown(), "thinking", "{}", c.provider);
+    });
 }
 
 #[test]
 fn a_waiting_childs_notify_ends_when_the_child_stops() {
-    for (provider, agent_type, tool) in CHILD_PROVIDERS {
-        let setup = session_with_waiting_child(provider, agent_type);
-        apply_child(&setup, provider, "SubagentStop", "child-a", agent_type, 500);
-        setup.apply(&lead_tool(provider, tool), &mono(600));
-        assert_eq!(shown(&setup, provider), "thinking", "{provider}");
-    }
+    for_waiting_child(|c| {
+        c.child("SubagentStop", "child-a", 500);
+        c.lead_tool(600);
+        assert_eq!(c.shown(), "thinking", "{}", c.provider);
+    });
 }
 
 // A user prompt or the end of the lead's turn replaces the notify as it would
 // replace any other: the user has acted, or the turn is over.
 #[test]
 fn a_prompt_or_a_turn_end_replaces_a_waiting_childs_notify() {
-    for (provider, agent_type, _) in CHILD_PROVIDERS {
-        for (name, expected) in [("UserPromptSubmit", "thinking"), ("Stop", "stop")] {
-            let setup = session_with_waiting_child(provider, agent_type);
-            setup.apply(&lead(provider, name), &mono(500));
-            assert_eq!(shown(&setup, provider), expected, "{provider} {name}");
-        }
+    for (name, expected) in [("UserPromptSubmit", "thinking"), ("Stop", "stop")] {
+        for_waiting_child(|c| {
+            c.apply_at(&lead(&c.provider, name), 500);
+            assert_eq!(c.shown(), expected, "{} {name}", c.provider);
+        });
     }
 }
 
@@ -295,18 +271,16 @@ fn a_prompt_or_a_turn_end_replaces_a_waiting_childs_notify() {
 // whichever of them is answered first.
 #[test]
 fn a_notify_stays_while_any_child_still_waits() {
-    for (provider, agent_type, tool) in CHILD_PROVIDERS {
-        let setup = prompted_session(provider, SESSION);
-        for (agent, at) in [("child-a", 400), ("child-b", 450)] {
-            apply_child(&setup, provider, "PermissionRequest", agent, agent_type, at);
-        }
-        apply_child(&setup, provider, "PreToolUse", "child-b", agent_type, 500);
-        setup.apply(&lead_tool(provider, tool), &mono(550));
-        assert_eq!(shown(&setup, provider), "notify", "{provider}");
-        apply_child(&setup, provider, "PreToolUse", "child-a", agent_type, 600);
-        setup.apply(&lead_tool(provider, tool), &mono(650));
-        assert_eq!(shown(&setup, provider), "thinking", "{provider}");
-    }
+    for_child_providers(|c| {
+        c.ask("child-a", 400);
+        c.ask("child-b", 450);
+        c.pre("child-b", 500);
+        c.lead_tool(550);
+        assert_eq!(c.shown(), "notify", "{}", c.provider);
+        c.pre("child-a", 600);
+        c.lead_tool(650);
+        assert_eq!(c.shown(), "thinking", "{}", c.provider);
+    });
 }
 
 // The child set only holds the notify. A child set that cannot be
@@ -315,86 +289,99 @@ fn a_notify_stays_while_any_child_still_waits() {
 // aside and started again, so the request applies as usual.
 #[test]
 fn a_child_permission_request_shows_past_an_unreadable_child_set() {
-    for (provider, agent_type, _) in CHILD_PROVIDERS {
-        let setup = prompted_session(provider, SESSION);
-        let directory = setup.binding_dir(provider, SESSION);
-        fs::create_dir_all(set_path(&setup, provider)).unwrap();
-        let result = request_child_permission(&setup, provider, agent_type);
-        assert_eq!(result.disposition, "partial", "{provider}");
-        assert_eq!(
-            diagnostic_code(&result),
-            Some("probe_unavailable"),
-            "{provider}"
+    for_child_providers(|c| {
+        make_dir_blocking_file(&c.file("children.json"));
+        assert_diag(&c.ask("child-a", 400), "partial", "probe_unavailable");
+        assert_eq!(c.shown(), "notify", "{}", c.provider);
+        let raw = c.text("children-lifecycle.json");
+        assert!(raw.contains("approval_requested"), "{raw}");
+    });
+    for_child_providers(|c| {
+        c.write("children.json", b"{not json");
+        assert_eq!(c.ask("child-a", 400).disposition, "applied");
+        assert_eq!(c.shown(), "notify", "{}", c.provider);
+    });
+}
+
+struct TurnCase {
+    fx: Fixture,
+    id_field: &'static str,
+    tool: &'static str,
+}
+
+impl std::ops::Deref for TurnCase {
+    type Target = Fixture;
+    fn deref(&self) -> &Fixture {
+        &self.fx
+    }
+}
+
+impl TurnCase {
+    fn on(&self, turn_id: &str, name: &str, mut patch: Value, at: u64) -> LifecycleResult {
+        patch[self.id_field] = json!(turn_id);
+        self.hook(name, patch, at)
+    }
+    fn prompt(&self, text: &str, at: u64) {
+        self.on("turn-1", "UserPromptSubmit", json!({"prompt": text}), at);
+    }
+    fn stop_turn(&self, active: bool, at: u64) -> LifecycleResult {
+        self.on("turn-1", "Stop", json!({"stop_hook_active": active}), at)
+    }
+    fn stop_after_first_prompt(&self) {
+        self.prompt("start", 300);
+        self.stop_turn(false, 400);
+    }
+    fn continuation_tool(&self) {
+        self.on(
+            "turn-1",
+            "PreToolUse",
+            json!({"tool_name": self.tool, "tool_use_id": "call-1"}),
+            450,
         );
-        assert_eq!(shown(&setup, provider), "notify", "{provider}");
-        let raw = fs::read_to_string(directory.join("children-lifecycle.json")).unwrap();
-        assert!(raw.contains("approval_requested"), "{provider}: {raw}");
-
-        let setup = prompted_session(provider, SESSION);
-        fs::write(set_path(&setup, provider), b"{not json").unwrap();
-        let result = request_child_permission(&setup, provider, agent_type);
-        assert_eq!(result.disposition, "applied", "{provider}");
-        assert_eq!(shown(&setup, provider), "notify", "{provider}");
+    }
+    fn newest(&self) -> Value {
+        let mut lc = self.json("lifecycle.json");
+        lc["pools"]["general"]["observations"]
+            .as_array_mut()
+            .unwrap()
+            .pop()
+            .unwrap()
+    }
+    #[track_caller]
+    fn assert_ended(&self, active: bool, at: u64) {
+        assert_eq!(
+            self.stop_turn(active, at).disposition,
+            "applied",
+            "{}",
+            self.provider
+        );
+        assert_eq!(self.shown(), "stop", "{} at {at}", self.provider);
+        let want = json!({"kind": "response_finished", "observed_mono_ns": mono(at)});
+        assert_fields(&self.newest(), want);
+    }
+    #[track_caller]
+    fn assert_superseded(&self, at: u64) {
+        assert_eq!(self.shown(), "thinking", "{}", self.provider);
+        let lc = self.json("lifecycle.json");
+        let order = mono(at);
+        let obs = lc["pools"]["general"]["observations"].as_array().unwrap();
+        let end = obs
+            .iter()
+            .find(|i| i["observed_mono_ns"] == order)
+            .expect("missing turn end");
+        assert_eq!(end["turn_end"]["status"], "superseded", "{}", self.provider);
     }
 }
 
-const TURN_PROVIDERS: [(&str, &str, &str); 2] = [
-    ("codex", "turn_id", "shell"),
-    ("claude", "prompt_id", "Bash"),
-];
-
-/// Events of one turn, named in the field the provider sends.
-fn turn_events<'a>(
-    setup: &'a Setup,
-    provider: &'a str,
-    id_field: &'a str,
-    session: &'a str,
-    turn_id: &'a str,
-) -> impl Fn(&str, Value, u64) -> LifecycleResult + 'a {
-    move |name, mut patch, at| {
-        patch[id_field] = json!(turn_id);
-        setup.apply(&event(provider, name, session, patch), &mono(at))
+fn for_turn_providers(session: &str, mut check: impl FnMut(&TurnCase)) {
+    for (provider, id_field, tool) in TURN_PROVIDERS {
+        let t = TurnCase {
+            fx: Fixture::started(provider, session),
+            id_field,
+            tool,
+        };
+        check(&t);
     }
-}
-
-fn stop_after_first_prompt(turn: &impl Fn(&str, Value, u64) -> LifecycleResult) {
-    turn("UserPromptSubmit", json!({"prompt":"start"}), 300);
-    turn("Stop", json!({"stop_hook_active":false}), 400);
-}
-
-fn continuation_tool(turn: &impl Fn(&str, Value, u64) -> LifecycleResult, tool: &str) {
-    turn(
-        "PreToolUse",
-        json!({"tool_name":tool,"tool_use_id":"call-1"}),
-        450,
-    );
-}
-
-#[track_caller]
-fn assert_stop_superseded(setup: &Setup, provider: &str, session: &str, at: u64) {
-    assert_eq!(
-        shown_for(setup, provider, session),
-        "thinking",
-        "{provider}"
-    );
-    let lifecycle = json_record(&setup.binding_dir(provider, session).join("lifecycle.json"));
-    let order = mono(at);
-    let end = lifecycle["pools"]["general"]["observations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["observed_mono_ns"] == order)
-        .unwrap_or_else(|| panic!("{provider} {session}: missing turn end at {at}"));
-    assert_eq!(end["turn_end"]["status"], "superseded", "{provider}");
-}
-
-fn newest_pooled(setup: &Setup, provider: &str, session: &str) -> Value {
-    let mut lifecycle = json_record(&setup.binding_dir(provider, session).join("lifecycle.json"));
-    lifecycle["pools"]["general"]["observations"]
-        .as_array_mut()
-        .unwrap()
-        .pop()
-        .unwrap()
 }
 
 // A Stop hook that blocks lets the agent go on with the same turn, and the
@@ -403,35 +390,15 @@ fn newest_pooled(setup: &Setup, provider: &str, session: &str) -> Value {
 // continuation's tool calls. The turn's id is the same on all of them.
 #[test]
 fn each_stop_after_a_blocked_stop_ends_the_turn_again() {
-    for (provider, id_field, tool) in TURN_PROVIDERS {
-        let setup = Setup::started(provider, "blocked");
-        let turn = turn_events(&setup, provider, id_field, "blocked", "turn-1");
-        turn("UserPromptSubmit", json!({}), 300);
-        let mut at = 400;
-        for active in [false, true, true] {
-            turn(
-                "PreToolUse",
-                json!({"tool_name":tool,"tool_use_id":format!("call-{at}")}),
-                at,
-            );
-            let stop = turn("Stop", json!({"stop_hook_active":active}), at + 50);
-            assert_eq!(stop.disposition, "applied", "{provider} at {at}");
-            assert_eq!(
-                shown_for(&setup, provider, "blocked"),
-                "stop",
-                "{provider}: the Stop at {} shows the turn finished",
-                at + 50
-            );
-            let newest = newest_pooled(&setup, provider, "blocked");
-            assert_eq!(newest["kind"], "response_finished", "{provider} at {at}");
-            assert_eq!(
-                newest["observed_mono_ns"],
-                mono(at + 50),
-                "{provider}: the newest end is this Stop"
-            );
-            at += 100;
+    for_turn_providers("blocked", |t| {
+        t.on("turn-1", "UserPromptSubmit", json!({}), 300);
+        for (i, active) in [false, true, true].into_iter().enumerate() {
+            let at = 400 + 100 * i as u64;
+            let p = json!({"tool_name": t.tool, "tool_use_id": format!("call-{at}")});
+            t.on("turn-1", "PreToolUse", p, at);
+            t.assert_ended(active, at + 50);
         }
-    }
+    });
 }
 
 // A prompt typed while the turn runs is kept in the prompt record alone, and
@@ -439,19 +406,12 @@ fn each_stop_after_a_blocked_stop_ends_the_turn_again() {
 // such a prompt, the next Stop ends the turn though no tool ran between them.
 #[test]
 fn a_stop_after_a_prompt_typed_in_a_continuation_ends_the_turn_again() {
-    for (provider, id_field, _) in TURN_PROVIDERS {
-        let setup = Setup::started(provider, "typed");
-        let turn = turn_events(&setup, provider, id_field, "typed", "turn-1");
-        stop_after_first_prompt(&turn);
-        turn("Stop", json!({"stop_hook_active":true}), 500);
-        turn("UserPromptSubmit", json!({"prompt":"and this"}), 600);
-        let stop = turn("Stop", json!({"stop_hook_active":true}), 700);
-        assert_eq!(stop.disposition, "applied", "{provider}");
-        assert_eq!(shown_for(&setup, provider, "typed"), "stop", "{provider}");
-        let newest = newest_pooled(&setup, provider, "typed");
-        assert_eq!(newest["kind"], "response_finished", "{provider}");
-        assert_eq!(newest["observed_mono_ns"], mono(700), "{provider}");
-    }
+    for_turn_providers("typed", |t| {
+        t.stop_after_first_prompt();
+        t.stop_turn(true, 500);
+        t.prompt("and this", 600);
+        t.assert_ended(true, 700);
+    });
 }
 
 // A turn end observed before a prompt of its own turn and written after it,
@@ -459,15 +419,13 @@ fn a_stop_after_a_prompt_typed_in_a_continuation_ends_the_turn_again() {
 // turn: the prompt record alone holds that prompt, and it is newer.
 #[test]
 fn a_stop_older_than_a_prompt_typed_in_its_turn_leaves_the_turn_running() {
-    for (provider, id_field, tool) in TURN_PROVIDERS {
-        let setup = Setup::started(provider, "raced");
-        let turn = turn_events(&setup, provider, id_field, "raced", "turn-1");
-        stop_after_first_prompt(&turn);
-        continuation_tool(&turn, tool);
-        turn("UserPromptSubmit", json!({"prompt":"and this"}), 600);
-        turn("Stop", json!({"stop_hook_active":true}), 500);
-        assert_stop_superseded(&setup, provider, "raced", 500);
-    }
+    for_turn_providers("raced", |t| {
+        t.stop_after_first_prompt();
+        t.continuation_tool();
+        t.prompt("and this", 600);
+        t.stop_turn(true, 500);
+        t.assert_superseded(500);
+    });
 }
 
 // Once a prompt of another turn was recorded, an end of the turn before it is
@@ -476,27 +434,20 @@ fn a_stop_older_than_a_prompt_typed_in_its_turn_leaves_the_turn_running() {
 // again leaves the new turn running.
 #[test]
 fn a_stop_of_a_turn_delivered_again_after_the_next_turn_began_is_a_repeat() {
-    for (provider, id_field, tool) in TURN_PROVIDERS {
-        let setup = Setup::started(provider, "replayed");
-        let turn = turn_events(&setup, provider, id_field, "replayed", "turn-1");
-        stop_after_first_prompt(&turn);
-        continuation_tool(&turn, tool);
-        turn("Stop", json!({"stop_hook_active":true}), 500);
-        let next_turn = turn_events(&setup, provider, id_field, "replayed", "turn-2");
-        next_turn("UserPromptSubmit", json!({"prompt":"next"}), 600);
-        let replay = turn("Stop", json!({"stop_hook_active":true}), 700);
-        assert_eq!(replay.disposition, "skipped", "{provider}");
+    for_turn_providers("replayed", |t| {
+        t.stop_after_first_prompt();
+        t.continuation_tool();
+        t.stop_turn(true, 500);
+        t.on("turn-2", "UserPromptSubmit", json!({"prompt": "next"}), 600);
         assert_eq!(
-            shown_for(&setup, provider, "replayed"),
-            "thinking",
-            "{provider}"
+            t.stop_turn(true, 700).disposition,
+            "skipped",
+            "{}",
+            t.provider
         );
-        assert_eq!(
-            newest_pooled(&setup, provider, "replayed")["observed_mono_ns"],
-            mono(600),
-            "{provider}"
-        );
-    }
+        assert_eq!(t.shown(), "thinking", "{}", t.provider);
+        assert_eq!(t.newest()["observed_mono_ns"], mono(600), "{}", t.provider);
+    });
 }
 
 // A Stop observed before the next turn's prompt and written after it is that
@@ -504,16 +455,13 @@ fn a_stop_of_a_turn_delivered_again_after_the_next_turn_began_is_a_repeat() {
 // by the newer prompt, and leaves the new turn running.
 #[test]
 fn a_stop_observed_before_the_next_turns_prompt_is_stored_superseded() {
-    for (provider, id_field, tool) in TURN_PROVIDERS {
-        let setup = Setup::started(provider, "late");
-        let turn = turn_events(&setup, provider, id_field, "late", "turn-1");
-        stop_after_first_prompt(&turn);
-        continuation_tool(&turn, tool);
-        let next_turn = turn_events(&setup, provider, id_field, "late", "turn-2");
-        next_turn("UserPromptSubmit", json!({"prompt":"next"}), 600);
-        turn("Stop", json!({"stop_hook_active":true}), 500);
-        assert_stop_superseded(&setup, provider, "late", 500);
-    }
+    for_turn_providers("late", |t| {
+        t.stop_after_first_prompt();
+        t.continuation_tool();
+        t.on("turn-2", "UserPromptSubmit", json!({"prompt": "next"}), 600);
+        t.stop_turn(true, 500);
+        t.assert_superseded(500);
+    });
 }
 
 // A Stop of a turn the lead went on with is that turn's new end, whatever its
@@ -521,20 +469,11 @@ fn a_stop_observed_before_the_next_turns_prompt_is_stored_superseded() {
 // input queued while it ran, and each run's Stop starts the flag false.
 #[test]
 fn a_turns_second_unblocked_stop_after_a_typed_prompt_ends_it_again() {
-    for (provider, id_field, _) in TURN_PROVIDERS {
-        let setup = Setup::started(provider, "steered");
-        let turn = turn_events(&setup, provider, id_field, "steered", "turn-1");
-        stop_after_first_prompt(&turn);
-        turn("UserPromptSubmit", json!({"prompt":"and this"}), 450);
-        let stop = turn("Stop", json!({"stop_hook_active":false}), 500);
-        assert_eq!(stop.disposition, "applied", "{provider}");
-        assert_eq!(shown_for(&setup, provider, "steered"), "stop", "{provider}");
-        assert_eq!(
-            newest_pooled(&setup, provider, "steered")["observed_mono_ns"],
-            mono(500),
-            "{provider}"
-        );
-    }
+    for_turn_providers("steered", |t| {
+        t.stop_after_first_prompt();
+        t.prompt("and this", 450);
+        t.assert_ended(false, 500);
+    });
 }
 
 // Claude Code's `prompt_id` is the turn id of the lead's prompts and turn
@@ -543,37 +482,25 @@ fn a_turns_second_unblocked_stop_after_a_typed_prompt_ends_it_again() {
 // turn are not stored as one.
 #[test]
 fn a_claude_prompt_id_is_the_turn_id_of_lead_prompts_and_turn_ends() {
-    let turn_id = |name: &str, mut patch: Value| {
-        patch["prompt_id"] = json!("4d1f6c3e-0b5a-4f8e-9c2d-7a6b5e4d3c2b");
-        event("claude", name, "turns", patch)
+    let pid = "4d1f6c3e-0b5a-4f8e-9c2d-7a6b5e4d3c2b";
+    let cases = json!([
+        ["UserPromptSubmit", {"prompt": "go"}, pid],
+        ["Stop", {"stop_hook_active": false}, pid],
+        ["StopFailure", {"error": "rate_limit"}, pid],
+        ["PreToolUse", {"tool_name": "Bash", "tool_use_id": "call-1"}, null],
+        ["PreCompact", {"trigger": "auto"}, null],
+        ["UserPromptSubmit", {"agent_id": "child-a", "agent_type": "Explore"}, null],
+        ["StopFailure", {"agent_id": "child-a", "agent_type": "Explore", "error": "overloaded"}, null],
+    ]);
+    for row in cases.as_array().unwrap() {
+        let name = row[0].as_str().unwrap();
+        let mut patch = row[1].clone();
+        patch["prompt_id"] = json!(pid);
+        let got = event("claude", name, "turns", patch)
             .observation
-            .and_then(|observation| observation.correlation)
-            .and_then(|correlation| correlation.turn_id)
-    };
-    let id = Some("4d1f6c3e-0b5a-4f8e-9c2d-7a6b5e4d3c2b".to_owned());
-    for (name, patch) in [
-        ("UserPromptSubmit", json!({"prompt":"go"})),
-        ("Stop", json!({"stop_hook_active":false})),
-        ("StopFailure", json!({"error":"rate_limit"})),
-    ] {
-        assert_eq!(turn_id(name, patch), id, "{name}");
-    }
-    for (name, patch) in [
-        (
-            "PreToolUse",
-            json!({"tool_name":"Bash","tool_use_id":"call-1"}),
-        ),
-        ("PreCompact", json!({"trigger":"auto"})),
-        (
-            "UserPromptSubmit",
-            json!({"agent_id":"child-a","agent_type":"Explore"}),
-        ),
-        (
-            "StopFailure",
-            json!({"agent_id":"child-a","agent_type":"Explore","error":"overloaded"}),
-        ),
-    ] {
-        assert_eq!(turn_id(name, patch), None, "{name}");
+            .and_then(|o| o.correlation)
+            .and_then(|c| c.turn_id);
+        assert_eq!(got.as_deref(), row[2].as_str(), "{name}");
     }
 }
 
@@ -582,25 +509,12 @@ fn a_claude_prompt_id_is_the_turn_id_of_lead_prompts_and_turn_ends() {
 // leaves the newer activity in place.
 #[test]
 fn a_pi_end_delivered_again_after_newer_records_is_still_a_repeat() {
-    let setup = Setup::started("pi", "settled");
-    let apply =
-        |name: &str, patch: Value, at| setup.apply(&event("pi", name, "settled", patch), &mono(at));
-    let settled = json!({"transport_id":"7b6e2c1a-4f3d-4e5a-9b8c-0d1e2f3a4b5c"});
-    apply("agent_settled", settled.clone(), 300);
-    apply(
-        "tool_execution_start",
-        json!({"tool_name":"bash","tool_use_id":"call-1"}),
-        400,
-    );
-    let directory = setup.binding_dir("pi", "settled");
-    assert_eq!(
-        json_record(&directory.join("activity.json"))["type"],
-        "thinking"
-    );
-    apply("agent_settled", settled, 500);
-    assert_eq!(
-        json_record(&directory.join("activity.json"))["type"],
-        "thinking",
-        "the repeated end does not overwrite the newer activity"
-    );
+    let fx = Fixture::started("pi", "settled");
+    let settled = json!({"transport_id": "7b6e2c1a-4f3d-4e5a-9b8c-0d1e2f3a4b5c"});
+    fx.hook("agent_settled", settled.clone(), 300);
+    let tool = json!({"tool_name": "bash", "tool_use_id": "call-1"});
+    fx.hook("tool_execution_start", tool, 400);
+    assert_eq!(fx.shown(), "thinking");
+    fx.hook("agent_settled", settled, 500);
+    assert_eq!(fx.shown(), "thinking", "repeated end keeps newer activity");
 }

@@ -9,21 +9,17 @@ use super::*;
 pub(super) fn old_history(setup: &Setup) -> PathBuf {
     setup.claim_and_bind();
     let old_dir = setup.binding_dir();
-    setup.end_session_a(1);
-    setup.start_session("session-b", "resume", "00000000000000000400");
-    setup.clock.set_unix(RETENTION_AGE_NS as u64 + 2);
+    setup.age_session_a_behind_b();
     old_dir
 }
 
 #[track_caller]
 fn assert_pruned_by_apply(setup: &Setup, old_dir: &Path) {
     for apply in [false, true] {
-        let (result, _) = setup.run_sweep(apply);
-        assert_eq!(
-            super::pane_retention::actions(&result.details, "binding_retention"),
-            [&json!("prune")],
-            "apply={apply}: {:?}",
-            result.details
+        assert_sweep_actions(
+            &setup.run_sweep(apply).0.details,
+            "binding_retention",
+            &["prune"],
         );
     }
     assert!(!old_dir.exists(), "retained {}", old_dir.display());
@@ -34,14 +30,10 @@ fn the_retention_preview_says_keep_where_apply_would_keep() {
     let setup = Setup::new();
     let old_dir = old_history(&setup);
     fs::write(old_dir.join("notes.txt"), "keep me").expect("unknown file");
-    let (preview, diagnostics) = setup.run_sweep(false);
-    assert_eq!(
-        super::pane_retention::actions(&preview.details, "binding_retention"),
-        [&json!("keep")]
-    );
+    let (preview, diagnostics) = setup.run_sweep_preview();
+    assert_sweep_actions(&preview.details, "binding_retention", &["keep"]);
     assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
-    let (applied, _) = setup.run_sweep(true);
-    assert!(super::pane_retention::actions(&applied.details, "binding_retention").is_empty());
+    assert_sweep_actions(&setup.run_sweep_apply().0.details, "binding_retention", &[]);
     assert!(old_dir.exists());
 }
 
