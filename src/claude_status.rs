@@ -1,5 +1,5 @@
 //! Claude Code's per-process status file, read for two things: whether the
-//! lead turn of the process that writes it is still working, and, for
+//! lead turn of the process that writes it is working or waiting, and, for
 //! `attention doctor`, which session an interactive process runs. As of Claude
 //! Code 2.1.300 a turn the user stops with Esc runs no hook, and this file
 //! shows the stop.
@@ -57,9 +57,10 @@ pub fn config_directory(config_dir: Option<&str>, home: Option<&str>) -> Option<
 /// two of them are ever compared.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reading {
-    /// A turn is working, or Claude Code waits on the user: at an approval,
-    /// or in a dialog such as the one `/exit` opens.
+    /// A turn is working.
     Working { updated_at: u64 },
+    /// Still in the turn. Only a known permission prompt can resume a notify.
+    Waiting { updated_at: u64, permission: bool },
     /// No turn is working: the process waits for the next prompt.
     Ended {
         updated_at: u64,
@@ -268,7 +269,11 @@ fn understand(bytes: &[u8], session_id: &str, pid: i32) -> Reading {
         return Reading::Foreign(Foreign::OtherProcess);
     }
     match status {
-        "busy" | "waiting" => Reading::Working { updated_at },
+        "busy" => Reading::Working { updated_at },
+        "waiting" => Reading::Waiting {
+            updated_at,
+            permission: file.get("waitingFor").and_then(Value::as_str) == Some("permission prompt"),
+        },
         "idle" | "shell" => Reading::Ended {
             updated_at,
             version,

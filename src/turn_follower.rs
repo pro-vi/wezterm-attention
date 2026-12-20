@@ -1,6 +1,6 @@
 //! A turn follower: a process a lead hook leaves behind to learn how a turn
-//! came to an end, for the ends a provider runs no hook for, and, for Agy,
-//! that a step of the turn, or of one of its sub-agents, waits on the user. It lives no longer than the
+//! came to an end, for the ends a provider runs no hook for. It also follows
+//! permission waits for Claude Code and Agy. It lives no longer than the
 //! agent process whose hook started it or the binding that recorded the turn,
 //! and records only through the writer, under the locks every writer takes. A Claude Code or Agy follower follows the turn of
 //! one prompt. A Codex follower follows its turn, then each lead turn the
@@ -281,10 +281,12 @@ enum Reader<'a> {
         rollout: Rollout,
     },
     /// Read whole at every poll. `last_working_at` is when the latest
-    /// reading that showed the turn working says it changed.
+    /// reading that showed the turn working says it changed. A permission
+    /// wait names only the notify present when that wait was first seen.
     Claude {
         turn: &'a ClaudeTurn,
         last_working_at: Option<u64>,
+        permission_notify: Option<String>,
     },
     /// Polled against `agy`'s local SQLite databases. `seen_working` tracks
     /// whether this follower observed the turn running before seeing idle,
@@ -484,6 +486,7 @@ impl<'a> Reader<'a> {
             FollowedTurn::Claude(turn) => Ok(Self::Claude {
                 turn,
                 last_working_at: None,
+                permission_notify: None,
             }),
             FollowedTurn::Agy(turn) => Ok(Self::Agy {
                 turn,
@@ -548,6 +551,7 @@ impl<'a> Reader<'a> {
             Self::Claude {
                 turn,
                 last_working_at,
+                permission_notify,
             } => {
                 let prompt_turn = crate::lifecycle::PromptTurn {
                     observation_id: &turn.prompt_observation_id,
@@ -564,19 +568,55 @@ impl<'a> Reader<'a> {
                 ) {
                     return Ok(Some(Followed::PromptReplaced));
                 }
-                match claude_status::read(
-                    Path::new(&turn.status_file),
-                    &request.session_id,
-                    request.host_pid,
-                ) {
+                let read_status = || {
+                    claude_status::read(
+                        Path::new(&turn.status_file),
+                        &request.session_id,
+                        request.host_pid,
+                    )
+                };
+                let read_at = ports.clock.monotonic_ns20();
+                match read_status() {
                     claude_status::Reading::Gone => Ok(Some(Followed::StatusGone)),
                     claude_status::Reading::Foreign(reason) => {
                         Ok(Some(Followed::StatusForeign(reason)))
                     }
-                    // Neither working nor ended: a later reading decides.
-                    claude_status::Reading::Unreadable { .. } => Ok(None),
-                    claude_status::Reading::Working { updated_at } => {
-                        *last_working_at = Some(updated_at);
+                    claude_status::Reading::Waiting {
+                        updated_at,
+                        permission,
+                    } => {
+                        if last_working_at.is_none_or(|last| updated_at > last) {
+                            *last_working_at = Some(updated_at);
+                            *permission_notify = match (permission, read_at) {
+                                (true, Ok(at)) => crate::lifecycle::claude_permission_notify(
+                                    root,
+                                    request,
+                                    prompt_turn,
+                                    &at,
+                                ),
+                                _ => None,
+                            };
+                        } else if !permission || Some(updated_at) != *last_working_at {
+                            *permission_notify = None;
+                        }
+                        Ok(None)
+                    }
+                    busy @ claude_status::Reading::Working { updated_at } => {
+                        if let Some(ours) = permission_notify.take()
+                            && last_working_at.is_some_and(|waiting| updated_at > waiting)
+                        {
+                            // A failed display update must not end the Esc follower.
+                            let _ = crate::lifecycle::resume_claude_permission(
+                                root,
+                                request,
+                                host,
+                                prompt_turn,
+                                &ours,
+                                || read_status() == busy,
+                                ports,
+                            );
+                        }
+                        *last_working_at = (*last_working_at).max(Some(updated_at));
                         Ok(None)
                     }
                     // Only a change from working that this follower saw, by
@@ -599,7 +639,11 @@ impl<'a> Reader<'a> {
                         )
                         .map(|result| Some(Followed::Recorded(result)))
                     }
-                    claude_status::Reading::Ended { .. } => Ok(None),
+                    claude_status::Reading::Ended { .. }
+                    | claude_status::Reading::Unreadable { .. } => {
+                        *permission_notify = None;
+                        Ok(None)
+                    }
                 }
             }
             Self::Agy {

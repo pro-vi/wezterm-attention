@@ -1,6 +1,6 @@
 //! As of Claude Code 2.1.300 a turn the user stops with Esc runs no hook; the
 //! session's status file shows its end, going from working to no turn. The
-//! turn follower reads that file and records the end.
+//! turn follower reads that file for the end and for permission waits.
 
 use super::self_claim::{apply_as, records};
 use super::turn_follower::{
@@ -17,7 +17,7 @@ use wezterm_attention::turn_follower::{ClaudeTurn, FollowRequest, Followed, Foll
 const SESSION: &str = "s";
 
 /// One state of the status file a script sets, or no file.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Status {
     File(Value),
     Text(&'static [u8]),
@@ -245,13 +245,7 @@ fn every_change_from_working_to_no_turn_records_the_interrupt() {
 #[test]
 fn esc_at_an_approval_prompt_clears_its_notify() {
     let (setup, request) = prompted();
-    hook(
-        &setup,
-        "PermissionRequest",
-        json!({"tool_name":"Bash"}),
-        "00000000000000000400",
-    );
-    assert_eq!(shown_activity(&setup).as_deref(), Some("notify"));
+    permission_request(&setup);
     assert_eq!(
         recorded(&follow_script(
             &setup,
@@ -265,6 +259,306 @@ fn esc_at_an_approval_prompt_clears_its_notify() {
         "00000000000000000401"
     );
     assert_eq!(shown_activity(&setup), None);
+}
+
+fn permission_request(setup: &Setup) {
+    hook(
+        setup,
+        "PermissionRequest",
+        json!({"tool_name":"Bash"}),
+        "00000000000000000400",
+    );
+    assert_eq!(shown_activity(setup).as_deref(), Some("notify"));
+}
+
+fn permission_to_busy() -> [Status; 2] {
+    [waiting("permission prompt", 200), status("busy", 300)]
+}
+
+fn assert_no_resume(setup: &Setup, request: &FollowRequest, case: &str) {
+    let before = records(setup);
+    follow_script(setup, request, &permission_to_busy());
+    assert!(records(setup) == before, "{case}");
+}
+
+#[test]
+fn a_permission_wait_returning_to_busy_changes_only_the_lead_activity() {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    let activity = setup.binding_dir("claude", SESSION).join("activity.json");
+    let mut before = records(&setup);
+    let previous = before.remove(&activity).unwrap();
+    let script = [
+        status("busy", 100),
+        waiting("permission prompt", 200),
+        waiting("permission prompt", 200),
+        status("busy", 300),
+    ];
+    assert!(matches!(
+        follow_script(&setup, &request, &script),
+        Followed::HostGone
+    ));
+    assert_eq!(shown_activity(&setup).as_deref(), Some("thinking"));
+    let mut after = records(&setup);
+    let resumed: Value = serde_json::from_str(&after.remove(&activity).unwrap()).unwrap();
+    assert_eq!(resumed["source"], "claude");
+    assert_eq!(resumed["observed_mono_ns"], "00000000000000000401");
+    assert_ne!(
+        resumed["event_id"],
+        serde_json::from_str::<Value>(&previous).unwrap()["event_id"]
+    );
+    assert_eq!(before, after);
+}
+
+#[test]
+fn a_permission_wait_does_not_resume_on_ambiguous_status() {
+    let mut foreign = status_fields("busy", 300);
+    foreign["sessionId"] = json!("someone-else");
+    let [wait, busy] = permission_to_busy();
+    for script in [
+        vec![status("busy", 100), busy.clone()],
+        vec![waiting("dialog open", 100), busy.clone()],
+        vec![status("waiting", 100), busy.clone()],
+        vec![wait.clone(), status("busy", 200)],
+        vec![wait.clone(), status("busy", 100)],
+        vec![wait.clone(), status("waiting", 300)],
+        vec![wait.clone(), Status::Removed],
+        vec![wait.clone(), Status::File(foreign)],
+        vec![wait.clone(), waiting("dialog open", 250), busy.clone()],
+        vec![status("busy", 250), wait.clone(), busy.clone()],
+        vec![wait, Status::Text(b"{"), busy],
+    ] {
+        let (setup, request) = prompted();
+        permission_request(&setup);
+        let before = records(&setup);
+        follow_script(&setup, &request, &script);
+        assert!(records(&setup) == before, "{script:?}");
+    }
+}
+
+#[test]
+fn a_permission_wait_cannot_replace_another_notification_or_a_failure() {
+    for (name, payload) in [
+        ("StopFailure", json!({"error":"server_error"})),
+        (
+            "Notification",
+            json!({"notification_type":"elicitation_dialog"}),
+        ),
+        ("Notification", json!({"notification_type":"auth_success"})),
+        ("PermissionRequest", json!({"tool_name":"Read"})),
+        (
+            "PermissionDenied",
+            json!({"tool_name":"Bash","permission_mode":"auto"}),
+        ),
+        (
+            "PostToolUseFailure",
+            json!({"tool_name":"Bash","tool_use_id":"call"}),
+        ),
+        (
+            "PostToolUse",
+            json!({"tool_name":"Bash","tool_use_id":"call","is_interrupt":true}),
+        ),
+        (
+            "PermissionRequest",
+            json!({"tool_name":"Bash","agent_id":"child","agent_type":"Explore"}),
+        ),
+    ] {
+        let (setup, request) = prompted();
+        permission_request(&setup);
+        hook(&setup, name, payload, "00000000000000000500");
+        assert_eq!(shown_activity(&setup).as_deref(), Some("notify"));
+        assert_no_resume(&setup, &request, name);
+    }
+}
+
+#[test]
+fn a_permission_wait_can_end_after_a_notice_or_a_successful_tool_result() {
+    for (name, payload) in [
+        (
+            "Notification",
+            json!({"notification_type":"permission_prompt"}),
+        ),
+        (
+            "PostToolUse",
+            json!({"tool_name":"Bash","tool_use_id":"call"}),
+        ),
+    ] {
+        let (setup, request) = prompted();
+        permission_request(&setup);
+        hook(&setup, name, payload, "00000000000000000500");
+        assert_eq!(shown_activity(&setup).as_deref(), Some("notify"));
+        follow_script(&setup, &request, &permission_to_busy());
+        assert_eq!(
+            shown_activity(&setup).as_deref(),
+            Some("thinking"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_permission_wait_needs_the_leads_current_uncleared_request() {
+    for (name, payload) in [
+        ("PreToolUse", json!({"tool_name":"Bash"})),
+        ("StopFailure", json!({"error":"server_error"})),
+        (
+            "Notification",
+            json!({"notification_type":"permission_prompt"}),
+        ),
+        ("Notification", json!({"notification_type":"auth_success"})),
+        (
+            "Notification",
+            json!({"notification_type":"elicitation_dialog"}),
+        ),
+        (
+            "PermissionRequest",
+            json!({"agent_id":"child","agent_type":"Explore"}),
+        ),
+    ] {
+        let (setup, request) = prompted();
+        hook(&setup, name, payload, "00000000000000000400");
+        assert_no_resume(&setup, &request, name);
+    }
+
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    let clear = prompt_return(&setup.env, "00000000000000000500").unwrap();
+    assert_eq!(clear.disposition, "applied");
+    assert_no_resume(&setup, &request, "cleared");
+
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    let start = event(
+        "claude",
+        "SessionStart",
+        SESSION,
+        json!({"source":"resume"}),
+    );
+    let resumed = apply_named(&setup, &start, "00000000000000000500");
+    assert_eq!(resumed.disposition, "confirmed");
+    assert_no_resume(&setup, &request, "session resumed");
+}
+
+#[test]
+fn a_permission_wait_survives_focus_and_can_still_be_interrupted_after_resuming() {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    let activity = setup.binding_dir("claude", SESSION).join("activity.json");
+    let notify = read_json(activity.clone()).unwrap();
+    let ack = wezterm_attention::lifecycle::acknowledge_activity(
+        &setup.state_root(),
+        &request.address,
+        &request.launch_id,
+        notify["event_id"].as_str().unwrap(),
+        FOLLOW_CLOCK.unix,
+    )
+    .unwrap();
+    assert_eq!(ack.disposition.as_str(), "applied");
+    let seen = records(&setup);
+    follow_script(&setup, &request, &[waiting("permission prompt", 200)]);
+    assert!(records(&setup) == seen);
+    let script = [
+        waiting("permission prompt", 200),
+        status("busy", 300),
+        status("busy", 300), // the host check under the writer locks
+        status("idle", 400),
+    ];
+    assert_eq!(
+        recorded(&follow_script(&setup, &request, &script)),
+        "applied"
+    );
+    assert_eq!(read_json(activity).unwrap()["type"], "thinking");
+    assert_eq!(shown_activity(&setup), None);
+    assert_eq!(interrupts(&setup).len(), 1);
+}
+
+#[test]
+fn a_permission_wait_cannot_move_to_a_new_activity_on_the_next_poll() {
+    let (setup, request) = prompted();
+    let activity = setup.binding_dir("claude", SESSION).join("activity.json");
+    let original = fs::read(&activity).unwrap();
+    permission_request(&setup);
+    let before = records(&setup);
+    let notify = fs::read(&activity).unwrap();
+    fs::write(&activity, original).unwrap();
+    let path = status_path(&setup);
+    let polls = AtomicUsize::new(0);
+    *setup.processes.on_read.lock().unwrap() = Some(Arc::new(move |_| {
+        match polls.fetch_add(1, Ordering::SeqCst) {
+            0 => set_status(&path, &waiting("permission prompt", 200)),
+            // The same status is still on disk when the hook publishes notify.
+            1 => fs::write(&activity, &notify).unwrap(),
+            2 => set_status(&path, &status("busy", 300)),
+            3 => (),
+            _ => return Some(ProcessRead::Gone),
+        }
+        None
+    }));
+    assert!(matches!(
+        follow_every(&setup, &request, POLL),
+        Followed::HostGone
+    ));
+    assert!(records(&setup) == before);
+}
+
+#[test]
+fn a_permission_wait_checks_the_busy_sample_again_under_the_locks() {
+    let (setup, request) = prompted();
+    permission_request(&setup);
+    let before = records(&setup);
+    let path = status_path(&setup);
+    let root = setup.state_root();
+    let locks = [
+        wezterm_attention::records::launch_lock(&root, &request.address, &request.launch_id),
+        wezterm_attention::records::claim_lock(&root, &request.address),
+    ];
+    follow_script_then(&setup, &request, &permission_to_busy(), move || {
+        for lock in &locks {
+            assert!(matches!(
+                fs::File::open(lock).unwrap().try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+        }
+        set_status(&path, &waiting("permission prompt", 400));
+        None
+    });
+    assert!(records(&setup) == before);
+}
+
+#[test]
+fn a_permission_wait_rechecks_the_notify_prompt_and_host_before_writing() {
+    for name in [
+        "activity.json",
+        "prompts.json",
+        "host",
+        "lifecycle.json",
+        "children.json",
+    ] {
+        let (setup, request) = prompted();
+        permission_request(&setup);
+        let mut expected = records(&setup);
+        let path = setup.binding_dir("claude", SESSION).join(name);
+        let mut record = read_json(path.clone()).unwrap_or_default();
+        match name {
+            "activity.json" => record["event_id"] = json!(Uuid::new_v4().to_string()),
+            "prompts.json" => {
+                record["latest"]["observation_id"] = json!(Uuid::new_v4().to_string())
+            }
+            _ => record = Value::Null,
+        }
+        let bytes = record.to_string();
+        if name != "host" {
+            expected.insert(path.clone(), bytes.clone());
+        }
+        follow_script_then(&setup, &request, &permission_to_busy(), move || {
+            if name == "host" {
+                return Some(ProcessRead::Gone);
+            }
+            fs::write(&path, &bytes).unwrap();
+            None
+        });
+        assert!(records(&setup) == expected, "{name}");
+    }
 }
 
 /// A follower that never reads an end newer than a working reading records

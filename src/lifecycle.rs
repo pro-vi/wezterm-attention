@@ -21,8 +21,8 @@ use crate::lifecycle::outcome::{
     AdmittedHook, BindingTarget, HookPersistence, HookScope, Persistence,
 };
 use crate::observations::{
-    LeadPrompts, LifecycleObservation, LifecycleSnapshot, ObservationPools, PromptReference,
-    TurnEnd, TurnEndStatus,
+    LeadPrompts, LifecycleObservation, LifecycleSnapshot, NoticeSubtype, ObservationBody,
+    ObservationPools, PromptReference, TurnEnd, TurnEndStatus,
 };
 use crate::protocol::{
     AttentionError, Diagnostic, DiagnosticCode, Disposition, Provider, Result, elapsed_beyond,
@@ -2443,10 +2443,18 @@ fn apply_activity(
                     written: None,
                 }
             } else {
+                // A notify with no observation (such as auth_success) would
+                // otherwise leave no trace that it replaced a permission request.
+                let replaces_permission = event.provider == Some(Provider::Claude)
+                    && base["type"] == "notify"
+                    && event.observation.is_none()
+                    && existing.as_ref().is_some_and(|activity| {
+                        claude_permission(&resolved.root, &identity, activity)
+                    });
                 plan_activity(
                     existing,
                     clear.as_ref(),
-                    visible,
+                    visible && !replaces_permission,
                     held,
                     &base,
                     observation,
@@ -5015,6 +5023,151 @@ pub(crate) fn record_prompt_turn_interrupt(
         |mutation| apply_observed_outputs(&resolved, &binding_id, mutation),
     )?;
     Ok(mutation.result)
+}
+
+/// A notify can stand for several hooks with identical activity. Require the
+/// lead's own permission request at that order and no intervening request,
+/// denial, failed tool or turn end. A notice about the prompt and a successful
+/// result can arrive before the follower sees work resume.
+fn claude_permission(root: &Path, identity: &RecordIdentity, activity: &Value) -> bool {
+    if activity["type"] != "notify" || activity["source"] != "claude" {
+        return false;
+    }
+    let Some(snapshot) = lifecycle_snapshot(root, identity) else {
+        return false;
+    };
+    let order = activity["observed_mono_ns"].as_str().unwrap_or("");
+    if snapshot.provider != Provider::Claude
+        || snapshot
+            .pools
+            .general
+            .retention_floor_mono_ns
+            .as_deref()
+            .is_some_and(|floor| floor >= order)
+    {
+        return false;
+    }
+    let mut matched = false;
+    for item in snapshot
+        .lead_observations()
+        .filter(|item| item.observed_mono_ns.as_str() >= order)
+    {
+        if item.observed_mono_ns == order
+            && item.written_at_unix_ns == activity["written_at_unix_ns"]
+            && matches!(item.body, ObservationBody::ApprovalRequested { .. })
+            && !matched
+        {
+            matched = true;
+        } else if !matches!(
+            item.body,
+            ObservationBody::Notice {
+                subtype: NoticeSubtype::PermissionPrompt
+            } | ObservationBody::ToolResult {
+                is_error: None | Some(false),
+                interrupted: None | Some(false),
+                ..
+            }
+        ) {
+            return false;
+        }
+    }
+    matched
+}
+
+/// Pin the activity when the file first shows a permission wait. A later
+/// hook cannot inherit the same status sample.
+pub(crate) fn claude_permission_notify(
+    root: &Path,
+    request: &FollowRequest,
+    turn: PromptTurn<'_>,
+    read_at: &str,
+) -> Option<String> {
+    let identity =
+        RecordIdentity::binding(&request.address, &request.launch_id, &request.binding_id());
+    let activity = read_record_at(root, "activity", &identity).ok()??;
+    let order = activity["observed_mono_ns"].as_str()?;
+    if order <= turn.observed_mono_ns
+        || order >= read_at
+        || !claude_permission(root, &identity, &activity)
+    {
+        return None;
+    }
+    activity["event_id"].as_str().map(str::to_owned)
+}
+
+/// Update only the display, without recording an answer or a tool outcome.
+pub(crate) fn resume_claude_permission(
+    root: &Path,
+    request: &FollowRequest,
+    host: &ClaimOwner,
+    turn: PromptTurn<'_>,
+    ours: &str,
+    still_busy: impl FnOnce() -> bool,
+    ports: &RuntimePorts<'_>,
+) -> Result<()> {
+    let (address, launch_id) = (&request.address, &request.launch_id);
+    let Ok(resolved) = follower_launch(root, address, launch_id)? else {
+        return Ok(());
+    };
+    let binding_id = request.binding_id();
+    let identity = resolved.binding(&binding_id);
+    commit(
+        root,
+        &[&resolved.launch_lock(), &resolved.claim_lock()],
+        "binding",
+        &identity,
+        |binding| {
+            let mut plan = CommitPlan::reporting(());
+            if follower_refusal(&resolved, &binding_id, host, ports).is_some()
+                || !binding.is_some_and(|record| {
+                    record["provider"] == "claude"
+                        && record["provider_session_id"] == request.session_id
+                        && record["observed_mono_ns"]
+                            .as_str()
+                            .is_some_and(|start| start < turn.observed_mono_ns)
+                })
+                || !latest_prompt_is(root, address, launch_id, &binding_id, turn)
+                || known_child_wait(&resolved, &binding_id, |set, end| set.waits_since(end, ""))
+                    != Some(false)
+            {
+                return Ok(plan);
+            }
+            let Some(notify) = read_record_at(root, "activity", &identity)? else {
+                return Ok(plan);
+            };
+            let clear = read_record_at(root, "activity_clear", &identity)?;
+            if notify["event_id"] != ours
+                || !uncleared(&notify, clear.as_ref())
+                || !claude_permission(root, &identity, &notify)
+                || !still_busy()
+            {
+                return Ok(plan);
+            }
+            let Some(after) = just_after(notify["observed_mono_ns"].as_str().into_iter()) else {
+                return Ok(plan);
+            };
+            let mut base = semantic_activity(notify.clone());
+            base["type"] = json!("thinking");
+            let outcome = plan_activity(
+                Some(notify),
+                clear.as_ref(),
+                false,
+                false,
+                &base,
+                &after,
+                &ports.clock.unix_ns20()?,
+            );
+            if let Some(record) = outcome.written {
+                plan.replacements.push(Replacement::always(
+                    identity.path(root, "activity")?,
+                    record,
+                ));
+            }
+            Ok(plan)
+        },
+        |_| Ok(()),
+    )?;
+    Ok(())
 }
 
 /// What an `agy` turn follower read about the steps that wait on the user, the

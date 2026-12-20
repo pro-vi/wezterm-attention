@@ -51,14 +51,16 @@ fn each_state_claude_code_writes_maps_to_its_reading() {
         ),
         (
             "waiting-permission",
-            Reading::Working {
+            Reading::Waiting {
                 updated_at: 1792023000200,
+                permission: true,
             },
         ),
         (
             "waiting-dialog",
-            Reading::Working {
+            Reading::Waiting {
                 updated_at: 1792023000300,
+                permission: false,
             },
         ),
         (
@@ -81,7 +83,7 @@ fn each_state_claude_code_writes_maps_to_its_reading() {
 }
 
 #[test]
-fn fields_the_reader_does_not_read_change_nothing() {
+fn only_an_explicit_permission_wait_can_signal_a_return_to_work() {
     let mut idle = fixture("idle");
     idle["somethingNew"] = json!({"nested": [1, 2]});
     idle["waitingFor"] = json!("permission prompt");
@@ -98,7 +100,13 @@ fn fields_the_reader_does_not_read_change_nothing() {
             }
         }
         assert!(
-            matches!(read_value(&waiting), Reading::Working { .. }),
+            matches!(
+                read_value(&waiting),
+                Reading::Waiting {
+                    permission: false,
+                    ..
+                }
+            ),
             "{waiting}"
         );
     }

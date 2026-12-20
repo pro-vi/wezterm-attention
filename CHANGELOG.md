@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Claude Code can show `thinking` again as soon as a permission wait ends.** On macOS, when the prompt hook proves its host, the follower can now replace the lead’s permission `notify` on the first poll that sees work resume. Previously the tab could keep showing the prompt until the next tool call or turn end. This changes only the display. See [which waits the follower can observe](docs/accepted-limitations.md#a-claude-permission-wait-can-fall-between-polls).
+
 ## 1.21.0 — 2026-12-19
 
 ### Added

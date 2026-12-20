@@ -473,7 +473,7 @@ fn claude_status_probe(
     let mut status = "healthy";
     for (_, session, _, reading) in sessions {
         let (reason, version) = match reading {
-            Reading::Working { .. } | Reading::Ended { .. } => continue,
+            Reading::Working { .. } | Reading::Waiting { .. } | Reading::Ended { .. } => continue,
             Reading::Unreadable { reason, version } => (reason.as_str(), version),
             Reading::Foreign(reason) => (reason.as_str(), None),
             Reading::Gone => ("missing", None),

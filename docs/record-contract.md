@@ -265,6 +265,16 @@ wrote and is recorded after it still shows. The file says only that no turn is w
 ended normally but whose `Stop` Attention did not record, because the hook failed or timed out, is
 recorded as such an interrupt too. See
 [Accepted limitations](accepted-limitations.md#a-claude-turn-stopped-with-esc-is-recorded-only-from-its-status-file).
+
+The same follower can replace a lead `PermissionRequest`'s `notify` with `thinking`. It must see
+a [permission wait followed by work](accepted-limitations.md#a-claude-permission-wait-can-fall-between-polls)
+while the same prompt and notification stand. A matching permission notice or successful tool
+result can accompany that request. A different request, denial, failed or interrupted tool,
+turn end, activity clear or waiting child prevents the update. A Claude notification with no
+observation gets a new activity id when it replaces such a permission request, so the follower
+cannot take it back. The new `thinking` is ordered just after the `notify`, leaving later hooks
+in order. It writes no answer, acknowledgement or lifecycle observation.
+
 An `agy` turn the user stops with Esc (or `SIGINT` in print mode) runs no `Stop` hook as of `agy`
 1.5.16. On macOS, where its lead `PreInvocation(invocationNum: 0)` prompt hook proved its host,
 the turn follower polls `agy`'s local SQLite status databases (`conversation_summaries.db` and,

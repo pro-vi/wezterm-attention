@@ -774,8 +774,25 @@ cannot do:
 - It is seen within about a second of the Esc, not at once.
 - A follower that stops without recording, because its host could not be read
   or its write failed, leaves no record that it stopped.
-- After an approval the tab keeps `notify` until the turn's `Stop`. The file
-  then reads `busy` again within 0.03 s, and Attention does not act on that.
+
+## A Claude permission wait can fall between polls
+
+On macOS the same follower can show `thinking` again while the tool runs.
+In Claude Code 2.1.300 the status file read `waiting` with `waitingFor` set to
+`permission prompt`, then `busy` within 0.03 s of approval in one measurement.
+The follower looks once a second. It must see the wait while the lead's own
+`PermissionRequest` is current, then see `busy` with a newer `statusUpdatedAt`.
+A dialog, a permission notice alone or focusing the pane cannot establish
+that transition. A move straight to `idle` or `shell` follows the turn-end
+rules above.
+
+A short wait can start and finish between reads. The follower also leaves
+the activity alone if it first saw that wait before the notification, lost
+the evidence, or cannot distinguish overlapping requests. The usual hooks
+then update the tab at the next tool call or turn end. This does not apply
+to [a sub-agent's wait](#a-sub-agent-whose-permission-was-granted-reads-as-waiting-until-its-next-tool-call)
+or to prompts whose hook could not prove the host. Returning to work says
+nothing about the user's choice or the tool's result.
 
 ## An `agy` turn stopped with Esc is recorded only from its status databases
 
