@@ -1,10 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.21.0 — 2026-12-19
 
 ### Added
 
-- **`get_attention_view` gives the binding's profile folder.** The view now carries `config_dir`: the `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `PI_CODING_AGENT_DIR` the binding's agent ran under, `""` when it ran under none, and nil when the plugin has no binding record for the pane. A reader that names a pane's account from `transcript_path` names the wrong one for a Codex session resumed under another account, which keeps writing the session file it began in. The binding record already held the folder, so no record or schema changes. A pane read from another machine through `remote_domains` gets the field once that machine's `attention` has it.
+- **`get_attention_view` and `on_view_change` report the agent’s profile folder.** Use `config_dir` to identify the profile even when a resumed session still writes to a transcript in a different folder. The value comes from the binding’s `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `PI_CODING_AGENT_DIR`. It is `""` when the binding has no recorded folder and `nil` when the plugin has no binding record. For panes in `remote_domains`, the plugin reads the remote binding. The record format is unchanged.
+
+### Changed
+
+- **Turn-ending hooks reuse history while holding the same locks.** A Stop can check and record the turn end using the same snapshot. The writer still rechecks the pane and binding after an external check runs.
+- **Consumers and quiet checks can receive large prompts sooner.** Attention skips the pause between writes when data moves. It still checks the deadline and child status on each pass.
+- **The Bash integration scans ordinary text in runs.** This reduces the delay before an agent starts when a long variable assignment precedes its command. Attention registers its prompt callback directly with an active `bash-preexec` dispatcher. If a shell reload replaces the dispatcher and sources the integration again, Attention still records the return to the prompt and clears the launch ID.
 
 ## 1.20.0 — 2026-12-17
 
