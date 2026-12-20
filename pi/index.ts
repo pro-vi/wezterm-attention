@@ -1,10 +1,4 @@
-import type {
-	ExtensionAPI,
-	ExtensionContext,
-	ExtensionEvent,
-	SessionShutdownEvent,
-	SessionStartEvent,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants } from "node:fs";
@@ -18,8 +12,6 @@ const DRAIN_TIMEOUT_MS = 2000;
 
 type AttentionState = "thinking" | "stop" | "notify" | "review";
 
-type PiStartSource = SessionStartEvent["reason"];
-
 type SessionFacts = {
 	sessionId: string;
 	sessionFile?: string;
@@ -28,22 +20,7 @@ type SessionFacts = {
 	launchId?: string;
 };
 
-type WriterRequest =
-	| ({ kind: "binding"; startSource: PiStartSource } & SessionFacts)
-	| ({
-		kind: "activity";
-		state: "thinking" | "stop" | "notify";
-		event: "agent_start" | "agent_settled" | "bus";
-		label?: string;
-	} & SessionFacts)
-	| ({ kind: "tool_start"; toolCallId: string; toolName: string } & SessionFacts)
-	| ({ kind: "tool_end"; toolCallId: string; toolName: string; isError: boolean } & SessionFacts)
-	| ({ kind: "input"; source: Extract<ExtensionEvent, { type: "input" }>["source"] } & SessionFacts)
-	| ({ kind: "attempt_outcome"; stopReason: "error" | "aborted" } & SessionFacts)
-	| ({ kind: "compaction"; event: "session_before_compact" | "session_compact"; reason: Extract<ExtensionEvent, { type: "session_compact" }>["reason"] } & SessionFacts)
-	| ({ kind: "review" } & SessionFacts)
-	| ({ kind: "clear" } & SessionFacts)
-	| ({ kind: "end"; reason: SessionShutdownEvent["reason"] } & SessionFacts);
+type WriterCall = { event: string; payload: Record<string, unknown>; launchId?: string };
 
 // Tells the user one warning; the extension passes a Pi UI notification.
 type Report = (message: string) => void;
@@ -170,40 +147,18 @@ function writerExecutable():
 	return { kind: "ready", executable };
 }
 
-function writerInvocation(request: WriterRequest): { event: string; payload: Record<string, unknown> } {
-	const common: Record<string, unknown> = {
-		session_id: request.sessionId,
-		cwd: request.cwd,
-		...(request.sessionFile ? { session_file: request.sessionFile } : {}),
-		...(request.model ? { model: request.model } : {}),
+function writerCall(facts: SessionFacts, event: string, extra: Record<string, unknown> = {}): WriterCall {
+	return {
+		event,
+		launchId: facts.launchId,
+		payload: {
+			session_id: facts.sessionId,
+			cwd: facts.cwd,
+			...(facts.sessionFile ? { session_file: facts.sessionFile } : {}),
+			...(facts.model ? { model: facts.model } : {}),
+			...extra,
+		},
 	};
-	switch (request.kind) {
-		case "compaction":
-			return { event: request.event, payload: { ...common, reason: request.reason } };
-		case "tool_start":
-			return { event: "tool_execution_start", payload: { ...common, tool_name: request.toolName, tool_use_id: request.toolCallId } };
-		case "tool_end":
-			return { event: "tool_execution_end", payload: { ...common, tool_name: request.toolName, tool_use_id: request.toolCallId, is_error: request.isError } };
-		case "input":
-			return { event: "input", payload: { ...common, source: request.source } };
-		case "attempt_outcome":
-			return { event: "message_end", payload: { ...common, role: "assistant", stop_reason: request.stopReason } };
-		case "binding":
-			return { event: "session_start", payload: { ...common, start_source: request.startSource } };
-		case "activity":
-			return {
-				event: request.event,
-				payload: request.event === "bus"
-					? { ...common, state: request.state, ...(request.label ? { label: request.label } : {}) }
-					: common,
-			};
-		case "review":
-			return { event: "bus", payload: { ...common, state: "review" } };
-		case "clear":
-			return { event: "bus", payload: { ...common, state: "clear" } };
-		case "end":
-			return { event: "session_shutdown", payload: { ...common, reason: request.reason } };
-	}
 }
 
 // The first line of the writer's stderr, for the warning that reports it. It
@@ -216,10 +171,9 @@ function firstDiagnosticLine(stderr: Buffer): string {
 	return line.replace(/\p{Cc}/gu, "").trim().slice(0, DIAGNOSTIC_CHARACTERS);
 }
 
-async function invokeWriter(request: WriterRequest, transportId: string): Promise<WriterResult> {
+async function invokeWriter(call: WriterCall, transportId: string): Promise<WriterResult> {
 	const target = writerExecutable();
 	if (target.kind !== "ready") return target;
-	const invocation = writerInvocation(request);
 	return new Promise<WriterResult>((resolve) => {
 		let settled = false;
 		let diagnosticReceived = false;
@@ -236,12 +190,12 @@ async function invokeWriter(request: WriterRequest, transportId: string): Promis
 			// was none.
 			const child = spawn(
 				target.executable,
-				["hooks", "event", "pi", invocation.event],
+				["hooks", "event", "pi", call.event],
 				{
 					env: {
 						...process.env,
 						WEZTERM_ATTENTION_HOST_PID: String(process.pid),
-						WEZTERM_ATTENTION_LAUNCH_ID: request.launchId,
+						WEZTERM_ATTENTION_LAUNCH_ID: call.launchId,
 					},
 					stdio: ["pipe", "ignore", "pipe"],
 				},
@@ -263,17 +217,17 @@ async function invokeWriter(request: WriterRequest, transportId: string): Promis
 				finish({ kind: "failed", message: line ? `${summary}: ${line}` : summary });
 			});
 			child.stdin.once("error", () => finish({ kind: "failed", message: "wezterm-attention: writer input failed" }));
-			child.stdin.end(JSON.stringify({ ...invocation.payload, transport_id: transportId }));
+			child.stdin.end(JSON.stringify({ ...call.payload, transport_id: transportId }));
 		} catch {
 			finish({ kind: "failed", message: "wezterm-attention: writer process could not start" });
 		}
 	});
 }
 
-function enqueueWriter(request: WriterRequest, reportFailure: Report): Promise<void> {
+function enqueueWriter(call: WriterCall, reportFailure: Report): Promise<void> {
 	const transportId = randomUUID();
 	return enqueue(async () => {
-		const result = await invokeWriter(request, transportId);
+		const result = await invokeWriter(call, transportId);
 		if (result.kind === "failed") reportFailure(result.message);
 	});
 }
@@ -365,7 +319,8 @@ export default function weztermAttentionPiExtension(pi: ExtensionAPI): void {
 	// weaken it.
 	const forward = (
 		ctx: ExtensionContext,
-		request: (facts: SessionFacts) => WriterRequest,
+		event: string,
+		extra: Record<string, unknown> = {},
 		{ makeCurrent = false }: { makeCurrent?: boolean } = {},
 	) => {
 		const facts = sessionFacts(ctx);
@@ -374,38 +329,34 @@ export default function weztermAttentionPiExtension(pi: ExtensionAPI): void {
 			currentContext = ctx;
 			currentSession = facts;
 		}
-		void enqueueWriter(request(facts), reportWriterFailure).catch(() => {});
+		void enqueueWriter(writerCall(facts, event, extra), reportWriterFailure).catch(() => {});
 	};
 
 	// Automatic: Pi lifecycle → WezTerm tab state. Lifecycle handlers are per-instance,
 	// replaced wholesale on reload, so they don't accumulate (unlike the shared bus
 	// listener below — no dedup needed here).
 	pi.on("session_start", (event, ctx) =>
-		forward(ctx, (facts) => ({ kind: "binding", startSource: event.reason, ...facts }), { makeCurrent: true }));
-	pi.on("agent_start", (_event, ctx) =>
-		forward(ctx, (facts) => ({ kind: "activity", state: "thinking", event: "agent_start", ...facts }), { makeCurrent: true }));
+		forward(ctx, "session_start", { start_source: event.reason }, { makeCurrent: true }));
+	pi.on("agent_start", (_event, ctx) => forward(ctx, "agent_start", {}, { makeCurrent: true }));
 	pi.on("tool_execution_start", (event, ctx) =>
-		forward(ctx, (facts) => ({ kind: "tool_start", toolName: event.toolName, toolCallId: event.toolCallId, ...facts }), { makeCurrent: true }));
+		forward(ctx, "tool_execution_start", { tool_name: event.toolName, tool_use_id: event.toolCallId }, { makeCurrent: true }));
 	pi.on("tool_execution_end", (event, ctx) =>
-		forward(ctx, (facts) => ({ kind: "tool_end", toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError, ...facts })));
-	pi.on("input", (event, ctx) => forward(ctx, (facts) => ({ kind: "input", source: event.source, ...facts })));
+		forward(ctx, "tool_execution_end", { tool_name: event.toolName, tool_use_id: event.toolCallId, is_error: event.isError }));
+	pi.on("input", (event, ctx) => forward(ctx, "input", { source: event.source }));
 	pi.on("message_end", (event, ctx) => {
 		const stopReason = event.message.role === "assistant" ? event.message.stopReason : undefined;
 		if (stopReason !== "error" && stopReason !== "aborted") return;
-		forward(ctx, (facts) => ({ kind: "attempt_outcome", stopReason, ...facts }));
+		forward(ctx, "message_end", { role: "assistant", stop_reason: stopReason });
 	});
-	pi.on("session_before_compact", (event, ctx) =>
-		forward(ctx, (facts) => ({ kind: "compaction", event: event.type, reason: event.reason, ...facts })));
-	pi.on("session_compact", (event, ctx) =>
-		forward(ctx, (facts) => ({ kind: "compaction", event: event.type, reason: event.reason, ...facts })));
+	pi.on("session_before_compact", (event, ctx) => forward(ctx, event.type, { reason: event.reason }));
+	pi.on("session_compact", (event, ctx) => forward(ctx, event.type, { reason: event.reason }));
 
 	// `agent_settled`, NOT `agent_end`: agent_end fires at the end of every
 	// low-level run, but Pi may still auto-retry, auto-compact and retry, or
 	// continue with queued follow-up messages — writing `stop` there flashes a
 	// false finished mark mid-task. agent_settled fires only once Pi will not continue
 	// running automatically. Requires Pi >= 0.80.5.
-	pi.on("agent_settled", (_event, ctx) =>
-		forward(ctx, (facts) => ({ kind: "activity", state: "stop", event: "agent_settled", ...facts }), { makeCurrent: true }));
+	pi.on("agent_settled", (_event, ctx) => forward(ctx, "agent_settled", {}, { makeCurrent: true }));
 
 	// Cooperative: any other Pi extension (e.g. an ask-user extension) can emit
 	// this event to request a state — notably `notify` (the "waiting for you" mark),
@@ -420,12 +371,10 @@ export default function weztermAttentionPiExtension(pi: ExtensionAPI): void {
 			reportWriterFailure("wezterm-attention: no Pi session is available for the configured writer");
 			return;
 		}
-		if (request.state === "clear") return enqueueWriter({ kind: "clear", ...currentSession }, reportWriterFailure);
-		if (request.state === "review") return enqueueWriter({ kind: "review", ...currentSession }, reportWriterFailure);
-		return enqueueWriter({
-			kind: "activity", state: request.state, event: "bus",
-			...(request.label ? { label: request.label } : {}), ...currentSession,
-		}, reportWriterFailure);
+		const extra = request.state === "clear" || request.state === "review"
+			? { state: request.state }
+			: { state: request.state, ...(request.label ? { label: request.label } : {}) };
+		return enqueueWriter(writerCall(currentSession, "bus", extra), reportWriterFailure);
 	});
 
 	// Drain in-flight writes on teardown: Pi awaits session_shutdown before re-loading,
@@ -461,7 +410,7 @@ export default function weztermAttentionPiExtension(pi: ExtensionAPI): void {
 		// mutation to request and no diagnostic to reinterpret. Earlier queued writes
 		// still drain below before the replacement generation starts.
 		if (facts && event.reason !== "reload") {
-			void enqueueWriter({ kind: "end", reason: event.reason, ...facts }, reportWriterFailure).catch(() => {});
+			void enqueueWriter(writerCall(facts, "session_shutdown", { reason: event.reason }), reportWriterFailure).catch(() => {});
 		}
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		await Promise.race([

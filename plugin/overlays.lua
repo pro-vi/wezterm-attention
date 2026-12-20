@@ -20,13 +20,14 @@ return function(context)
     log("wezterm-attention: " .. message)
   end
 
+  local json_escapes = {
+    ['"'] = '\\"', ["\\"] = "\\\\", ["\b"] = "\\b", ["\f"] = "\\f",
+    ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t",
+  }
+
   local function json_string(value)
     return '"' .. value:gsub('[%z\1-\31\\"]', function(char)
-      local escapes = {
-        ['"'] = '\\"', ["\\"] = "\\\\", ["\b"] = "\\b", ["\f"] = "\\f",
-        ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t",
-      }
-      return escapes[char] or string.format("\\u%04x", char:byte())
+      return json_escapes[char] or string.format("\\u%04x", char:byte())
     end) .. '"'
   end
 
@@ -165,13 +166,14 @@ return function(context)
   --- refreshes `published_at_ms` while the bar draws the same thing. The write
   --- happens when the composed list changes. `drawn_at` is when the bar drew
   --- it, for a caller that held the draw back; it defaults to now.
-  local function publish_tab_order(dir, window_id, tabs, source, drawn_at)
-    local rows = {}
-    for index, entry in ipairs(tabs) do rows[index] = encode_tab(entry) end
-    local list = "[" .. table.concat(rows, ",") .. "]"
+  local function publish_tab_order(dir, window_id, tabs, source, drawn_at, dirty)
     local window_key = dir .. "/tabs/" .. integer(window_id)
     local path = published_path_by_window[window_key]
     local held = path and published_tab_lists[path]
+    if held and dirty == false then return false end
+    local rows = {}
+    for index, entry in ipairs(tabs) do rows[index] = encode_tab(entry) end
+    local list = "[" .. table.concat(rows, ",") .. "]"
     if held then
       if held.list == list then return false end
       source = held.source or nil

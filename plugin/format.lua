@@ -20,19 +20,34 @@ return function(context)
   --- no longer has, and then `tab.panes` stands in, which is empty too: its
   --- getter looks the tab up in the same mux (`add_field_method_get("panes")`
   --- in wezterm-gui/src/termwindow/mod.rs). (As of WezTerm 20260905-195314-b99b1ca2.)
-  local function tab_pane_ids(tab, key_of)
-    key_of = key_of or drawn_pane_key
-    local ids = {}
-    local function add(local_id)
-      local key = key_of(tostring(local_id))
-      if key then ids[#ids + 1] = key end
-    end
+  local function each_tab_pane_id(tab, visit)
     local ok, panes = pcall(mux_tab_panes, tab.tab_id)
     if ok and type(panes) == "table" then
-      for _, pane in ipairs(panes) do add(pane:pane_id()) end
+      for _, pane in ipairs(panes) do visit(tostring(pane:pane_id())) end
     else
-      for _, p in ipairs(tab.panes) do add(p.pane_id) end
+      for _, p in ipairs(tab.panes) do visit(tostring(p.pane_id)) end
     end
+  end
+
+  local function tab_pane_keys(tab)
+    local drawn, published = {}, {}
+    each_tab_pane_id(tab, function(id)
+      local dk = drawn_pane_key(id)
+      if dk then drawn[#drawn + 1] = dk end
+      local pk = published_pane_key(id)
+      if pk then published[#published + 1] = pk end
+    end)
+    return drawn, published
+  end
+
+  local function tab_pane_ids(tab, key_of)
+    if not key_of or key_of == drawn_pane_key then local d = tab_pane_keys(tab); return d end
+    if key_of == published_pane_key then local _, p = tab_pane_keys(tab); return p end
+    local ids = {}
+    each_tab_pane_id(tab, function(id)
+      local key = key_of(id)
+      if key then ids[#ids + 1] = key end
+    end)
     return ids
   end
 
@@ -46,6 +61,8 @@ return function(context)
     if counted ~= "" then return "+" .. counted end
     return ""
   end
+
+  local provider_display = { claude = "Claude", codex = "Codex", pi = "Pi", agy = "Agy" }
 
   --- Project one tab's panes into exactly what a title formatter can see:
   --- { indicator = string, type = string|nil, color = string|nil }.
@@ -174,7 +191,6 @@ return function(context)
     if still_indicator then still_indicator = mark .. still_indicator end
 
     local show_provider = M._active_show_provider == true
-    local provider_display = { claude = "Claude", codex = "Codex", pi = "Pi", agy = "Agy" }
     return {
       indicator = indicator,
       still_indicator = still_indicator or indicator,
@@ -315,6 +331,13 @@ return function(context)
   -- renderer is called once per tab, so a window's list is only complete once
   -- every tab in the callback's own array has been through it.
   local drawn_by_window = {}
+  local last_order_tabs_by_window = {}
+
+  local function same_list(a, b)
+    if #a ~= #b then return false end
+    for i = 1, #a do if a[i] ~= b[i] then return false end end
+    return true
+  end
 
   --- The text a decorate_tab_title return without a gauge carries: the string
   --- itself, or the one Text item of a tinted list. A return with a gauge holds
@@ -332,12 +355,12 @@ return function(context)
   --- in the order the bar draws them once every one of them has been drawn.
   --- Returns nil while the window is still incomplete, so a caller publishes a
   --- whole bar or nothing. No file work happens here: this is the GUI thread.
-  local function drawn_tab_order(tab, tabs, rendered)
+  local function drawn_tab_order(tab, tabs, rendered, published_ids)
     local window_id, tab_id = tab.window_id, tab.tab_id
     local text = drawn_text(rendered)
     if type(window_id) ~= "number" or type(tab_id) ~= "number" then return nil end
     if type(tabs) ~= "table" or text == nil then return nil end
-    local marker_ids = tab_pane_ids(tab, published_pane_key)
+    local marker_ids = published_ids or tab_pane_ids(tab, published_pane_key)
     local drawn = drawn_by_window[window_id]
     if not drawn then
       drawn = {}
@@ -346,10 +369,17 @@ return function(context)
     -- The published copy is read by `attention tabs`, which refuses a whole
     -- window's file over one tab text longer than a label or holding a control
     -- character. A user formatter can return either.
-    drawn[tab_id] = {
-      number = tab.tab_index + 1, text = display_text(text, 256), marker_ids = marker_ids,
-    }
-    local order, present = {}, {}
+    local number = tab.tab_index + 1
+    local safe_text = display_text(text, 256)
+    local prev = drawn[tab_id]
+    local entry_unchanged = prev ~= nil
+      and prev.number == number
+      and prev.text == safe_text
+      and same_list(prev.marker_ids, marker_ids)
+    if not entry_unchanged then
+      drawn[tab_id] = { number = number, text = safe_text, marker_ids = marker_ids }
+    end
+    local order, present, ids = {}, {}, {}
     for index, entry in ipairs(tabs) do
       -- WezTerm fills this array with TabInformation userdata, not tables.
       -- `type(entry) == "table"` is true in the luajit harness and false in
@@ -359,18 +389,23 @@ return function(context)
       local recorded = type(entry_id) == "number" and drawn[entry_id]
       if not recorded then return nil end
       order[index] = recorded
+      ids[index] = entry_id
       present[entry_id] = true
     end
     -- A closed tab's entry would otherwise be held for the life of the process.
     for id in pairs(drawn) do
       if not present[id] then drawn[id] = nil end
     end
-    return order, window_id
+    local prev_ids = last_order_tabs_by_window[window_id]
+    local dirty = not (entry_unchanged and prev_ids and same_list(prev_ids, ids))
+    last_order_tabs_by_window[window_id] = ids
+    return order, window_id, dirty
   end
 
 
   return {
     tab_pane_ids = tab_pane_ids,
+    tab_pane_keys = tab_pane_keys,
     subagent_count_text = subagent_count_text,
     resolve_visible_attention = resolve_visible_attention,
     decorate_tab_title = decorate_tab_title,

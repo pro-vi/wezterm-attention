@@ -322,36 +322,40 @@ return function()
       return status, realm
     end
 
-    local function acquire_tab_source(socket)
-      local root = M._active_integration_root
-      if not can_acquire_tab_source(socket) then return end
-      if tab_source_state.socket ~= socket then
-        tab_source_state = { socket = socket, retry_index = 1, retry_at = 0 }
-      end
-      local state = tab_source_state
-      if state.source or state.pending or now_ms() < state.retry_at then return end
+    local function run_tab_source(socket, state, get_current, report_errors)
+      if state.source or state.pending or now_ms() < state.retry_at then return state.source end
       local token = {}
       state.pending = token
       local ok, success, stdout = pcall(wezterm.run_child_process,
-        { root .. "/bin/attention", "tab-source", "--socket", socket })
-      if tab_source_state ~= state or state.pending ~= token then return end
+        { M._active_integration_root .. "/bin/attention", "tab-source", "--socket", socket })
+      if get_current() ~= state or state.pending ~= token then return nil end
       state.pending = nil
       local source = ok and success and parse_tab_source_response(stdout) or nil
       if source then
         state.source = source
       else
         retry_later(state)
-        report_error_once("tab-source:" .. socket,
-          "cannot identify the tab publisher's GUI socket yet; unpublished tab orders wait for a retry")
-        if retries_used_up(state) then
-          report_error_once("tab-source-used-up:" .. socket,
-            "no tab-source answer through the whole backoff; publishing tab orders without source identity")
+        if report_errors then
+          report_error_once("tab-source:" .. socket,
+            "cannot identify the tab publisher's GUI socket yet; unpublished tab orders wait for a retry")
+          if retries_used_up(state) then
+            report_error_once("tab-source-used-up:" .. socket,
+              "no tab-source answer through the whole backoff; publishing tab orders without source identity")
+          end
         end
       end
+      return state.source
+    end
+
+    local function acquire_tab_source(socket)
+      if not can_acquire_tab_source(socket) then return end
+      if tab_source_state.socket ~= socket then
+        tab_source_state = { socket = socket, retry_index = 1, retry_at = 0 }
+      end
+      run_tab_source(socket, tab_source_state, function() return tab_source_state end, true)
     end
 
     local function acquire_domain_source(socket)
-      local root = M._active_integration_root
       if not can_acquire_tab_source(socket) then return nil end
       if socket == own_socket() then
         acquire_tab_source(socket)
@@ -363,21 +367,7 @@ return function()
         state = { retry_index = 1, retry_at = 0 }
         domain_source_by_socket[socket] = state
       end
-      if state.source then return state.source end
-      if state.pending or now_ms() < state.retry_at then return nil end
-      local token = {}
-      state.pending = token
-      local ok, success, stdout = pcall(wezterm.run_child_process,
-        { root .. "/bin/attention", "tab-source", "--socket", socket })
-      if domain_source_by_socket[socket] ~= state or state.pending ~= token then return nil end
-      state.pending = nil
-      local source = ok and success and parse_tab_source_response(stdout) or nil
-      if source then
-        state.source = source
-      else
-        retry_later(state)
-      end
-      return state.source
+      return run_tab_source(socket, state, function() return domain_source_by_socket[socket] end, false)
     end
 
     --- The verified realm and incarnation of a local or local-unix domain,
@@ -385,29 +375,19 @@ return function()
     --- `allow_spawn` false or omitted this is a pure table lookup.
     local function domain_mux_identity(domain, allow_spawn)
       if type(domain) ~= "string" or remote.entry(domain) ~= nil then return nil end
-      if reader.is_local_domain(domain) then
-        local _, source = tab_source_status()
-        if not source and allow_spawn then
-          acquire_tab_source(own_socket())
-          _, source = tab_source_status()
-        end
-        if source then return source.realm_id, source.incarnation_id end
-        return nil
-      end
-      local socket = reader.unix_domain_socket(domain)
-      if not socket then return nil end
-      if socket == own_socket() then
-        local _, source = tab_source_status()
-        if not source and allow_spawn then
+      local socket = reader.is_local_domain(domain) and own_socket() or reader.unix_domain_socket(domain)
+      local source
+      if reader.is_local_domain(domain) or (socket and socket == own_socket()) then
+        local _, current = tab_source_status()
+        if not current and allow_spawn then
           acquire_tab_source(socket)
-          _, source = tab_source_status()
+          _, current = tab_source_status()
         end
-        if source then return source.realm_id, source.incarnation_id end
-        return nil
+        source = current
+      elseif socket then
+        local state = domain_source_by_socket[socket]
+        source = state and state.source or (allow_spawn and acquire_domain_source(socket) or nil)
       end
-      local state = domain_source_by_socket[socket]
-      local source = state and state.source or nil
-      if not source and allow_spawn then source = acquire_domain_source(socket) end
       if source then return source.realm_id, source.incarnation_id end
       return nil
     end
@@ -614,7 +594,7 @@ return function()
     --- from disk, never the cache, which can lag a flag another window's key
     --- press just wrote.
     local function user_review_present(read, dir)
-      local owner_key = protocol_api.sha256("user")
+      local owner_key = protocol_api.user_review_owner_key
       local record = read_expected_record(
         v2_pane_root(dir, read.address) .. "/reviews/" .. owner_key .. ".json",
         "review", { address = read.address }, true)

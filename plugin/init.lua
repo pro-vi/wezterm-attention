@@ -158,7 +158,7 @@ local path_max_bytes = 4096
 --- character, C0, DEL or C1.
 local function safe_root_text(path)
   return #path <= path_max_bytes and titles.well_formed_utf8(path) == path
-    and not path:find("[%z\1-\31\127]") and not path:find("\194[\128-\159]")
+    and not protocol_api.has_control_character(path)
 end
 
 --- Why a root the writer would refuse is refused, for the log, which must
@@ -272,14 +272,14 @@ end
 --- file written now would stay at the unsourced name every GUI shares.
 local held_tab_orders = {}
 
-local function publish_drawn_tab_order(dir, window_id, order)
+local function publish_drawn_tab_order(dir, window_id, order, dirty)
   local status, source = runtime.tab_source_status()
   if status == "pending" then
     held_tab_orders[window_id] = { dir = dir, order = order, drawn_at = protocol_api.now_ms() }
     return
   end
   held_tab_orders[window_id] = nil
-  overlays.publish_tab_order(dir, window_id, order, source)
+  overlays.publish_tab_order(dir, window_id, order, source, nil, dirty)
 end
 
 --- Ask who this GUI is, and publish what the bar drew meanwhile once there
@@ -398,13 +398,9 @@ local function usable_options(opts)
   usable.indicators = usable_entries("indicators", usable.indicators, {
     held = text, quiet = text,
     thinking_frames = { kind = "a non-empty list of strings", check = function(entry)
-      if type(entry) ~= "table" or #entry == 0 then return false end
-      local count = 0
-      for _, frame in pairs(entry) do
-        count = count + 1
-        if type(frame) ~= "string" then return false end
-      end
-      return count == #entry
+      if not protocol_api.is_array(entry) or #entry == 0 then return false end
+      for _, frame in ipairs(entry) do if type(frame) ~= "string" then return false end end
+      return true
     end },
     stop = text, notify = text, review = text, muted = text,
   })
@@ -421,9 +417,7 @@ local function usable_options(opts)
     local list = usable[name]
     local problem
     if list ~= nil then
-      local count = 0
-      for _ in pairs(list) do count = count + 1 end
-      if count ~= #list then
+      if not protocol_api.is_array(list) then
         problem = 'must be a list like { "' .. table.concat(type_list_defaults[name], '", "')
           .. '" }, with no other keys'
       else
@@ -598,7 +592,7 @@ function M.apply_to_config(config, opts)
       --
       -- Resolve what this tab shows, including an unfocused sibling marker
       -- on the active tab.
-      local marker_ids = format.tab_pane_ids(tab)
+      local marker_ids, published_ids = format.tab_pane_keys(tab)
       local visible = format.resolve_visible_attention(marker_ids)
       local show_index = not (cfg and cfg.show_tab_index_in_tab_bar == false)
 
@@ -629,8 +623,8 @@ function M.apply_to_config(config, opts)
       if visible.still_indicator ~= visible.indicator or warning or gauge then
         published = format.decorate_tab_title(tab, visible, base, show_index, visible.still_indicator)
       end
-      local order, window_id = format.drawn_tab_order(tab, tabs, published)
-      if order then publish_drawn_tab_order(dir, window_id, order) end
+      local order, window_id, dirty = format.drawn_tab_order(tab, tabs, published, published_ids)
+      if order then publish_drawn_tab_order(dir, window_id, order, dirty) end
 
       return rendered
     end)
@@ -643,17 +637,21 @@ function M.apply_to_config(config, opts)
   --- launch has claimed; nil, after saying why once, when the pane has not
   --- published who it is, so its tab cannot be found. Panes not in any tab
   --- (GUI overlays) stand for themselves.
+  local function resolve_for_key(pane, allow_unclaimed)
+    local read = reader.resolve_pane_read(pane)
+    if allow_unclaimed and read.kind == "unclaimed" and not read.address and not read.remote_domain then
+      local domain = reader.pane_method(pane, "get_domain_name")
+      if domain ~= nil and runtime.domain_mux_identity(domain, true) then
+        read = reader.resolve_pane_read(pane)
+      end
+    end
+    return read
+  end
+
   local function focused_tab_reads(win, pane, what)
     local allow_unclaimed = what == "review"
     local mux_win = win:mux_window()
-    local target_read = reader.resolve_pane_read(pane)
-    if allow_unclaimed and target_read.kind == "unclaimed"
-        and not target_read.address and not target_read.remote_domain then
-      local domain = reader.pane_method(pane, "get_domain_name")
-      if domain ~= nil and runtime.domain_mux_identity(domain, true) then
-        target_read = reader.resolve_pane_read(pane)
-      end
-    end
+    local target_read = resolve_for_key(pane, allow_unclaimed)
     -- Its records are on its own machine, and a key press waits for the
     -- command it runs, which there would be an ssh of seconds.
     if target_read.remote_domain then
@@ -680,13 +678,7 @@ function M.apply_to_config(config, opts)
     panes = panes or { pane }
     local reads = {}
     for _, observed_pane in ipairs(panes) do
-      local read = reader.resolve_pane_read(observed_pane)
-      if allow_unclaimed and read.kind == "unclaimed" and not read.address and not read.remote_domain then
-        local obs_domain = reader.pane_method(observed_pane, "get_domain_name")
-        if obs_domain ~= nil and runtime.domain_mux_identity(obs_domain, true) then
-          read = reader.resolve_pane_read(observed_pane)
-        end
-      end
+      local read = resolve_for_key(observed_pane, allow_unclaimed)
       runtime.observe_pane(win, observed_pane, read)
       if not read.remote_domain
           and (read.kind == "claimed" or (allow_unclaimed and read.kind == "unclaimed" and read.address ~= nil)) then

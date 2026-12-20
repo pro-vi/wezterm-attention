@@ -174,14 +174,11 @@ return function(context)
     state.settled = nil
     state.changes = state.changes + 1
     if state.changes >= 2 then
-      local provider_hint = {
-        claude = "Claude pane title is changing on every poll; give the tab a title of its own or disable Claude title updates",
-        codex = "Codex pane title is changing on every poll; give the tab a title of its own or disable Codex title updates",
-        pi = "Pi pane title is changing on every poll; give the tab a title of its own or disable Pi title updates",
-        agy = "Agy pane title is changing on every poll; give the tab a title of its own or disable Agy title updates",
-      }
+      local label = ({ claude = "Claude", codex = "Codex", pi = "Pi", agy = "Agy" })[provider]
       report_error_once("title-churn:" .. cache_key .. ":" .. scope,
-        provider_hint[provider] or "pane title is changing on every poll; give the tab a title of its own")
+        label
+          and (label .. " pane title is changing on every poll; give the tab a title of its own or disable " .. label .. " title updates")
+          or "pane title is changing on every poll; give the tab a title of its own")
     end
     return nil
   end

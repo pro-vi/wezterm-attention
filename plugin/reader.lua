@@ -8,7 +8,7 @@ return function(context)
   local parse_wire_json = protocol_api.parse_wire_json
   local address_cache_key = protocol_api.address_cache_key
   local same_address = protocol_api.same_address
-  local user_review_owner_key = protocol_api.sha256("user")
+  local user_review_owner_key = protocol_api.user_review_owner_key
   local diagnostic = protocol_api.diagnostic
   local invalid = protocol_api.invalid
   local diagnostics_have_unavailable_io = protocol_api.diagnostics_have_unavailable_io
@@ -22,6 +22,17 @@ return function(context)
   local age_exceeds_ms = protocol_api.age_exceeds_ms
   local list_contains = protocol_api.list_contains
   local deep_copy = protocol_api.deep_copy
+
+  local role_fields = {
+    request = "request_observation_ids", result = "result_observation_ids",
+    publication = "publication_observation_ids", selection = "selection_observation_ids",
+    denial = "denial_observation_ids",
+  }
+  local relation_kinds = {
+    result_observation_ids = "tool_result_observed",
+    selection_observation_ids = "elicitation_action_selected",
+    denial_observation_ids = "automatic_denial_observed",
+  }
 
   local function request_evidence(observations, provider)
     local groups, ordered = {}, {}
@@ -63,14 +74,13 @@ return function(context)
           end
           groups[key] = group; ordered[#ordered + 1] = group
         end
-        local names = { request = "request_observation_ids", result = "result_observation_ids", publication = "publication_observation_ids", selection = "selection_observation_ids", denial = "denial_observation_ids" }
-        local ids = group[names[role]]
+        local ids = group[role_fields[role]]
         ids[#ids + 1] = item.observation_id
       end
     end
     for _, group in ipairs(ordered) do
       if #group.request_observation_ids > 0 then
-        for field, kind in pairs({ result_observation_ids = "tool_result_observed", selection_observation_ids = "elicitation_action_selected", denial_observation_ids = "automatic_denial_observed" }) do
+        for field, kind in pairs(relation_kinds) do
           for _, id in ipairs(group[field]) do group.relations[#group.relations + 1] = { kind = kind, observation_id = id } end
         end
         table.sort(group.relations, function(a,b) return a.kind .. a.observation_id < b.kind .. b.observation_id end)
@@ -613,40 +623,37 @@ return function(context)
     local claim_path = pane_root .. "/claim.json"
 
     local poll_cache = opts and opts.poll_cache or nil
-    local realm, realm_diagnostic = read_poll_cached(
-      poll_cache, realm_path, "realm", { realm_id = address.realm_id }, true, previous_records.realm)
-    records.realm = realm
-    collect_diagnostic(diagnostics, realm_diagnostic)
-    local incarnation, incarnation_diagnostic = read_poll_cached(
-      poll_cache, incarnation_path, "incarnation", {
-        realm_id = address.realm_id, incarnation_id = address.incarnation_id,
-      }, true, previous_records.incarnation)
-    records.incarnation = incarnation
-    collect_diagnostic(diagnostics, incarnation_diagnostic)
-    local claim, claim_diagnostic = read_expected_record_cached(claim_path, "claim", {
+    local function read_rec(slot, path, kind, expected, required, prev, use_poll_cache)
+      local record, diag, status
+      if use_poll_cache then
+        record, diag = read_poll_cached(poll_cache, path, kind, expected, required, prev)
+      else
+        record, diag, status = read_expected_record_cached(path, kind, expected, required, prev)
+      end
+      records[slot] = record
+      collect_diagnostic(diagnostics, diag)
+      return record, diag, status
+    end
+
+    local realm = read_rec("realm", realm_path, "realm", { realm_id = address.realm_id },
+      true, previous_records.realm, true)
+    local incarnation = read_rec("incarnation", incarnation_path, "incarnation", {
+      realm_id = address.realm_id, incarnation_id = address.incarnation_id,
+    }, true, previous_records.incarnation, true)
+    local claim = read_rec("claim", claim_path, "claim", {
       address = address, launch_id = read.launch_id,
     }, true, previous_records.claim)
-    records.claim = claim
-    collect_diagnostic(diagnostics, claim_diagnostic)
     if not realm or not incarnation or not claim then
       return empty_view(read, diagnostics, records)
     end
 
     local launch_root = pane_root .. "/launches/" .. read.launch_id
-    local pointer_path = launch_root .. "/current-binding.json"
-    local pointer, pointer_diagnostic = read_expected_record_cached(
-      pointer_path, "current_binding", {
-      address = address, launch_id = read.launch_id,
-    }, false, previous_records.pointer)
-    records.pointer = pointer
-    collect_diagnostic(diagnostics, pointer_diagnostic)
+    local launch_identity = { address = address, launch_id = read.launch_id }
+    local pointer, pointer_diagnostic = read_rec("pointer", launch_root .. "/current-binding.json",
+      "current_binding", launch_identity, false, previous_records.pointer)
     if pointer_diagnostic and not pointer then return empty_view(read, diagnostics, records) end
 
-    local binding
-    local activity
-    local activity_clear
-    local binding_end, end_problem, end_status
-    local acknowledgement
+    local binding, activity_clear, binding_end, end_problem, end_status
     local activity_fence_valid = true
     local current_target = { kind = "launch" }
     local records_root = launch_root
@@ -658,42 +665,27 @@ return function(context)
         and previous_records.pointer.binding_id == pointer.binding_id then
       previous_binding_records = previous_records
     end
+    local binding_identity
     if pointer then
       current_target = { kind = "binding", binding_id = pointer.binding_id }
+      binding_identity = { address = address, launch_id = read.launch_id, binding_id = pointer.binding_id }
       records_root = binding_root(dir, address, read.launch_id, pointer.binding_id)
-      local binding_diagnostic
-      binding, binding_diagnostic = read_expected_record_cached(
-        records_root .. "/binding.json", "binding", {
-        address = address, launch_id = read.launch_id, binding_id = pointer.binding_id,
-      }, true, previous_binding_records.binding)
-      records.binding = binding
-      collect_diagnostic(diagnostics, binding_diagnostic)
+      binding = read_rec("binding", records_root .. "/binding.json", "binding",
+        binding_identity, true, previous_binding_records.binding)
       if not binding then return empty_view(read, diagnostics, records) end
 
-      binding_end, end_problem, end_status = read_expected_record_cached(
-        records_root .. "/end.json", "binding_end", {
-        address = address, launch_id = read.launch_id, binding_id = pointer.binding_id,
-      }, false, previous_binding_records.binding_end)
-      records.binding_end = binding_end
-      collect_diagnostic(diagnostics, end_problem)
+      binding_end, end_problem, end_status = read_rec("binding_end", records_root .. "/end.json",
+        "binding_end", binding_identity, false, previous_binding_records.binding_end)
       local activity_clear_diagnostic
-      activity_clear, activity_clear_diagnostic = read_expected_record_cached(
-        records_root .. "/activity-clear.json", "activity_clear", {
-          address = address, launch_id = read.launch_id, binding_id = pointer.binding_id,
-        }, false, previous_binding_records.activity_clear)
-      records.activity_clear = activity_clear
-      collect_diagnostic(diagnostics, activity_clear_diagnostic)
+      activity_clear, activity_clear_diagnostic = read_rec("activity_clear",
+        records_root .. "/activity-clear.json", "activity_clear",
+        binding_identity, false, previous_binding_records.activity_clear)
       if activity_clear_diagnostic and not activity_clear then activity_fence_valid = false end
     end
 
     local previous_selected_records = pointer and previous_binding_records or previous_records
-    local activity_diagnostic
-    activity, activity_diagnostic = read_expected_record_cached(
-      records_root .. "/activity.json", "activity", {
-        address = address, launch_id = read.launch_id,
-      }, false, previous_selected_records.activity)
-    records.activity = activity
-    collect_diagnostic(diagnostics, activity_diagnostic)
+    local activity = read_rec("activity", records_root .. "/activity.json", "activity",
+      launch_identity, false, previous_selected_records.activity)
     if activity and not same_target(activity.target, current_target) then
       collect_diagnostic(diagnostics, identity_diagnostic("activity", records_root .. "/activity.json"))
       activity = nil
@@ -706,13 +698,8 @@ return function(context)
       activity = nil
     end
 
-    local ack_diagnostic
-    acknowledgement, ack_diagnostic = read_expected_record_cached(
-      records_root .. "/ack.json", "acknowledgement", {
-        address = address, launch_id = read.launch_id,
-      }, false, previous_selected_records.acknowledgement)
-    records.acknowledgement = acknowledgement
-    collect_diagnostic(diagnostics, ack_diagnostic)
+    local acknowledgement = read_rec("acknowledgement", records_root .. "/ack.json",
+      "acknowledgement", launch_identity, false, previous_selected_records.acknowledgement)
 
     -- A stop the user has not seen stays under the later activity the writer
     -- kept it beneath. The pane shows it while that activity does not outrank
@@ -774,10 +761,8 @@ return function(context)
 
     -- The user's mute is a fact beside the pane's attention, not a change to
     -- it: the tab bar decides what a muted pane shows.
-    local mute, mute_diagnostic = read_expected_record_cached(
-      pane_root .. "/mute.json", "mute", { address = address }, false, previous_records.mute)
-    records.mute = mute
-    collect_diagnostic(diagnostics, mute_diagnostic)
+    local mute = read_rec("mute", pane_root .. "/mute.json", "mute",
+      { address = address }, false, previous_records.mute)
 
     -- Children are counted from the one set the writer keeps per binding, read
     -- and reused like every other record. A provider that runs no sub-agents
@@ -787,9 +772,8 @@ return function(context)
       local set, set_problem, set_status
       if list_contains(protocol.enums.subagent_providers, binding.provider) then
         set, set_problem, set_status = read_expected_record_cached(
-          records_root .. "/children.json", "child_presence_set", {
-            address = address, launch_id = read.launch_id, binding_id = pointer.binding_id,
-          }, false, previous_binding_records.children)
+          records_root .. "/children.json", "child_presence_set",
+          binding_identity, false, previous_binding_records.children)
       end
       records.children = set
       children = children_facet(set, set_status, set_problem, binding, binding_end, end_status, end_problem)

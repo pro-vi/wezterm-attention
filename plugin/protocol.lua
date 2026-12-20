@@ -48,38 +48,50 @@ return function(context)
     if not ok then return nil, value end
     -- Preserve raw container kinds, including empty [] versus {}, which some
     -- WezTerm JSON decoders otherwise collapse to the same Lua table.
-    local cursor = 1
-    local function whitespace() cursor = content:find("%S", cursor) or (#content + 1) end
-    local function quoted()
+    local cursor, len = 1, #content
+    local function skip_string(decode_key)
       local start = cursor
-      cursor = cursor + 1
-      while cursor <= #content do
-        local char = content:sub(cursor, cursor)
-        cursor = cursor + 1
-        if char == "\\" then cursor = cursor + 1 elseif char == '"' then break end
+      local pos = cursor + 1
+      local has_escape = false
+      while pos <= len do
+        local hit = content:find('["\\]', pos)
+        if not hit then error("unterminated string") end
+        if content:byte(hit) == 92 then
+          has_escape = true
+          pos = hit + 2
+        else
+          cursor = hit + 1
+          if not decode_key then return nil end
+          if not has_escape then return content:sub(start + 1, hit - 1) end
+          return wezterm.json_parse(content:sub(start, hit))
+        end
       end
-      return wezterm.json_parse(content:sub(start, cursor - 1))
+      error("unterminated string")
     end
     local walk
     walk = function(node)
-      whitespace()
-      local char = content:sub(cursor, cursor)
-      if char == '"' then quoted(); return end
-      if char ~= "{" and char ~= "[" then
-        cursor = content:find("[,}%]%s]", cursor) or (#content + 1)
+      cursor = content:find("%S", cursor) or (len + 1)
+      local byte = content:byte(cursor)
+      if byte == 34 then skip_string(false); return end
+      if byte ~= 123 and byte ~= 91 then
+        cursor = content:find("[,}%]%s]", cursor) or (len + 1)
         return
       end
-      if type(node) == "table" then container_kinds[node] = char end
-      cursor = cursor + 1
-      whitespace()
-      local index, closing = 1, char == "{" and "}" or "]"
-      while content:sub(cursor, cursor) ~= closing do
+      local is_obj = byte == 123
+      if type(node) == "table" then container_kinds[node] = is_obj and "{" or "[" end
+      cursor = content:find("%S", cursor + 1) or (len + 1)
+      local index, closing = 1, is_obj and 125 or 93
+      while content:byte(cursor) ~= closing do
         local key = index
-        if char == "{" then key = quoted(); whitespace(); cursor = cursor + 1 end
+        if is_obj then
+          key = skip_string(true)
+          cursor = (content:find(":", cursor, true) or len) + 1
+        end
         walk(type(node) == "table" and node[key] or nil)
-        whitespace()
-        if content:sub(cursor, cursor) ~= "," then break end
-        cursor = cursor + 1; index = index + 1; whitespace()
+        cursor = content:find("%S", cursor) or (len + 1)
+        if content:byte(cursor) ~= 44 then break end
+        cursor = content:find("%S", cursor + 1) or (len + 1)
+        index = index + 1
       end
       cursor = cursor + 1
     end
@@ -148,6 +160,29 @@ return function(context)
     protocol_load_error = "plugin root could not be derived"
   end
 
+  local function index_list(list)
+    local set = {}
+    for _, item in ipairs(list or {}) do set[item] = true end
+    return set
+  end
+
+  local enum_sets, lifecycle_enum_sets, lifecycle_source_sets, turn_end_source_sets = {}, {}, {}, {}
+  local function build_protocol_indexes(parsed)
+    for name, list in pairs(parsed.enums) do enum_sets[name] = index_list(list) end
+    for name, list in pairs(parsed.lifecycle_enums or {}) do lifecycle_enum_sets[name] = index_list(list) end
+    for provider, kinds in pairs(parsed.lifecycle_sources or {}) do
+      local map = {}
+      for kind, list in pairs(kinds) do map[kind] = index_list(list) end
+      lifecycle_source_sets[provider] = map
+    end
+    for provider, kinds in pairs(parsed.turn_end_sources or {}) do
+      local map = {}
+      for kind, list in pairs(kinds) do map[kind] = index_list(list) end
+      turn_end_source_sets[provider] = map
+    end
+  end
+  if protocol then build_protocol_indexes(protocol) end
+
   local function diagnostic(code, message, context)
     return {
       code = code,
@@ -172,12 +207,7 @@ return function(context)
     return type(value) == "string"
       and #value == 36
       and not value:find("[A-F]")
-      and value:match("^[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+$") ~= nil
-      and #value:match("^([0-9a-f]+)") == 8
-      and #value:match("^[0-9a-f]+%-([0-9a-f]+)") == 4
-      and #value:match("^[0-9a-f]+%-[0-9a-f]+%-([0-9a-f]+)") == 4
-      and #value:match("^[0-9a-f]+%-[0-9a-f]+%-[0-9a-f]+%-([0-9a-f]+)") == 4
-      and #value:match("([0-9a-f]+)$") == 12
+      and value:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
   end
 
   local function is_ns20(value)
@@ -244,21 +274,23 @@ return function(context)
     return u32(result)
   end
 
+  local SHA256_K = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+    0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  }
+
   local function sha256(message)
     if type(message) ~= "string" then return nil end
-    local constants = {
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
-      0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
-      0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-      0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
-      0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-      0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-      0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-      0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
-      0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    }
+    local constants = SHA256_K
     local hashes = {
       0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
       0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -312,30 +344,51 @@ return function(context)
     return table.concat(result)
   end
 
-  local function json_contains_null_literal(content)
-    local in_string, escaped = false, false
-    local index = 1
-    while index <= #content do
-      local char = content:sub(index, index)
-      if in_string then
-        if escaped then
-          escaped = false
-        elseif char == "\\" then
-          escaped = true
-        elseif char == '"' then
-          in_string = false
+  local user_review_owner_key = sha256("user")
+
+  --- Single jumping scan over raw JSON text. Rejects unquoted `null` literals
+  --- and, when `max_depth` is given, enforces container nesting depth and
+  --- canonical unsigned 64-bit integer tokens in the same pass.
+  local function scan_raw_json(content, max_depth)
+    local pos, len, depth = 1, #content, 0
+    local pattern = max_depth and '["n{}%[%]0-9%-]' or '["n]'
+    while pos <= len do
+      local hit = content:find(pattern, pos)
+      if not hit then break end
+      local byte = content:byte(hit)
+      if byte == 34 then -- '"'
+        local cur = hit + 1
+        while true do
+          local s = content:find('["\\]', cur)
+          if not s then return max_depth and "lifecycle" or nil end
+          if content:byte(s) == 92 then cur = s + 2 else pos = s + 1; break end
         end
-        index = index + 1
-      elseif char == '"' then
-        in_string = true
-        index = index + 1
-      elseif content:sub(index, index + 3) == "null" then
-        return true
-      else
-        index = index + 1
+      elseif byte == 110 then -- 'n'
+        if content:sub(hit, hit + 3) == "null" then return "null" end
+        pos = hit + 1
+      elseif byte == 123 or byte == 91 then -- '{' or '['
+        depth = depth + 1
+        if depth > max_depth then return "lifecycle" end
+        pos = hit + 1
+      elseif byte == 125 or byte == 93 then -- '}' or ']'
+        depth = depth - 1
+        if depth < 0 then return "lifecycle" end
+        pos = hit + 1
+      else -- number token (digit or '-')
+        local finish = content:find("[^0-9eE+%.%-]", hit) or (len + 1)
+        local token = content:sub(hit, finish - 1)
+        if not is_canonical_decimal(token, 20) or (#token == 20 and token > "18446744073709551615") then
+          return "lifecycle"
+        end
+        pos = finish
       end
     end
-    return false
+    if max_depth and depth ~= 0 then return "lifecycle" end
+    return nil
+  end
+
+  local function json_contains_null_literal(content)
+    return scan_raw_json(content, nil) == "null"
   end
 
   local function list_contains(values, wanted)
@@ -417,127 +470,121 @@ return function(context)
     return not check.note or (check.stage == "completed" and check.exit_code == 0)
   end
 
-  local function validate_field(field_type, value, expected_kind)
-    local limits = protocol.limits
-    if field_type == "hold_note" then
-      return validate_shape(value, protocol.lifecycle_shapes.hold_note) ~= nil
-        and ((value.hold == true and value.quiet == nil) or (value.quiet == true and value.hold == nil))
-        and value.answer:match("^[a-z][a-z0-9_]*$") ~= nil
-    elseif field_type == "hold_notes" then
-      if type(value) ~= "table" or is_array(value) or next(value) == nil then return false end
-      for name, note in pairs(value) do
+  local shape_fields = {
+    child_parent_clear = "child_parent_clear",
+    child_lifetime_end = "child_lifetime_end",
+    prompt_reference = "prompt_reference",
+    unseen_stop = "unseen_stop",
+    lifecycle_pools = "pools",
+    observation_pool = "pool",
+    native_correlation = "correlation",
+  }
+  local enum_fields = {
+    provider = "providers",
+    subagent_provider = "subagent_providers",
+    subagent_status = "subagent_statuses",
+    activity_type = "activity_types",
+    end_reason = "end_reasons",
+    child_presence_event = "child_presence_events",
+    child_presence_status = "child_presence_statuses",
+  }
+  local function all_shape_items(value, shape_name, max_count, mark_array)
+    if not is_array(value) or (max_count and #value > max_count) then return false end
+    if mark_array then container_kinds[value] = "[" end
+    local spec = protocol.lifecycle_shapes[shape_name]
+    for _, item in ipairs(value) do
+      if not validate_shape(item, spec) then return false end
+    end
+    return true
+  end
+
+  local field_validators
+  field_validators = {
+    hold_note = function(v)
+      return validate_shape(v, protocol.lifecycle_shapes.hold_note) ~= nil
+        and ((v.hold == true and v.quiet == nil) or (v.quiet == true and v.hold == nil))
+        and v.answer:match("^[a-z][a-z0-9_]*$") ~= nil
+    end,
+    hold_notes = function(v, limits)
+      if type(v) ~= "table" or is_array(v) or next(v) == nil then return false end
+      for name, note in pairs(v) do
         if not is_safe_text(name, limits.safe_label_max_bytes) or not name:match("^[a-z][a-z0-9_%-]*$")
-          or not validate_field("hold_note", note) then return false end
+          or not field_validators.hold_note(note, limits) then return false end
       end
       return true
-    elseif field_type == "hold_check_array" then
-      if not is_array(value) then return false end
-      container_kinds[value] = "["
-      for _, check in ipairs(value) do if not valid_check(check) then return false end end
+    end,
+    hold_check_array = function(v)
+      if not is_array(v) then return false end
+      container_kinds[v] = "["
+      for _, check in ipairs(v) do if not valid_check(check) then return false end end
       return true
-    elseif field_type == "turn_end" then
-      if not validate_shape(value, protocol.lifecycle_shapes.turn_end) then return false end
+    end,
+    turn_end = function(v)
+      if not validate_shape(v, protocol.lifecycle_shapes.turn_end) then return false end
       local names, held = {}, false
-      for _, check in ipairs(value.hold_checks) do
+      for _, check in ipairs(v.hold_checks) do
         if names[check.name] then return false end
         names[check.name], held = true, held or (check.note ~= nil and check.note.hold == true)
       end
-      if value.status == "unconfirmed" then return value.held == nil end
-      return value.held == (value.status == "recorded" and held)
-    elseif field_type == "unsigned_integer" then
-      return is_integer(value) and value >= 0 and value <= 18446744073709551615
-    elseif field_type == "exit_code" then
-      return is_integer(value) and value >= -2147483648 and value <= 2147483647
-    elseif field_type == "child_presence_entries" then
-      if not is_array(value) then return false end
-      for _, item in ipairs(value) do
-        if not validate_shape(item, protocol.lifecycle_shapes.child_presence_entry) then return false end
-      end
-      return true
-    elseif field_type == "child_parent_clear" or field_type == "child_lifetime_end"
-      or field_type == "prompt_reference" or field_type == "unseen_stop" then
-      return validate_shape(value, protocol.lifecycle_shapes[field_type]) ~= nil
-    elseif field_type == "prompt_answers" then
-      if not is_array(value) or #value > limits.lifecycle_pool_max_count then return false end
-      container_kinds[value] = "["
-      for _, item in ipairs(value) do
-        if not validate_shape(item, protocol.lifecycle_shapes.prompt_answer) then return false end
-      end
-      return true
-    elseif field_type == "child_agent_ids" then
-      if not is_array(value) then return false end
-      for _, item in ipairs(value) do
+      if v.status == "unconfirmed" then return v.held == nil end
+      return v.held == (v.status == "recorded" and held)
+    end,
+    unsigned_integer = function(v) return is_integer(v) and v >= 0 and v <= 18446744073709551615 end,
+    exit_code = function(v) return is_integer(v) and v >= -2147483648 and v <= 2147483647 end,
+    child_presence_entries = function(v) return all_shape_items(v, "child_presence_entry") end,
+    prompt_answers = function(v, limits)
+      return all_shape_items(v, "prompt_answer", limits.lifecycle_pool_max_count, true)
+    end,
+    child_agent_ids = function(v, limits)
+      if not is_array(v) then return false end
+      for _, item in ipairs(v) do
         if not is_safe_text(item, limits.safe_label_max_bytes) then return false end
       end
       return true
-    elseif field_type == "child_presence_event" then
-      return list_contains(protocol.enums.child_presence_events, value)
-    elseif field_type == "child_presence_status" then
-      return list_contains(protocol.enums.child_presence_statuses, value)
-    elseif field_type == "lifecycle_pools" or field_type == "observation_pool" or field_type == "native_correlation" then
-      local name = field_type == "lifecycle_pools" and "pools" or (field_type == "observation_pool" and "pool" or "correlation")
-      return validate_shape(value, protocol.lifecycle_shapes[name]) ~= nil
-    elseif field_type == "lifecycle_actor" then
-      return type(value) == "table" and (value.kind == "lead" or value.kind == "child")
-        and validate_shape(value, protocol.lifecycle_shapes[value.kind], value.kind) ~= nil
-    elseif field_type == "observation_array" then
-      if not is_array(value) or #value > limits.lifecycle_pool_max_count then return false end
-      container_kinds[value] = "["
-      for _, item in ipairs(value) do
+    end,
+    lifecycle_actor = function(v)
+      return type(v) == "table" and (v.kind == "lead" or v.kind == "child")
+        and validate_shape(v, protocol.lifecycle_shapes[v.kind], v.kind) ~= nil
+    end,
+    observation_array = function(v, limits)
+      if not is_array(v) or #v > limits.lifecycle_pool_max_count then return false end
+      container_kinds[v] = "["
+      for _, item in ipairs(v) do
         local spec = type(item) == "table" and protocol.lifecycle_variants[item.kind]
         if not spec or not validate_shape(item, spec, item.kind) then return false end
       end
       return true
-    elseif protocol.lifecycle_enums and protocol.lifecycle_enums[field_type] then
-      return list_contains(protocol.lifecycle_enums[field_type], value)
-    end
-    if field_type == "record_kind" then
-      return value == expected_kind
-    elseif field_type == "record_schema" then
-      return value == protocol.record_schema
-    elseif field_type == "wire_version" then
-      return value == protocol.wire_version
-    elseif field_type == "decimal_ns20" or field_type == "monotonic_ns20"
-        or field_type == "unix_ns20" then
-      return is_ns20(value)
-    elseif field_type == "hex64" then
-      return is_hex64(value)
-    elseif field_type == "uuid" then
-      return is_uuid(value)
-    elseif field_type == "canonical_decimal" then
-      return is_canonical_decimal(value, limits.canonical_decimal_max_digits)
-    elseif field_type == "pane_address" then
-      return validate_pane_address(value) ~= nil
-    elseif field_type == "activity_target" then
-      return validate_activity_target(value) ~= nil
-    elseif field_type == "absolute_path" then
-      return is_safe_text(value, limits.path_max_bytes) and value:sub(1, 1) == "/"
-    elseif field_type == "safe_label" then
-      return is_safe_text(value, limits.safe_label_max_bytes)
-    elseif field_type == "model" then
-      return is_safe_text(value, limits.model_max_bytes)
-    elseif field_type == "writer_version" then
-      return is_safe_text(value, limits.writer_version_max_bytes)
-    elseif field_type == "boolean" then
-      return type(value) == "boolean"
-    elseif field_type == "nonnegative_integer" then
-      return is_integer(value) and value >= 0 and value <= limits.frame_max
-    elseif field_type == "positive_integer" then
-      return is_integer(value) and value > 0 and value <= limits.ttl_ms_max
-    elseif field_type == "subagent_ttl_ms" then
-      return value == limits.subagent_ttl_ms
-    elseif field_type == "provider" then
-      return list_contains(protocol.enums.providers, value)
-    elseif field_type == "subagent_provider" then
-      return list_contains(protocol.enums.subagent_providers, value)
-    elseif field_type == "subagent_status" then
-      return list_contains(protocol.enums.subagent_statuses, value)
-    elseif field_type == "activity_type" then
-      return list_contains(protocol.enums.activity_types, value)
-    elseif field_type == "end_reason" then
-      return list_contains(protocol.enums.end_reasons, value)
-    end
-    return false
+    end,
+    record_kind = function(v, _, expected_kind) return v == expected_kind end,
+    record_schema = function(v) return v == protocol.record_schema end,
+    wire_version = function(v) return v == protocol.wire_version end,
+    decimal_ns20 = is_ns20,
+    monotonic_ns20 = is_ns20,
+    unix_ns20 = is_ns20,
+    hex64 = is_hex64,
+    uuid = is_uuid,
+    canonical_decimal = function(v, limits) return is_canonical_decimal(v, limits.canonical_decimal_max_digits) end,
+    pane_address = function(v) return validate_pane_address(v) ~= nil end,
+    activity_target = function(v) return validate_activity_target(v) ~= nil end,
+    absolute_path = function(v, limits) return is_safe_text(v, limits.path_max_bytes) and v:sub(1, 1) == "/" end,
+    safe_label = function(v, limits) return is_safe_text(v, limits.safe_label_max_bytes) end,
+    model = function(v, limits) return is_safe_text(v, limits.model_max_bytes) end,
+    writer_version = function(v, limits) return is_safe_text(v, limits.writer_version_max_bytes) end,
+    boolean = function(v) return type(v) == "boolean" end,
+    nonnegative_integer = function(v, limits) return is_integer(v) and v >= 0 and v <= limits.frame_max end,
+    positive_integer = function(v, limits) return is_integer(v) and v > 0 and v <= limits.ttl_ms_max end,
+    subagent_ttl_ms = function(v, limits) return v == limits.subagent_ttl_ms end,
+  }
+
+  local function validate_field(field_type, value, expected_kind)
+    local shape_name = shape_fields[field_type]
+    if shape_name then return validate_shape(value, protocol.lifecycle_shapes[shape_name]) ~= nil end
+    local enum_name = enum_fields[field_type]
+    if enum_name then return enum_sets[enum_name] and enum_sets[enum_name][value] == true or false end
+    local lifecycle_enum = lifecycle_enum_sets[field_type]
+    if lifecycle_enum then return lifecycle_enum[value] == true end
+    local fn = field_validators[field_type]
+    return fn ~= nil and fn(value, protocol.limits, expected_kind) or false
   end
 
   validate_shape = function(value, spec, expected_kind)
@@ -620,18 +667,22 @@ return function(context)
 
   local function validate_lifecycle(value)
     local limits, keys, ids = protocol.limits, {}, {}
+    local provider_sources = lifecycle_source_sets[value.provider]
+    local provider_ends = turn_end_source_sets[value.provider]
+    local pools_bytes = 0
     for name, pool in pairs(value.pools) do
-      if #pool.observations > limits.lifecycle_pool_max_count or compact_size(pool) > limits.lifecycle_pool_max_bytes then return false end
-      local prior
+      local count = #pool.observations
+      if count > limits.lifecycle_pool_max_count then return false end
+      local items_bytes, prior = 0, nil
       for _, item in ipairs(pool.observations) do
-        local native = {}
-        for key, field in pairs(item) do if key ~= "turn_end" then native[key] = field end end
-        if compact_size(native) > limits.lifecycle_native_observation_max_bytes then return false end
+        local item_bytes = compact_size(item)
+        local native_bytes = item.turn_end and (item_bytes - 12 - compact_size(item.turn_end)) or item_bytes
+        if native_bytes > limits.lifecycle_native_observation_max_bytes
+          or item_bytes > limits.lifecycle_observation_max_bytes then return false end
         if item.turn_end then
-          local sources = protocol.turn_end_sources[value.provider]
-          sources = sources and sources[item.kind]
-          if item.actor.kind ~= "lead" or not list_contains(sources, item.source_event)
-            or compact_size(item) - compact_size(native) > limits.lifecycle_envelope_max_bytes then return false end
+          local ends = provider_ends and provider_ends[item.kind]
+          if item.actor.kind ~= "lead" or not (ends and ends[item.source_event])
+            or item_bytes - native_bytes > limits.lifecycle_envelope_max_bytes then return false end
           for _, check in ipairs(item.turn_end.hold_checks) do
             if check.note and (item.source_event ~= "Stop"
               or item.kind ~= "response_finished"
@@ -639,14 +690,14 @@ return function(context)
               or (check.note.quiet and not quiet_providers[value.provider])) then return false end
           end
         end
-        local allowed_sources = protocol.lifecycle_sources[value.provider] and protocol.lifecycle_sources[value.provider][item.kind]
-        if not list_contains(allowed_sources, item.source_event) then return false end
+        local allowed = provider_sources and provider_sources[item.kind]
+        if not (allowed and allowed[item.source_event]) then return false end
         if item.correlation and item.correlation.mcp_server_name and item.kind ~= "elicitation_requested" and item.kind ~= "elicitation_action_selected" then return false end
         local key, order = observation_key(item), item.observed_mono_ns .. item.observation_id
         if keys[key] or ids[item.observation_id] or (prior and prior > order) or observation_pool(item) ~= name
-          or compact_size(item) > limits.lifecycle_observation_max_bytes
           or (pool.retention_floor_mono_ns and item.observed_mono_ns <= pool.retention_floor_mono_ns) then return false end
         keys[key], ids[item.observation_id], prior = true, true, order
+        items_bytes = items_bytes + item_bytes
         if item.correlation and item.correlation.elicitation_id and not item.correlation.mcp_server_name then return false end
         -- The children's snapshot holds only children's observations.
         -- lifecycle.json may hold both, from before children had their own
@@ -662,9 +713,20 @@ return function(context)
           end
         end
       end
+      local pool_bytes = 19 + items_bytes + math.max(0, count - 1)
+        + (pool.retention_floor_mono_ns and (27 + compact_size(pool.retention_floor_mono_ns)) or 0)
+      if pool_bytes > limits.lifecycle_pool_max_bytes then return false end
+      pools_bytes = pools_bytes + pool_bytes
     end
-    local bytes = compact_size(value) + 1
-    return bytes <= limits.lifecycle_max_json_bytes and bytes - compact_size(value.pools.requests) - compact_size(value.pools.general) <= limits.lifecycle_envelope_max_bytes
+    local envelope = 3 -- `{` + `}` + trailing `\n`
+    local top_count = 0
+    for key, field in pairs(value) do
+      top_count = top_count + 1
+      envelope = envelope + compact_size(key) + 1 + (key == "pools" and 24 or compact_size(field))
+    end
+    envelope = envelope + math.max(0, top_count - 1)
+    local bytes = envelope + pools_bytes
+    return bytes <= limits.lifecycle_max_json_bytes and envelope <= limits.lifecycle_envelope_max_bytes
   end
 
   local function parse_wire_value(value)
@@ -817,30 +879,6 @@ return function(context)
     return parsed
   end
 
-  local function lifecycle_raw_valid(content)
-    if #content > protocol.limits.lifecycle_max_json_bytes then return false end
-    local quoted, escaped, depth, index = false, false, 0, 1
-    while index <= #content do
-      local char = content:sub(index, index)
-      if quoted then
-        if escaped then escaped = false elseif char:byte() == 92 then escaped = true elseif char == '"' then quoted = false end
-      elseif char == '"' then quoted = true
-      elseif char == "{" or char == "[" then
-        depth = depth + 1
-        if depth > protocol.limits.lifecycle_max_depth then return false end
-      elseif char == "}" or char == "]" then depth = depth - 1
-      elseif char:match("[%d%-]") then
-        local finish = content:find("[^0-9eE+%.%-]", index) or (#content + 1)
-        local token = content:sub(index, finish - 1)
-        -- The only numeric wire fields here are unsigned integer schema values.
-        if not is_canonical_decimal(token, 20) or (#token == 20 and token > "18446744073709551615") then return false end
-        index = finish - 1
-      end
-      index = index + 1
-    end
-    return depth == 0 and not quoted
-  end
-
   local function parse_v2_record_json(content, expected_kind)
     if type(content) ~= "string" or content == "" then
       return nil, invalid("record JSON is empty")
@@ -848,18 +886,25 @@ return function(context)
     if protocol and #content > protocol.limits.max_json_bytes then
       return nil, invalid("record exceeds the JSON size limit")
     end
-    if json_contains_null_literal(content) then
-      return nil, invalid("record contains unsupported null")
+    local lifecycle_expected = is_lifecycle_snapshot_kind(expected_kind)
+    if lifecycle_expected and protocol and #content > protocol.limits.lifecycle_max_json_bytes then
+      return nil, invalid("lifecycle JSON exceeds its bounds or contains a noncanonical integer")
     end
-    if is_lifecycle_snapshot_kind(expected_kind) and not lifecycle_raw_valid(content) then
+    local raw_problem = scan_raw_json(content, lifecycle_expected and protocol and protocol.limits.lifecycle_max_depth or nil)
+    if raw_problem == "null" then
+      return nil, invalid("record contains unsupported null")
+    elseif raw_problem == "lifecycle" then
       return nil, invalid("lifecycle JSON exceeds its bounds or contains a noncanonical integer")
     end
     local value, parse_err = decode_json(content)
     if value == nil then
       return nil, invalid("record is not valid JSON", { detail = tostring(parse_err) })
     end
-    if type(value) == "table" and is_lifecycle_snapshot_kind(value.kind) and not is_lifecycle_snapshot_kind(expected_kind) and not lifecycle_raw_valid(content) then
-      return nil, invalid("lifecycle JSON exceeds its bounds or contains a noncanonical integer")
+    if type(value) == "table" and is_lifecycle_snapshot_kind(value.kind) and not lifecycle_expected then
+      if protocol and (#content > protocol.limits.lifecycle_max_json_bytes
+        or scan_raw_json(content, protocol.limits.lifecycle_max_depth) ~= nil) then
+        return nil, invalid("lifecycle JSON exceeds its bounds or contains a noncanonical integer")
+      end
     end
     return parse_v2_record(value, expected_kind)
   end
@@ -1168,6 +1213,9 @@ return function(context)
 
   return {
     classify_lifecycle_tool = classify_lifecycle_tool,
+    has_control_character = has_control_character,
+    is_array = is_array,
+    user_review_owner_key = user_review_owner_key,
     is_hex64 = is_hex64,
     is_safe_text = is_safe_text,
     same_address = same_address,
