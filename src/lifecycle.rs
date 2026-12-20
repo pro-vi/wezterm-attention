@@ -30,13 +30,14 @@ use crate::protocol::{
 };
 use crate::providers::{ProviderAction, ProviderEvent};
 use crate::records::{
-    BindingState, CommitPlan, FileRecords, LOCK_TIMEOUT, PLUGIN_LOCK_TIMEOUT, PreparedRecordWrite,
-    RecordIdentity, RecordRead, Replacement, atomic_replace, claim_lock, collect_binding_files,
-    commit, commit_waiting, ends_binding, launch_lock, pane_dir, read_claim, read_record,
-    read_record_at, read_record_typed, read_record_typed_at, removal_confined, remove_file_durable,
-    review_lock, reviews_dir, session_binding_files, session_entry, session_entry_path,
-    session_index_marker, session_index_path, session_registration_lock, state_root,
-    turn_follower_lock, with_lock, within_read_bound,
+    BindingState, CommitPlan, FileRecords, LOCK_TIMEOUT, LifecycleRead, PLUGIN_LOCK_TIMEOUT,
+    PreparedRecordWrite, RecordIdentity, RecordRead, Replacement, atomic_replace, claim_lock,
+    collect_binding_files, commit, commit_waiting, ends_binding, launch_lock, pane_dir, read_claim,
+    read_lifecycle_record_typed, read_record, read_record_at, read_record_typed,
+    read_record_typed_at, removal_confined, remove_file_durable, review_lock, reviews_dir,
+    session_binding_files, session_entry, session_entry_path, session_index_marker,
+    session_index_path, session_registration_lock, state_root, turn_follower_lock, with_lock,
+    within_read_bound,
 };
 use crate::turn_follower::{
     AgyTurn, ClaudeTurn, CodexTurn, FOLLOWER_SOURCES, FollowRequest, FollowedTurn,
@@ -1664,7 +1665,7 @@ fn append_observation(
         let (snapshot, snapshot_was_lost) = if let Some(prior) = prior {
             (prior, false)
         } else {
-            let found = read_or_move_aside(&path, kind, &identity, Some(provider))?;
+            let found = read_or_move_aside_lifecycle(&path, kind, &identity, provider)?;
             let mut pools = ObservationPools::default();
             if let Replacing::MovedAside = found {
                 moved_aside = Some(kind);
@@ -1681,8 +1682,7 @@ fn append_observation(
             }
             let snapshot_was_lost = matches!(found, Replacing::Missing | Replacing::MovedAside);
             let snapshot = match found {
-                Replacing::Present(value) => serde_json::from_value::<LifecycleSnapshot>(value)
-                    .map_err(|_| AttentionError::invalid_record("lifecycle snapshot is invalid"))?,
+                Replacing::Present(snapshot) => snapshot,
                 Replacing::Missing | Replacing::MovedAside => LifecycleSnapshot {
                     kind: kind.to_owned(),
                     schema: manifest()?.record_schema,
@@ -1808,13 +1808,9 @@ fn append_observation(
             }
             return Ok(None);
         };
-        // Preparing the write checks shape and semantics together. On failure,
-        // report semantic errors before guard recovery and wire errors after it.
-        let value = serde_json::to_value(&snapshot).map_err(AttentionError::record_json)?;
-        let prepared = PreparedRecordWrite::new(path, &value);
-        if prepared.is_err() {
-            snapshot.validate_semantics()?;
-        }
+        // Check semantics before guard recovery and wire/shape after it.
+        snapshot.validate_semantics()?;
+        let prepared = PreparedRecordWrite::new_lifecycle_validated(path, &snapshot);
         let fresh_current_turn_end = ends_turn
             && pending_end
                 .as_ref()
@@ -1992,12 +1988,46 @@ pub(crate) fn counted_child_ids(
 }
 
 /// A record of the binding's that a hook is about to replace, as it found it.
-enum Replacing {
-    Present(Value),
+enum Replacing<T = Value> {
+    Present(T),
     Missing,
     /// The record was invalid and is now under a write-leftover name, so the
     /// hook starts a new one.
     MovedAside,
+}
+
+fn move_aside_path(path: &Path, kind: &str) -> Result<()> {
+    // A rename moves the file as it stands, a symlink included, without reading it.
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("record");
+    let aside = path.with_file_name(format!(".{name}.invalid.{}", Uuid::new_v4()));
+    std::fs::rename(path, aside).map_err(|_| {
+        AttentionError::probe_unavailable(format!(
+            "invalid {} could not be moved aside",
+            kind.replace('_', " ")
+        ))
+    })
+}
+
+fn read_or_move_aside_lifecycle(
+    path: &Path,
+    kind: &str,
+    identity: &RecordIdentity,
+    provider: Provider,
+) -> Result<Replacing<LifecycleSnapshot>> {
+    match read_lifecycle_record_typed(path, kind, identity) {
+        LifecycleRead::Present(snapshot) if snapshot.provider == provider => {
+            Ok(Replacing::Present(*snapshot))
+        }
+        LifecycleRead::Missing => Ok(Replacing::Missing),
+        LifecycleRead::Present(_) | LifecycleRead::Invalid(_) => {
+            move_aside_path(path, kind)?;
+            Ok(Replacing::MovedAside)
+        }
+        LifecycleRead::Unavailable(error) | LifecycleRead::Unsupported(error) => Err(error),
+    }
 }
 
 /// Reads the record of `kind` at `path` that a hook is about to replace. A
@@ -2021,19 +2051,7 @@ fn read_or_move_aside(
         }
         RecordRead::Missing => Ok(Replacing::Missing),
         RecordRead::Present(_) | RecordRead::Invalid(_) => {
-            // A rename moves the file as it stands, a symlink included,
-            // without reading it.
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("record");
-            let aside = path.with_file_name(format!(".{name}.invalid.{}", Uuid::new_v4()));
-            std::fs::rename(path, aside).map_err(|_| {
-                AttentionError::probe_unavailable(format!(
-                    "invalid {} could not be moved aside",
-                    kind.replace('_', " ")
-                ))
-            })?;
+            move_aside_path(path, kind)?;
             Ok(Replacing::MovedAside)
         }
         RecordRead::Unavailable(error) | RecordRead::Unsupported(error) => Err(error),
@@ -4254,10 +4272,8 @@ fn follower_refusal(
 /// Missing history is distinct from an unreadable snapshot. A follower
 /// refuses a failed read, while a hook may quarantine an invalid record.
 fn read_snapshot(root: &Path, identity: &RecordIdentity) -> Result<Option<LifecycleSnapshot>> {
-    read_record_at(root, "lifecycle_snapshot", identity)?
-        .map(serde_json::from_value::<LifecycleSnapshot>)
-        .transpose()
-        .map_err(|_| AttentionError::invalid_record("lifecycle snapshot is invalid"))
+    let path = identity.path(root, "lifecycle_snapshot")?;
+    read_lifecycle_record_typed(&path, "lifecycle_snapshot", identity).into_result()
 }
 
 /// Record the end of a Codex lead turn that ended on a model error, from

@@ -2,10 +2,7 @@
 //! `thinking` activity, is applied. Input and raw output remain transient; only
 //! validated notes and execution facts escape.
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{ErrorKind, Read};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -489,21 +486,10 @@ fn run_from(
         .collect()
 }
 
-fn terminate(child: &mut Child) {
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: this invocation created the process group; killpg takes no pointers.
-        unsafe {
-            libc::killpg(group, libc::SIGKILL);
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 fn dispatch(
     registration: &Registration,
     id: &str,
-    mut bytes: &[u8],
+    bytes: &[u8],
     deadline: Instant,
 ) -> HoldCheckOutcome {
     let began = Instant::now();
@@ -512,121 +498,53 @@ fn dispatch(
         check_id: Some(id.into()),
         ..initial(registration)
     };
-    (|| {
-        let Some(mut command) = hook_process::command(&registration.executable, Stdio::piped())
-        else {
-            return;
-        };
-        command.process_group(0);
-        let Ok(mut child) = command.spawn() else {
-            return;
-        };
-        let Some(mut output) = child.stdout.take() else {
-            result.stage = Stage::StdoutFailed;
-            terminate(&mut child);
-            return;
-        };
-        let Some(stdin) = child.stdin.take() else {
-            result.stage = Stage::StdinFailed;
-            terminate(&mut child);
-            return;
-        };
-        if !hook_process::nonblocking(&stdin) || !hook_process::nonblocking(&output) {
-            result.stage = Stage::Failed;
-            terminate(&mut child);
-            return;
-        }
-        let Ok(m) = manifest() else {
-            result.stage = Stage::Failed;
-            terminate(&mut child);
-            return;
-        };
+    if let Some(command) = hook_process::direct_command(&registration.executable)
+        && let Ok(m) = manifest()
+    {
         // Spaced JSON and a terminal newline fit. This limits transport
         // bytes, not the whitespace accepted between JSON tokens.
         let maximum =
             m.limits.safe_label_max_bytes + b"{\"quiet\": true, \"answer\": \"\"}\n".len();
-        let mut input = Some(stdin);
-        let mut captured = Vec::new();
-        let mut eof = false;
-        let mut exit = None;
-        loop {
-            if Instant::now() >= deadline {
-                result.stage = Stage::TimedOut;
-                terminate(&mut child);
-                return;
-            }
-            let Ok(mut progress) = hook_process::write_input(&mut input, &mut bytes) else {
-                result.stage = Stage::StdinFailed;
-                terminate(&mut child);
-                return;
-            };
-            if !eof {
-                let mut buffer = [0_u8; 512];
-                match output.read(&mut buffer) {
-                    Ok(0) => eof = true,
-                    Ok(count) => {
-                        progress = true;
-                        captured.extend_from_slice(&buffer[..count]);
-                        if captured.len() > maximum {
-                            result.stage = Stage::OutputTooLarge;
-                            terminate(&mut child);
-                            return;
-                        }
-                    }
-                    Err(e)
-                        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-                    Err(_) => {
-                        result.stage = Stage::StdoutFailed;
-                        terminate(&mut child);
-                        return;
-                    }
-                }
-            }
-            if exit.is_none() {
-                match child.try_wait() {
-                    Ok(status) => exit = status,
-                    Err(_) => {
-                        result.stage = Stage::Failed;
-                        terminate(&mut child);
-                        return;
-                    }
-                }
-            }
-            if let Some(status) = exit {
+        match hook_process::run_child(hook_process::ChildSpec {
+            command,
+            process_group: true,
+            input: Some(bytes),
+            stdout_limit: Some(maximum),
+            deadline,
+        }) {
+            hook_process::ChildStop::NotStarted => {}
+            hook_process::ChildStop::TimedOut { .. } => result.stage = Stage::TimedOut,
+            hook_process::ChildStop::StdinFailed { .. } => result.stage = Stage::StdinFailed,
+            hook_process::ChildStop::StdoutFailed { .. } => result.stage = Stage::StdoutFailed,
+            hook_process::ChildStop::OutputTooLarge { .. } => result.stage = Stage::OutputTooLarge,
+            hook_process::ChildStop::Failed { .. } => result.stage = Stage::Failed,
+            hook_process::ChildStop::Exited {
+                status,
+                stdout,
+                stdin_incomplete,
+            } => {
                 result.exit_code = status.code();
                 if !status.success() {
                     result.stage = Stage::Failed;
-                    terminate(&mut child);
-                    return;
-                }
-                if input.is_some() {
+                } else if stdin_incomplete {
                     result.stage = Stage::StdinFailed;
-                    terminate(&mut child);
-                    return;
-                }
-                if eof {
-                    if captured.iter().all(u8::is_ascii_whitespace) {
-                        result.stage = Stage::Completed;
-                    } else {
-                        match serde_json::from_slice::<TurnEndNote>(&captured) {
-                            Ok(note)
-                                if note.valid()
-                                    && note.holds() == (registration.purpose == Purpose::Hold) =>
-                            {
-                                result.stage = Stage::Completed;
-                                result.note = Some(note);
-                            }
-                            _ => result.stage = Stage::InvalidOutput,
+                } else if stdout.iter().all(u8::is_ascii_whitespace) {
+                    result.stage = Stage::Completed;
+                } else {
+                    match serde_json::from_slice::<TurnEndNote>(&stdout) {
+                        Ok(note)
+                            if note.valid()
+                                && note.holds() == (registration.purpose == Purpose::Hold) =>
+                        {
+                            result.stage = Stage::Completed;
+                            result.note = Some(note);
                         }
+                        _ => result.stage = Stage::InvalidOutput,
                     }
-                    return;
                 }
-            }
-            if !progress {
-                std::thread::sleep(Duration::from_millis(2));
             }
         }
-    })();
+    }
     result.elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
     result
 }
@@ -636,7 +554,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     /// The chain budget for tests whose checks outlast it on purpose. It is
     /// shorter than `DEFAULT_BUDGET`, so those tests do not wait out the

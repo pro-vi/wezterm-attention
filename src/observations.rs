@@ -987,19 +987,29 @@ impl LifecycleObservation {
             })
     }
 
-    fn within_bounds(&self) -> Result<bool> {
-        let limits = &manifest()?.limits;
+    fn observation_sizes(&self) -> Result<(usize, usize)> {
         let size = compact_size(self)?;
-        let native_size = if self.turn_end.is_some() {
-            let mut native = self.clone();
-            native.turn_end = None;
-            compact_size(&native)?
-        } else {
-            size
+        let native_size = match &self.turn_end {
+            Some(end) => size.saturating_sub(b",\"turn_end\":".len() + compact_size(end)?),
+            None => size,
         };
-        Ok(native_size <= limits.lifecycle_native_observation_max_bytes
+        Ok((size, native_size))
+    }
+
+    fn within_bounds_for(&self, limits: &crate::protocol::Limits) -> Result<Option<usize>> {
+        let (size, native_size) = self.observation_sizes()?;
+        if native_size <= limits.lifecycle_native_observation_max_bytes
             && size <= limits.lifecycle_observation_max_bytes
-            && size.saturating_sub(native_size) <= limits.lifecycle_envelope_max_bytes)
+            && size.saturating_sub(native_size) <= limits.lifecycle_envelope_max_bytes
+        {
+            Ok(Some(size))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn within_bounds(&self) -> Result<bool> {
+        Ok(self.within_bounds_for(&manifest()?.limits)?.is_some())
     }
 
     /// Kind is part of storage identity, not of cross-phase relation identity.
@@ -1224,21 +1234,19 @@ impl LifecycleSnapshot {
     }
 
     pub fn validate_semantics(&self) -> Result<()> {
-        let limits = &manifest()?.limits;
+        let protocol = manifest()?;
+        let limits = &protocol.limits;
         let mut keys = std::collections::BTreeSet::new();
         let mut ids = std::collections::BTreeSet::new();
-        let mut pools_size = 0;
+        let mut pools_size = 0usize;
         for (name, pool) in [
             ("requests", &self.pools.requests),
             ("general", &self.pools.general),
         ] {
-            let pool_size = compact_size(pool)?;
-            pools_size += pool_size;
-            if pool.observations.len() > limits.lifecycle_pool_max_count
-                || pool_size > limits.lifecycle_pool_max_bytes
-            {
+            if pool.observations.len() > limits.lifecycle_pool_max_count {
                 return Err(invalid());
             }
+            let mut items_size = 0usize;
             let mut prior = None;
             for item in &pool.observations {
                 if let Some(end) = &item.turn_end
@@ -1259,7 +1267,7 @@ impl LifecycleSnapshot {
                 {
                     return Err(invalid());
                 }
-                if !manifest()?
+                if !protocol
                     .lifecycle_sources
                     .get(self.provider.as_str())
                     .and_then(|kinds| kinds.get(item.body.kind()))
@@ -1278,9 +1286,11 @@ impl LifecycleSnapshot {
                     return Err(invalid());
                 }
                 let order = (&item.observed_mono_ns, &item.observation_id);
+                let Some(item_size) = item.within_bounds_for(limits)? else {
+                    return Err(invalid());
+                };
                 if prior.is_some_and(|before| before > order)
                     || item.body.pool() != name
-                    || !item.within_bounds()?
                     || pool
                         .retention_floor_mono_ns
                         .as_ref()
@@ -1289,6 +1299,7 @@ impl LifecycleSnapshot {
                 {
                     return Err(invalid());
                 }
+                items_size += item_size;
                 prior = Some(order);
                 if item
                     .correlation
@@ -1340,9 +1351,40 @@ impl LifecycleSnapshot {
                     }
                 }
             }
+            let pool_size = empty_pool_size(pool.retention_floor_mono_ns.as_deref())?
+                + items_size
+                + pool.observations.len().saturating_sub(1);
+            if pool_size > limits.lifecycle_pool_max_bytes {
+                return Err(invalid());
+            }
+            pools_size += pool_size;
         }
-        let size = compact_size(self)? + 1;
-        let envelope = size - pools_size;
+        #[derive(Serialize)]
+        struct SnapshotShell<'a> {
+            kind: &'a str,
+            schema: u64,
+            address: &'a PaneAddress,
+            launch_id: &'a str,
+            binding_id: &'a str,
+            provider: Provider,
+            snapshot_id: &'a str,
+            written_at_unix_ns: &'a str,
+            pools: ObservationPools,
+        }
+        let empty_pools = ObservationPools::default();
+        let shell_size = compact_size(&SnapshotShell {
+            kind: &self.kind,
+            schema: self.schema,
+            address: &self.address,
+            launch_id: &self.launch_id,
+            binding_id: &self.binding_id,
+            provider: self.provider,
+            snapshot_id: &self.snapshot_id,
+            written_at_unix_ns: &self.written_at_unix_ns,
+            pools: empty_pools,
+        })?;
+        let envelope = shell_size - 2 * EMPTY_POOL_NO_FLOOR_BYTES + 1;
+        let size = envelope + pools_size;
         if size > limits.lifecycle_max_json_bytes || envelope > limits.lifecycle_envelope_max_bytes
         {
             return Err(invalid());
@@ -1462,7 +1504,18 @@ impl LifecycleSnapshot {
     }
 }
 
-fn compact_size(value: &impl Serialize) -> Result<usize> {
+const EMPTY_POOL_NO_FLOOR_BYTES: usize = b"{\"observations\":[]}".len();
+
+fn empty_pool_size(floor: Option<&str>) -> Result<usize> {
+    match floor {
+        None => Ok(EMPTY_POOL_NO_FLOOR_BYTES),
+        Some(floor) => Ok(EMPTY_POOL_NO_FLOOR_BYTES
+            + b",\"retention_floor_mono_ns\":".len()
+            + compact_size(floor)?),
+    }
+}
+
+fn compact_size<T: Serialize + ?Sized>(value: &T) -> Result<usize> {
     struct ByteCount(usize);
     impl std::io::Write for ByteCount {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1574,5 +1627,42 @@ mod tests {
         late.observed_mono_ns = format!("{:020}", 500);
         assert!(!snapshot.reduce(late, None).unwrap());
         assert_eq!(snapshot, full);
+    }
+
+    #[test]
+    fn single_pass_size_accounting_matches_compact_serialization() {
+        let mut snapshot: LifecycleSnapshot =
+            serde_json::from_value(crate::snapshot_fixtures::sample("tool_preflight").clone())
+                .unwrap();
+        snapshot.pools.general.retention_floor_mono_ns = Some("00000000000000000001".into());
+        let mut ended = snapshot.pools.general.observations[0].clone();
+        ended.observation_id = Uuid::new_v4().to_string();
+        ended.source_event = "Stop".into();
+        ended.observed_mono_ns = "00000000000000000900".into();
+        ended.body = ObservationBody::ResponseFinished {
+            stop_hook_active: None,
+            execution_num: None,
+        };
+        ended.turn_end = Some(TurnEnd {
+            status: TurnEndStatus::Recorded,
+            held: Some(false),
+            hold_checks: vec![],
+        });
+        let (total, native) = ended.observation_sizes().unwrap();
+        assert_eq!(total, compact_size(&ended).unwrap());
+        let mut stripped = ended.clone();
+        stripped.turn_end = None;
+        assert_eq!(native, compact_size(&stripped).unwrap());
+        snapshot.pools.general.observations.push(ended);
+        let pool = &snapshot.pools.general;
+        let summed = empty_pool_size(pool.retention_floor_mono_ns.as_deref()).unwrap()
+            + pool
+                .observations
+                .iter()
+                .map(|o| compact_size(o).unwrap())
+                .sum::<usize>()
+            + pool.observations.len().saturating_sub(1);
+        assert_eq!(summed, compact_size(pool).unwrap());
+        assert!(snapshot.validate_semantics().is_ok());
     }
 }

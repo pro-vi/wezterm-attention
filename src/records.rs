@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::identity::PaneAddress;
+use crate::identity::{PaneAddress, effective_uid};
+use crate::observations::LifecycleSnapshot;
 use crate::protocol::{
     AttentionError, Diagnostic, DiagnosticCode, Manifest, Result, free_of_control, manifest,
-    validate_record,
+    validate_lifecycle_shape, validate_record,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -279,7 +280,18 @@ impl RecordIdentity {
 
     fn matches(&self, record: &Value) -> bool {
         if let Some(expected) = &self.address
-            && record.get("address") != serde_json::to_value(expected).ok().as_ref()
+            && !record
+                .get("address")
+                .and_then(Value::as_object)
+                .is_some_and(|actual| {
+                    actual.len() == 3
+                        && actual.get("realm_id").and_then(Value::as_str)
+                            == Some(expected.realm_id.as_str())
+                        && actual.get("incarnation_id").and_then(Value::as_str)
+                            == Some(expected.incarnation_id.as_str())
+                        && actual.get("pane_id").and_then(Value::as_str)
+                            == Some(expected.pane_id.as_str())
+                })
         {
             return false;
         }
@@ -921,10 +933,15 @@ pub(crate) fn binding_ended(root: &Path, binding: &Value, identity: &RecordIdent
 
 pub fn mkdir_private(path: &Path) -> Result<()> {
     // The chmod below would otherwise replace a file's mode with 0700.
-    if fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir()) {
-        return Err(AttentionError::state_permissions(
-            "state path is not a directory",
-        ));
+    if let Ok(metadata) = fs::metadata(path) {
+        if !metadata.is_dir() {
+            return Err(AttentionError::state_permissions(
+                "state path is not a directory",
+            ));
+        }
+        if metadata.uid() == effective_uid() && (metadata.mode() & 0o7777) == 0o700 {
+            return Ok(());
+        }
     }
     let mut missing = Vec::new();
     let mut cursor = path;
@@ -1026,6 +1043,26 @@ pub enum RecordRead {
     Unavailable(AttentionError),
     Invalid(AttentionError),
     Unsupported(AttentionError),
+}
+
+pub(crate) enum LifecycleRead {
+    Present(Box<LifecycleSnapshot>),
+    Missing,
+    Unavailable(AttentionError),
+    Invalid(AttentionError),
+    Unsupported(AttentionError),
+}
+
+impl LifecycleRead {
+    pub(crate) fn into_result(self) -> Result<Option<LifecycleSnapshot>> {
+        match self {
+            Self::Present(snapshot) => Ok(Some(*snapshot)),
+            Self::Missing => Ok(None),
+            Self::Unavailable(error) | Self::Invalid(error) | Self::Unsupported(error) => {
+                Err(error)
+            }
+        }
+    }
 }
 
 impl RecordRead {
@@ -1186,6 +1223,67 @@ impl RecordReader for FileRecords {
     }
 }
 
+pub(crate) fn read_lifecycle_record_typed(
+    path: &Path,
+    expected_kind: &str,
+    expected_identity: &RecordIdentity,
+) -> LifecycleRead {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return LifecycleRead::Missing;
+        }
+        Err(_) => {
+            return LifecycleRead::Unavailable(AttentionError::probe_unavailable(
+                "state record could not be read",
+            ));
+        }
+    };
+    let protocol = match manifest() {
+        Ok(protocol) => protocol,
+        Err(error) => return LifecycleRead::Unsupported(error),
+    };
+    let maximum = read_bound(protocol, Some(expected_kind));
+    let Ok(bytes) = read_bounded(file, maximum) else {
+        return LifecycleRead::Unavailable(AttentionError::probe_unavailable(
+            "state record could not be read",
+        ));
+    };
+    match decode_lifecycle_snapshot(&bytes, maximum, expected_kind, expected_identity) {
+        Ok(snapshot) => LifecycleRead::Present(Box::new(snapshot)),
+        Err(error) if error.diagnostic.code == DiagnosticCode::FutureSchema => {
+            LifecycleRead::Unsupported(error)
+        }
+        Err(error) => LifecycleRead::Invalid(error),
+    }
+}
+
+fn decode_lifecycle_snapshot(
+    bytes: &[u8],
+    maximum: usize,
+    expected_kind: &str,
+    expected_identity: &RecordIdentity,
+) -> Result<LifecycleSnapshot> {
+    if bytes.len() > maximum {
+        return Err(AttentionError::invalid_record(
+            "state record exceeds its bound",
+        ));
+    }
+    if !crate::protocol::bounded_lifecycle_json(bytes) {
+        return Err(AttentionError::invalid_record(
+            "lifecycle JSON nesting exceeds its bound",
+        ));
+    }
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| AttentionError::invalid_record("state record is invalid"))?;
+    validate_lifecycle_shape(&value, expected_kind)?;
+    expected_identity.validate(&value)?;
+    let snapshot: LifecycleSnapshot = serde_json::from_value(value)
+        .map_err(|_| AttentionError::invalid_record("state record is invalid"))?;
+    snapshot.validate_semantics()?;
+    Ok(snapshot)
+}
+
 pub fn read_record_typed(
     path: &Path,
     expected_kind: Option<&str>,
@@ -1302,6 +1400,18 @@ impl PreparedRecordWrite {
         Ok(Self {
             path,
             bytes: canonical_json(value)?,
+        })
+    }
+
+    pub(crate) fn new_lifecycle_validated(
+        path: PathBuf,
+        snapshot: &LifecycleSnapshot,
+    ) -> Result<Self> {
+        let value = serde_json::to_value(snapshot).map_err(AttentionError::record_json)?;
+        validate_lifecycle_shape(&value, &snapshot.kind)?;
+        Ok(Self {
+            path,
+            bytes: canonical_json(&value)?,
         })
     }
 

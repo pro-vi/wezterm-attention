@@ -610,9 +610,10 @@ pub fn parse_manifest(source: &str) -> Result<Manifest> {
 }
 
 pub fn manifest() -> Result<&'static Manifest> {
-    match MANIFEST
-        .get_or_init(|| parse_manifest(EMBEDDED_MANIFEST).map_err(|error| error.to_string()))
-    {
+    match MANIFEST.get_or_init(|| {
+        serde_json::from_str::<Manifest>(EMBEDDED_MANIFEST)
+            .map_err(|error| format!("manifest is invalid: {error}"))
+    }) {
         Ok(value) => Ok(value),
         Err(message) => Err(AttentionError::new(
             DiagnosticCode::IntegrationVersionMismatch,
@@ -758,8 +759,7 @@ fn validate_field(
     match field_type {
         FieldType::HoldNote => {
             fits_lifecycle_shape("hold_note", value, protocol)
-                && serde_json::from_value::<crate::hold_check::TurnEndNote>(value.clone())
-                    .is_ok_and(|note| note.valid())
+                && crate::hold_check::TurnEndNote::deserialize(value).is_ok_and(|note| note.valid())
         }
         FieldType::HoldNotes => value.as_object().is_some_and(|notes| {
             !notes.is_empty()
@@ -772,14 +772,13 @@ fn validate_field(
         FieldType::HoldCheckArray => value.as_array().is_some_and(|checks| {
             checks.iter().all(|check| {
                 fits_lifecycle_shape("hold_check_outcome", check, protocol)
-                    && serde_json::from_value::<crate::hold_check::HoldCheckOutcome>(check.clone())
+                    && crate::hold_check::HoldCheckOutcome::deserialize(check)
                         .is_ok_and(|check| check.valid())
             })
         }),
         FieldType::TurnEnd => {
             fits_lifecycle_shape("turn_end", value, protocol)
-                && serde_json::from_value::<crate::observations::TurnEnd>(value.clone())
-                    .is_ok_and(|end| end.valid())
+                && crate::observations::TurnEnd::deserialize(value).is_ok_and(|end| end.valid())
         }
         FieldType::HoldCheckStage => in_lifecycle_enum("hold_check_stage", value, protocol),
         FieldType::HoldCheckBypass => in_lifecycle_enum("hold_check_bypass", value, protocol),
@@ -1048,6 +1047,29 @@ pub(crate) fn claim_owner(value: &Value) -> std::result::Result<Option<ClaimOwne
     }
 }
 
+pub(crate) fn validate_lifecycle_shape(value: &Value, expected_kind: &str) -> Result<()> {
+    let protocol = manifest()?;
+    if value
+        .get("schema")
+        .and_then(Value::as_u64)
+        .is_some_and(|schema| schema > protocol.record_schema)
+    {
+        return Err(AttentionError::new(
+            DiagnosticCode::FutureSchema,
+            "record schema is unsupported",
+        ));
+    }
+    if value.get("kind").and_then(Value::as_str) != Some(expected_kind)
+        || !protocol
+            .records
+            .get(expected_kind)
+            .is_some_and(|spec| validate_shape(value, spec, protocol, Some(expected_kind)))
+    {
+        return Err(AttentionError::invalid_record("state record is invalid"));
+    }
+    Ok(())
+}
+
 pub fn validate_record(value: &Value, expected_kind: Option<&str>) -> Result<()> {
     let protocol = manifest()?;
     match parse_record_value(value, protocol) {
@@ -1146,6 +1168,7 @@ mod consumer_manifest_tests {
 
     #[test]
     fn classifications_keep_exact_names_and_reject_mixed_manifests() {
+        assert!(parse_manifest(EMBEDDED_MANIFEST).is_ok());
         assert_eq!(
             classify_tool("claude", "AskUserQuestion"),
             (ToolClass::Question, Some(QuestionMode::Blocking))

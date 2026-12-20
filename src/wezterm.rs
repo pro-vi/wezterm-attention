@@ -1277,7 +1277,7 @@ fn list_wezterm_inventory(socket_path: &str) -> Result<Vec<u8>> {
         ])
         .env_clear()
         .env("WEZTERM_UNIX_SOCKET", socket_path);
-    run_bounded(&mut command, maximum, CHILD_DEADLINE).map_err(|failure| {
+    run_bounded(command, maximum, CHILD_DEADLINE).map_err(|failure| {
         let code = match failure {
             RunFailure::TooLarge => DiagnosticCode::RecordInvalid,
             RunFailure::NotStarted
@@ -1332,89 +1332,30 @@ impl RunFailure {
 /// exits successfully within `limit` having written at most `maximum` bytes.
 ///
 /// The child leads its own process group, and the whole group is killed when
-/// the deadline passes. Killing the child alone is not enough: a descendant
-/// that inherited stdout keeps the pipe open after the child is gone, and a
-/// reader waiting for end of file would wait as long as that descendant
-/// lives. The reader is never joined for the same reason; it only reports
-/// back through a channel.
+/// the deadline passes so a descendant holding stdout cannot keep it alive.
 fn run_bounded(
-    command: &mut Command,
+    command: Command,
     maximum: usize,
     limit: Duration,
 ) -> std::result::Result<Vec<u8>, RunFailure> {
-    use std::os::unix::process::CommandExt;
-    use std::sync::mpsc::{TryRecvError, channel};
-    let deadline = Instant::now() + limit;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|_| RunFailure::NotStarted)?;
-    let Some(stdout) = child.stdout.take() else {
-        kill_group(&mut child);
-        return Err(RunFailure::Unreadable);
-    };
-    let (sender, receiver) = channel();
-    thread::spawn(move || {
-        let _ = sender.send(crate::records::read_bounded(stdout, maximum));
-    });
-    let mut output = None;
-    let mut status = None;
-    loop {
-        if output.is_none() {
-            match receiver.try_recv() {
-                Ok(Ok(bytes)) if bytes.len() > maximum => {
-                    kill_group(&mut child);
-                    return Err(RunFailure::TooLarge);
-                }
-                Ok(Ok(bytes)) => output = Some(bytes),
-                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                    kill_group(&mut child);
-                    return Err(RunFailure::Unreadable);
-                }
-                Err(TryRecvError::Empty) => {}
-            }
+    match crate::hook_process::run_child(crate::hook_process::ChildSpec {
+        command,
+        process_group: true,
+        input: None,
+        stdout_limit: Some(maximum),
+        deadline: Instant::now() + limit,
+    }) {
+        crate::hook_process::ChildStop::Exited { status, stdout, .. } if status.success() => {
+            Ok(stdout)
         }
-        if status.is_none() {
-            match child.try_wait() {
-                Ok(exited) => status = exited,
-                Err(_) => {
-                    kill_group(&mut child);
-                    return Err(RunFailure::Unreadable);
-                }
-            }
-        }
-        match status {
-            Some(exited) if !exited.success() => {
-                kill_group(&mut child);
-                return Err(RunFailure::Exited(exited));
-            }
-            Some(_) if output.is_some() => return output.ok_or(RunFailure::Unreadable),
-            _ => {}
-        }
-        if Instant::now() >= deadline {
-            kill_group(&mut child);
-            return Err(RunFailure::TimedOut(limit));
-        }
-        thread::sleep(Duration::from_millis(5));
+        crate::hook_process::ChildStop::Exited { status, .. } => Err(RunFailure::Exited(status)),
+        crate::hook_process::ChildStop::NotStarted => Err(RunFailure::NotStarted),
+        crate::hook_process::ChildStop::TimedOut { .. } => Err(RunFailure::TimedOut(limit)),
+        crate::hook_process::ChildStop::OutputTooLarge { .. } => Err(RunFailure::TooLarge),
+        crate::hook_process::ChildStop::StdinFailed { .. }
+        | crate::hook_process::ChildStop::StdoutFailed { .. }
+        | crate::hook_process::ChildStop::Failed { .. } => Err(RunFailure::Unreadable),
     }
-}
-
-/// Kill every process in the group `child` leads, then reap `child`.
-///
-/// The group id is the child's pid, and it stays reserved while any member
-/// lives, so this reaches a descendant even after the child was reaped.
-fn kill_group(child: &mut std::process::Child) {
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: `killpg` takes no pointers.
-        unsafe {
-            libc::killpg(group, libc::SIGKILL);
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 impl ProcessProbe for SystemProcessProbe {

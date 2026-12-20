@@ -1,6 +1,5 @@
 //! Transient executable delivery. No content storage and no consumer output logging.
 use std::path::Path;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crate::hook_process;
@@ -184,7 +183,7 @@ pub fn not_dispatched(executable: &str, reason: NotDispatchedReason) -> Delivery
 /// parses, and the delivery envelope carries prompt and reply content that must
 /// not return through a child's output. `docs/consumer-guide.md` says where a
 /// consumer puts its reasons instead.
-pub fn dispatch(executable: &str, mut bytes: &[u8], timeout: Duration) -> DeliveryOutcome {
+pub fn dispatch(executable: &str, bytes: &[u8], timeout: Duration) -> DeliveryOutcome {
     let mut outcome = DeliveryOutcome {
         executable: executable.into(),
         stage: DeliveryStage::NotStarted,
@@ -195,59 +194,51 @@ pub fn dispatch(executable: &str, mut bytes: &[u8], timeout: Duration) -> Delive
     let Some(deadline) = Instant::now().checked_add(timeout) else {
         return outcome;
     };
-    let Some(mut command) = hook_process::command(executable, Stdio::null()) else {
+    let Some(command) = hook_process::direct_command(executable) else {
         return outcome;
     };
-    let Ok(mut child) = command.spawn() else {
-        return outcome;
-    };
-    outcome.effect = DeliveryEffect::Possible;
-    outcome.stage = DeliveryStage::StdinFailed;
-    let Some(stdin) = child.stdin.take() else {
-        outcome.exit_code = terminate_child(&mut child);
-        return outcome;
-    };
-    if !hook_process::nonblocking(&stdin) {
-        outcome.exit_code = terminate_child(&mut child);
-        return outcome;
-    }
-    let mut input = Some(stdin);
-    loop {
-        if Instant::now() >= deadline {
+    match hook_process::run_child(hook_process::ChildSpec {
+        command,
+        process_group: false,
+        input: Some(bytes),
+        stdout_limit: None,
+        deadline,
+    }) {
+        hook_process::ChildStop::NotStarted => {}
+        hook_process::ChildStop::TimedOut { exit_code } => {
+            outcome.effect = DeliveryEffect::Possible;
             outcome.stage = DeliveryStage::TimedOut;
-            outcome.exit_code = terminate_child(&mut child);
-            return outcome;
+            outcome.exit_code = exit_code;
         }
-        let Ok(wrote) = hook_process::write_input(&mut input, &mut bytes) else {
-            outcome.exit_code = terminate_child(&mut child);
-            return outcome;
-        };
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                outcome.exit_code = status.code();
-                outcome.stage = if input.is_some() {
-                    DeliveryStage::StdinFailed
-                } else if status.success() {
-                    DeliveryStage::Completed
-                } else {
-                    DeliveryStage::Failed
-                };
-                return outcome;
-            }
-            Ok(None) if wrote => {}
-            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
-            Err(_) => {
-                outcome.stage = DeliveryStage::Failed;
-                outcome.exit_code = terminate_child(&mut child);
-                return outcome;
-            }
+        hook_process::ChildStop::StdinFailed { exit_code } => {
+            outcome.effect = DeliveryEffect::Possible;
+            outcome.stage = DeliveryStage::StdinFailed;
+            outcome.exit_code = exit_code;
+        }
+        hook_process::ChildStop::Failed { exit_code }
+        | hook_process::ChildStop::StdoutFailed { exit_code }
+        | hook_process::ChildStop::OutputTooLarge { exit_code } => {
+            outcome.effect = DeliveryEffect::Possible;
+            outcome.stage = DeliveryStage::Failed;
+            outcome.exit_code = exit_code;
+        }
+        hook_process::ChildStop::Exited {
+            status,
+            stdin_incomplete,
+            ..
+        } => {
+            outcome.effect = DeliveryEffect::Possible;
+            outcome.exit_code = status.code();
+            outcome.stage = if stdin_incomplete {
+                DeliveryStage::StdinFailed
+            } else if status.success() {
+                DeliveryStage::Completed
+            } else {
+                DeliveryStage::Failed
+            };
         }
     }
-}
-
-fn terminate_child(child: &mut std::process::Child) -> Option<i32> {
-    let _ = child.kill();
-    child.wait().ok().and_then(|status| status.code())
+    outcome
 }
 
 #[cfg(test)]

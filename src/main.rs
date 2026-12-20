@@ -150,7 +150,6 @@ struct FollowTurnArgs {
 }
 
 #[derive(Clone, Debug, Args)]
-#[command(after_help = provider_event_help())]
 struct EventArgs {
     provider: String,
     event: String,
@@ -1642,9 +1641,26 @@ fn run_sweep(
     Ok(query_exit(complete))
 }
 
+fn cli_command(with_event_help: bool) -> clap::Command {
+    let mut command = Cli::command();
+    if with_event_help {
+        command = command.mut_subcommand("hooks", |hooks| {
+            hooks.mut_subcommand("event", |event| event.after_help(provider_event_help()))
+        });
+    }
+    command
+}
+
 fn main() -> ExitCode {
     let arguments = std::env::args_os().collect::<Vec<_>>();
-    let cli = match Cli::try_parse_from(&arguments) {
+    let asks_help = arguments
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "-h" || arg == "--help" || arg == "help");
+    let cli = match cli_command(asks_help)
+        .try_get_matches_from(&arguments)
+        .and_then(|matches| <Cli as clap::FromArgMatches>::from_arg_matches(&matches))
+    {
         Ok(cli) => cli,
         Err(error) => {
             if matches!(
