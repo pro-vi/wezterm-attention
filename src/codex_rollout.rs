@@ -5,7 +5,7 @@
 //!
 //! The rollout is Codex's own file, and every line of it is untrusted. Only
 //! complete lines of three shapes, a turn's start and its two ends, as Codex
-//! 0.162.0 and 0.163.0 write them, are acted on; any other shape yields
+//! 0.162.0 through 0.179.0 write them, are acted on; any other shape yields
 //! nothing, never a record.
 
 use std::fs::{File, OpenOptions};
@@ -85,11 +85,10 @@ impl Rollout {
         if metadata.uid() != crate::identity::effective_uid() {
             return Err(Refusal::NotOwned);
         }
-        let suffix = format!("-{session_id}.jsonl");
         if !path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(&suffix))
+            .is_some_and(|name| names_session(name, session_id))
         {
             return Err(Refusal::OtherName);
         }
@@ -118,6 +117,14 @@ impl Rollout {
             skipping: false,
             ended: None,
         })
+    }
+
+    /// Whether `path` names the same rollout file this reader opened, by path
+    /// or by the device and inode at `path`.
+    pub fn matches_path(&self, path: &Path) -> bool {
+        self.path == path
+            || std::fs::symlink_metadata(path)
+                .is_ok_and(|named| named.dev() == self.device && named.ino() == self.inode)
     }
 
     /// Read what Codex appended since the last read, and return the first
@@ -219,6 +226,22 @@ fn classify(line: &[u8], turn_id: &str, ended: &mut Option<String>) -> Option<Tu
         }
         _ => None,
     }
+}
+
+/// Whether a rollout basename names `session_id`: `...-<session_id>.jsonl`, or
+/// after `thread/revert` `...-<session_id>_<rollout_id>.jsonl` where
+/// `rollout_id` is a hyphenated UUID (as of Codex 0.179.0).
+fn names_session(name: &str, session_id: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".jsonl") else {
+        return false;
+    };
+    let tail = format!("-{session_id}");
+    if stem.ends_with(&tail) {
+        return true;
+    }
+    stem.rsplit_once('_').is_some_and(|(base, rollout_id)| {
+        base.ends_with(&tail) && rollout_id.len() == 36 && uuid::Uuid::parse_str(rollout_id).is_ok()
+    })
 }
 
 /// Codex's name for an error: `codex_error_info` as a string, or the one key

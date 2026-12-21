@@ -31,6 +31,9 @@ assert.equal(resumeLine(row("claude", "s1")).line, "env -u CLAUDE_CONFIG_DIR cla
 assert.equal(resumeLine(row("codex", "01a1-c")).line, "env -u CODEX_HOME codex --no-daemon resume 01a1-c");
 assert.equal(resumeLine(row("codex", "01a1-c", { config_dir: "/home/u/.codex2" })).line,
   "env CODEX_HOME=/home/u/.codex2 codex --no-daemon resume 01a1-c", "a transcript under ~/.codex does not override config_dir");
+assert.equal(resumeLine(row("codex", "01a26ab1-0969-7950-83fe-ddfa66c38011", {
+  transcript_path: "/home/u/.codex/sessions/2026/12/14/rollout-2026-12-14T18-40-09-01a26ab1-0969-7950-83fe-ddfa66c38011_01a27792-5a52-7191-af6c-af7e46085b80.jsonl",
+})).line, "env -u CODEX_HOME codex --no-daemon resume 01a26ab1-0969-7950-83fe-ddfa66c38011");
 assert.equal(resumeLine(row("claude", "s1", { config_dir: "/a b/it's" })).line, `env CLAUDE_CONFIG_DIR='/a b/it'\\''s' claude --resume s1`);
 for (const [binding, reason] of [
   [row("pi", "p1"), "no_resume_form_for_pi"],
@@ -42,6 +45,9 @@ for (const [binding, reason] of [
   [row("claude", "--dangerously-skip-permissions"), "session_id_invalid"],
   [row("toString", "s1"), "no_resume_form_for_toString"],
   [row("codex", "bbbb", { transcript_path: "/home/u/.codex/sessions/2026/11/09/rollout-2026-11-09T01-02-03-0199-aaaa-bbbb.jsonl" }), "transcript_does_not_name_session"],
+  [row("codex", "01a27792-5a52-7191-af6c-af7e46085b80", { transcript_path: "/home/u/.codex/sessions/2026/12/14/rollout-2026-12-14T18-40-09-01a26ab1-0969-7950-83fe-ddfa66c38011_01a27792-5a52-7191-af6c-af7e46085b80.jsonl" }), "transcript_does_not_name_session"],
+  [row("codex", "01a1-c", { transcript_path: "/home/u/.codex/sessions/2026/12/14/rollout-2026-12-14T18-40-09-01a1-c_.jsonl" }), "transcript_does_not_name_session"],
+  [row("codex", "01a1-c", { transcript_path: "/home/u/.codex/sessions/2026/12/14/rollout-2026-12-14T18-40-09-01a1-c_not-a-uuid.jsonl" }), "transcript_does_not_name_session"],
 ]) assert.equal(resumeLine(binding).reason, reason);
 
 // A two-window checkpoint: a 60/40 left-right split with the right side cut

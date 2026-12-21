@@ -12,6 +12,7 @@ use super::turn_follower::{
 };
 use super::*;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 use wezterm_attention::codex_rollout::Refusal::{
     NotOpened, NotRegularFile, OtherName, OtherSession, Replaced, Shrunk,
 };
@@ -771,6 +772,31 @@ fn a_rollout_that_is_not_the_session_s_is_refused() {
         OtherName,
     );
     check_file(
+        "rollout-2026-10-12T00-00-00-other_01a27792-5a52-7191-af6c-af7e46085b80.jsonl",
+        header(SESSION),
+        OtherName,
+    );
+    check_file(
+        "rollout-2026-10-12T00-00-00-other_s.jsonl",
+        header(SESSION),
+        OtherName,
+    );
+    check_file(
+        "rollout-2026-10-12T00-00-00-s_.jsonl",
+        header(SESSION),
+        OtherName,
+    );
+    check_file(
+        "rollout-2026-10-12T00-00-00-s_not-a-uuid.jsonl",
+        header(SESSION),
+        OtherName,
+    );
+    check_file(
+        "rollout-2026-10-12T00-00-00-s_{01a27792-5a52-7191-af6c-af7e46085b80}.jsonl",
+        header(SESSION),
+        OtherName,
+    );
+    check_file(
         "rollout-2026-10-12T00-00-01-s.jsonl",
         header("other"),
         OtherSession,
@@ -802,6 +828,156 @@ fn a_rollout_that_is_not_the_session_s_is_refused() {
         let _ = fs::OpenOptions::new().write(true).open(&fifo);
     }
     assert_eq!(refused.ok().flatten(), Some(NotRegularFile));
+}
+
+#[test]
+fn a_reverted_rollout_records_its_usage_limit_end() {
+    let mut setup = Setup::new();
+    let reverted = setup._scratch.0.join(format!(
+        "rollout-2026-12-14T18-40-09-{SESSION}_01a27792-5a52-7191-af6c-af7e46085b80.jsonl"
+    ));
+    append(&reverted, &[header(SESSION), started(TURN)]);
+    setup.claim();
+    let start_ev = event(
+        "codex",
+        "SessionStart",
+        SESSION,
+        json!({"source":"resume","transcript_path":reverted}),
+    );
+    assert_eq!(
+        apply_named(&setup, &start_ev, &mono_ns(200)).disposition,
+        "applied"
+    );
+    let prompt_ev = json!({"prompt":"go","turn_id":TURN,"transcript_path":reverted});
+    apply_hook(
+        &setup,
+        "codex",
+        SESSION,
+        "UserPromptSubmit",
+        prompt_ev,
+        &mono_ns(300),
+    );
+    setup.clock = FOLLOW_CLOCK;
+    let request = last_request(&setup);
+    append(&reverted, &[failed(TURN, json!("usage_limit_exceeded"))]);
+    assert_eq!(recorded(&follow_every(&setup, &request, POLL)), "applied");
+
+    let binding = setup.binding_dir("codex", SESSION);
+    let outcomes = attempt_outcomes_in(&binding);
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0]["error_code"], "usage_limit_exceeded");
+    let act = activity_in(&binding);
+    assert_eq!(act["type"], "notify");
+    assert_eq!(act["label"], "usage_limit_exceeded");
+}
+
+#[test]
+fn a_mid_session_revert_switches_the_binding_and_releases_the_old_follower() {
+    let mut setup = Setup::new();
+    let original = rollout_path(&setup);
+    let reverted = setup._scratch.0.join(format!(
+        "rollout-2026-12-14T18-40-09-{SESSION}_01a27792-5a52-7191-af6c-af7e46085b80.jsonl"
+    ));
+    append(&original, &[header(SESSION), started(TURN)]);
+    setup.claim();
+    let initial_start = event(
+        "codex",
+        "SessionStart",
+        SESSION,
+        json!({"source":"startup","transcript_path":original}),
+    );
+    assert_eq!(
+        apply_named(&setup, &initial_start, &mono_ns(200)).disposition,
+        "applied"
+    );
+    let first_prompt = json!({"prompt":"go","turn_id":TURN,"transcript_path":original});
+    apply_hook(
+        &setup,
+        "codex",
+        SESSION,
+        "UserPromptSubmit",
+        first_prompt,
+        &mono_ns(300),
+    );
+    setup.clock = FOLLOW_CLOCK;
+    let first_request = last_request(&setup);
+    let lock_path = follower_lock(&setup, "codex", SESSION);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let ended = follow_every(&setup, &first_request, POLL);
+            let _ = done_tx.send(ended);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !wezterm_attention::turn_follower::is_followed(&lock_path) {
+            assert!(Instant::now() < deadline, "first follower never took lock");
+            thread::sleep(POLL);
+        }
+
+        // A compact confirmation naming the same rollout leaves the follower running.
+        let compact = event(
+            "codex",
+            "SessionStart",
+            SESSION,
+            json!({"source":"compact","transcript_path":original}),
+        );
+        assert_eq!(
+            apply_named(&setup, &compact, &mono_ns(350)).disposition,
+            "confirmed"
+        );
+        assert!(
+            done_rx.recv_timeout(POLL * 5).is_err(),
+            "same rollout confirmation must not stop the follower"
+        );
+
+        // thread/revert reloads the session on a new rollout file; confirming the binding
+        // updates transcript_path and releases the old rollout's follower.
+        append(&reverted, &[header(SESSION), started(NEXT_TURN)]);
+        let revert = event(
+            "codex",
+            "SessionStart",
+            SESSION,
+            json!({"source":"resume","transcript_path":reverted}),
+        );
+        assert_eq!(
+            apply_named(&setup, &revert, &mono_ns(400)).disposition,
+            "confirmed"
+        );
+        let binding_record: Value =
+            read_json_file(setup.binding_dir("codex", SESSION).join("binding.json"));
+        assert_eq!(
+            binding_record["transcript_path"],
+            reverted.display().to_string()
+        );
+        let ended = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old follower should leave after rollout switch");
+        assert!(matches!(ended, BindingChanged), "{ended:?}");
+    });
+
+    // The next prompt on the reverted rollout takes over and records its model error.
+    let second_prompt = json!({"prompt":"again","turn_id":NEXT_TURN,"transcript_path":reverted});
+    apply_hook(
+        &setup,
+        "codex",
+        SESSION,
+        "UserPromptSubmit",
+        second_prompt,
+        &mono_ns(500),
+    );
+    let second_request = last_request(&setup);
+    append(
+        &reverted,
+        &[failed(NEXT_TURN, json!("usage_limit_exceeded"))],
+    );
+    assert_eq!(
+        recorded(&follow_every(&setup, &second_request, POLL)),
+        "applied"
+    );
+    let act = activity_in(&setup.binding_dir("codex", SESSION));
+    assert_eq!(act["type"], "notify");
+    assert_eq!(act["label"], "usage_limit_exceeded");
 }
 
 #[test]

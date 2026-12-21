@@ -497,6 +497,25 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Whether a Codex binding moved to a different rollout file after this
+    /// follower started, as happens on `thread/revert` (as of Codex 0.179.0).
+    fn transcript_switched(
+        &self,
+        binding: &serde_json::Value,
+        initial_transcript: Option<&str>,
+    ) -> bool {
+        let Self::Codex { rollout, .. } = self else {
+            return false;
+        };
+        let Some(recorded) = binding
+            .get("transcript_path")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return false;
+        };
+        initial_transcript != Some(recorded) && !rollout.matches_path(Path::new(recorded))
+    }
+
     /// Read once. `Some` when the follower is done, with how; `None` while
     /// the turn has not yet ended in a way this reader decides. A Codex reader
     /// that `held` the lock goes on to the next lead turn, naming it in the
@@ -881,11 +900,14 @@ pub fn follow_turn(
     let binding = request.binding_id();
     let current = || {
         crate::lifecycle::followed_binding(&root, &request.address, &request.launch_id, &binding)
-            .is_some()
     };
-    if !current() {
+    let Some(initial_binding) = current() else {
         return Ok(Followed::BindingChanged);
-    }
+    };
+    let initial_transcript = initial_binding
+        .get("transcript_path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
     let lock = turn_follower_lock(&root, &request.address, &request.launch_id, &binding);
     let mut held = match take_turn(&lock, &turn_key, poll * TAKE_OVER_POLLS)? {
         TakenTurn::Taken(lock) => Some(lock),
@@ -905,7 +927,10 @@ pub fn follow_turn(
         if owner_state(&host, ports.processes) != OwnerState::Alive {
             return Ok(Followed::HostGone);
         }
-        if !current() {
+        let Some(live_binding) = current() else {
+            return Ok(Followed::BindingChanged);
+        };
+        if reader.transcript_switched(&live_binding, initial_transcript.as_deref()) {
             return Ok(Followed::BindingChanged);
         }
         match reader.read(request, &root, &host, ports, held.as_mut(), recorded)? {

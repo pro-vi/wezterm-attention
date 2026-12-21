@@ -1141,6 +1141,9 @@ fn binding_mutation_for_session(
                         existing["event_id"] = json!(event_id);
                         existing["observed_mono_ns"] = json!(observation);
                         existing["written_at_unix_ns"] = json!(written_at);
+                        for (field, value) in binding_facts(event) {
+                            existing[field] = json!(value);
+                        }
                         replacements.push(Replacement::always(binding_path.clone(), existing));
                         replacements.push(Replacement::if_different(
                             pointer_path.clone(),

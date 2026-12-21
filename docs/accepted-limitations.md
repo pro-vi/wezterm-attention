@@ -1036,8 +1036,10 @@ error. What it cannot do:
 - It is seen within a second of Codex writing it, not at once.
 - It keeps Codex's name for the error, never the message.
 - A rollout record it does not recognise yields no record, so a Codex that
-  changes the shape of `task_complete`, `turn_aborted` or a turn start's
-  `turn_attribution` brings this limitation back.
+  changes the shape of `task_complete`, `turn_aborted`, a turn start's
+  `turn_attribution`, or rollout filenames (ordinary `...-<session_id>.jsonl`
+  and `thread/revert`'s `...-<session_id>_<rollout_id>.jsonl` as of Codex
+  0.179.0) brings this limitation back.
 - A follower that stops without recording, because its host could not be read,
   the rollout was refused, its lock could not be rewritten to name the next
   turn or its write failed, leaves no record that it stopped.

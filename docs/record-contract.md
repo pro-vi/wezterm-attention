@@ -315,7 +315,10 @@ turn's `turn_id`, and the code Codex gives the error (`codex_error_info` in its 
 `error_code` when it is a safe label. A prompt hook starts a follower, and any other such hook, a
 tool hook for one, starts one while none holds the binding's follower lock; the follower goes on
 from its turn to each later lead turn the rollout starts, recording each that ends on a model error,
-until its host exits or its binding ends, since a turn that continues a goal can run no hook. A turn
+until its host exits, its binding ends, or a later `SessionStart` moves the binding to a different
+rollout file (as Codex 0.179.0's `thread/revert` does when it writes
+`rollout-<timestamp>-<session_id>_<rollout_id>.jsonl`), since a turn that continues a goal can run
+no hook. A turn
 start that names the followed turn as its parent before the rollout holds that turn's end is not a
 later lead turn: as of Codex 0.163.0 `/review` writes its child session's turn start into the lead's
 rollout. While the turn is still the newest one the binding observed the follower also writes

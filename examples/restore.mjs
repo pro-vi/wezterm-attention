@@ -42,8 +42,10 @@ export function resumeLine(binding) {
   const id = binding.provider_session_id;
   if (typeof id !== "string" || !SESSION_ID.test(id)) return { reason: "session_id_invalid" };
   const transcript = typeof binding.transcript_path === "string" ? basename(binding.transcript_path) : "";
+  const codexIds = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl$/.exec(transcript)?.[1];
   const named = binding.provider === "claude" ? transcript === `${id}.jsonl`
-    : /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl$/.exec(transcript)?.[1] === id;
+    : codexIds === id || (codexIds?.startsWith(`${id}_`)
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(codexIds.slice(id.length + 1)));
   if (!named) return { reason: "transcript_does_not_name_session" };
   const dir = binding.config_dir ?? null;
   if (dir !== null && !safePath(dir)) return { reason: "config_dir_invalid" };
