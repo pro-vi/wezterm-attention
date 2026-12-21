@@ -89,14 +89,18 @@ fn terminate(child: &mut Child, process_group: bool) -> Option<i32> {
     child.wait().ok().and_then(|status| status.code())
 }
 
+/// Wait for pipe readiness or backoff after a false-ready POLLOUT / child-exit poll.
+/// Returns true if `poll(2)` signaled `POLLOUT` on `stdin`.
 fn wait_for_pipes(
     input: Option<&ChildStdin>,
     output: Option<&std::process::ChildStdout>,
     deadline: Instant,
-) {
+    spurious_pollout: bool,
+    stall_us: &mut u64,
+) -> bool {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return;
+        return false;
     }
     let mut fds = [libc::pollfd {
         fd: -1,
@@ -104,7 +108,11 @@ fn wait_for_pipes(
         revents: 0,
     }; 2];
     let mut count = 0;
-    if let Some(stdin) = input {
+    let mut stdin_slot = None;
+    if let Some(stdin) = input
+        && !spurious_pollout
+    {
+        stdin_slot = Some(count);
         fds[count] = libc::pollfd {
             fd: stdin.as_raw_fd(),
             events: libc::POLLOUT,
@@ -120,16 +128,33 @@ fn wait_for_pipes(
         };
         count += 1;
     }
-    let cap_ms = if count == 0 { 2 } else { 20 };
-    let timeout_ms = i32::try_from(remaining.as_millis().min(cap_ms))
-        .unwrap_or(1)
-        .max(1);
-    if count == 0 {
-        std::thread::sleep(Duration::from_millis(timeout_ms as u64));
-    } else {
+    let backed_off = spurious_pollout || count == 0;
+    if backed_off {
+        let next_us = if *stall_us == 0 {
+            200
+        } else {
+            (*stall_us).saturating_mul(2).min(4_000)
+        };
+        *stall_us = next_us;
+        let wait = Duration::from_micros(next_us).min(remaining);
+        if count == 0 || wait < Duration::from_millis(1) {
+            std::thread::sleep(wait);
+            return false;
+        }
+        let timeout_ms = i32::try_from(wait.as_millis()).unwrap_or(1).max(1);
         // SAFETY: `fds` holds `count` valid initialized `pollfd` entries.
         unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, timeout_ms) };
+        return false;
     }
+    let timeout_ms = i32::try_from(remaining.as_millis().min(20))
+        .unwrap_or(1)
+        .max(1);
+    // SAFETY: `fds` holds `count` valid initialized `pollfd` entries.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, timeout_ms) };
+    ready > 0
+        && stdin_slot.is_some_and(|slot| {
+            (fds[slot].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0
+        })
 }
 
 pub(crate) fn run_child(mut spec: ChildSpec<'_>) -> ChildStop {
@@ -183,17 +208,32 @@ pub(crate) fn run_child(mut spec: ChildSpec<'_>) -> ChildStop {
     };
     let mut captured = Vec::new();
     let mut exit = None;
+    // As of macOS 26.7.1, XNU's pipe poll(2) can report POLLOUT with 15 KB free
+    // while nonblocking write(2) returns EAGAIN above 512 B under pipe-KVA
+    // pressure; back off polling stdin after a false-ready POLLOUT.
+    let mut pollout_signaled = false;
+    let mut spurious_pollout = false;
+    let mut stall_us = 0_u64;
     loop {
         if Instant::now() >= spec.deadline {
             return ChildStop::TimedOut {
                 exit_code: terminate(&mut child, pg),
             };
         }
-        let Ok(mut progress) = write_input(&mut input, &mut bytes) else {
+        let Ok(wrote) = write_input(&mut input, &mut bytes) else {
             return ChildStop::StdinFailed {
                 exit_code: terminate(&mut child, pg),
             };
         };
+        if wrote {
+            spurious_pollout = false;
+            pollout_signaled = false;
+            stall_us = 0;
+        } else if pollout_signaled && input.is_some() {
+            spurious_pollout = true;
+            pollout_signaled = false;
+        }
+        let mut progress = wrote;
         if let (Some(limit), Some(reader)) = (spec.stdout_limit, output.as_mut()) {
             let mut buffer = [0_u8; 4096];
             match reader.read(&mut buffer) {
@@ -248,8 +288,16 @@ pub(crate) fn run_child(mut spec: ChildSpec<'_>) -> ChildStop {
                 };
             }
         }
-        if !progress {
-            wait_for_pipes(input.as_ref(), output.as_ref(), spec.deadline);
+        if progress {
+            stall_us = 0;
+        } else {
+            pollout_signaled = wait_for_pipes(
+                input.as_ref(),
+                output.as_ref(),
+                spec.deadline,
+                spurious_pollout,
+                &mut stall_us,
+            );
         }
     }
 }
