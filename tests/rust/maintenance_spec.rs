@@ -367,17 +367,27 @@ fn assert_single_diagnostic(diagnostics: &[Diagnostic], code: DiagnosticCode) ->
 
 #[track_caller]
 fn assert_diagnostic(diagnostics: &[Diagnostic], code: DiagnosticCode) {
-    assert!(
-        !diagnostics_of(diagnostics, code).is_empty(),
-        "missing {code:?}: {diagnostics:?}"
-    );
+    assert_diag_for("check", diagnostics, code);
 }
 
 #[track_caller]
 fn assert_no_diagnostic(diagnostics: &[Diagnostic], code: DiagnosticCode) {
+    assert_no_diag_for("check", diagnostics, code);
+}
+
+#[track_caller]
+fn assert_diag_for(case: &str, diags: &[Diagnostic], code: DiagnosticCode) {
     assert!(
-        diagnostics_of(diagnostics, code).is_empty(),
-        "unexpected {code:?}: {diagnostics:?}"
+        !diagnostics_of(diags, code).is_empty(),
+        "{case}: missing {code:?}: {diags:?}"
+    );
+}
+
+#[track_caller]
+fn assert_no_diag_for(case: &str, diags: &[Diagnostic], code: DiagnosticCode) {
+    assert!(
+        diagnostics_of(diags, code).is_empty(),
+        "{case}: unexpected {code:?}: {diags:?}"
     );
 }
 
@@ -444,16 +454,31 @@ fn sweep_action<'a>(result: &'a SweepResult, kind: &str, binding_id: &str) -> Op
 
 #[track_caller]
 fn assert_sweep_actions(details: &[Value], kind: &str, expected: &[&str]) {
-    let vals: Vec<Value> = expected.iter().map(|s| json!(s)).collect();
-    let refs: Vec<&Value> = vals.iter().collect();
-    assert_eq!(sweep_actions(details, kind), refs, "{kind}: {details:?}");
+    assert_actions_for("check", details, kind, expected);
 }
 
 #[track_caller]
 fn assert_no_sweep_action(details: &[Value], kind: &str, forbidden: &str) {
+    assert_no_action_for("check", details, kind, forbidden);
+}
+
+#[track_caller]
+fn assert_actions_for(case: &str, details: &[Value], kind: &str, expected: &[&str]) {
+    let vals: Vec<Value> = expected.iter().map(|s| json!(s)).collect();
+    let refs: Vec<&Value> = vals.iter().collect();
+    assert_eq!(
+        sweep_actions(details, kind),
+        refs,
+        "{case}: {kind}: {details:?}"
+    );
+}
+
+#[track_caller]
+fn assert_no_action_for(case: &str, details: &[Value], kind: &str, forbidden: &str) {
+    let acts = sweep_actions(details, kind);
     assert!(
-        !sweep_actions(details, kind).contains(&&json!(forbidden)),
-        "unexpected {kind}:{forbidden} in {details:?}"
+        !acts.contains(&&json!(forbidden)),
+        "{case}: unexpected {kind}:{forbidden}: {details:?}"
     );
 }
 
@@ -1172,22 +1197,6 @@ fn binding_history_cap_is_calculated_per_realm() {
 }
 
 #[test]
-fn old_noncurrent_binding_is_pruned_but_current_binding_is_preserved() {
-    let setup = Setup::bound();
-    setup.provider_event(
-        "PreToolUse",
-        "session-a",
-        json!({"tool_name": "Bash", "tool_use_id": "retained-fact"}),
-        250,
-    );
-    let old_dir = setup.binding_dir();
-    assert!(old_dir.join("lifecycle.json").exists());
-    setup.age_session_a_behind_b();
-    setup.run_sweep_apply();
-    assert!(!old_dir.exists() && setup.binding_dir_for("claude", "session-b").exists());
-}
-
-#[test]
 fn the_manifest_declares_exactly_the_diagnostic_codes_the_binary_can_emit() {
     let declared = &wezterm_attention::protocol::manifest()
         .expect("manifest")
@@ -1261,23 +1270,25 @@ fn sweep_apply_uses_the_binding_reread_after_selection() {
 }
 
 #[test]
-fn missing_claim_preserves_old_binding_history() {
-    let setup = Setup::bound();
-    let old_dir = setup.binding_dir();
-    setup.age_session_a_behind_b();
-    fs::remove_file(setup.pane_dir().join("claim.json")).expect("remove claim");
-    let (result, _) = setup.run_sweep_apply();
-    assert!(old_dir.exists());
-    assert!(sweep_actions(&result.details, "binding_selection").contains(&&json!("unavailable")));
-}
-
-#[test]
-fn malformed_claim_is_contained_to_its_binding_selection() {
-    let setup = Setup::bound();
-    fs::write(setup.pane_dir().join("claim.json"), b"not json").expect("corrupt claim");
-    let (result, diagnostics) = setup.run_sweep_preview();
-    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
-    assert!(sweep_actions(&result.details, "binding_selection").contains(&&json!("unavailable")));
+fn missing_or_malformed_claim_is_contained_to_binding_selection() {
+    for (name, corrupt) in [("missing claim", false), ("malformed claim", true)] {
+        let setup = Setup::bound();
+        let claim = setup.pane_dir().join("claim.json");
+        let (res, diags) = if corrupt {
+            fs::write(&claim, b"not json").expect("corrupt claim");
+            setup.run_sweep_preview()
+        } else {
+            setup.age_session_a_behind_b();
+            fs::remove_file(&claim).expect("remove claim");
+            setup.run_sweep_apply()
+        };
+        assert!(setup.binding_dir().exists(), "{name}");
+        let sel = sweep_actions(&res.details, "binding_selection");
+        assert!(sel.contains(&&json!("unavailable")), "{name}");
+        if corrupt {
+            assert_diag_for(name, &diags, DiagnosticCode::RecordInvalid);
+        }
+    }
 }
 
 #[test]
@@ -1393,64 +1404,71 @@ fn aged_binding_with_a_child_set(setup: &Setup) -> PathBuf {
     old_dir
 }
 
-// A binding's child set, and the invalid records a writer moved aside, go
-// with their binding once it has aged out.
+/// Aged non-current bindings are pruned whole with their lifecycle, child-set,
+/// prompt, moved-aside `.invalid.*`, and children-lifecycle records while the
+/// current binding stays; a future-schema child set keeps the old binding so a
+/// newer writer's state is not lost.
 #[test]
-fn an_old_binding_holding_a_child_set_and_moved_aside_records_is_pruned_whole() {
-    let setup = Setup::new();
-    let old_dir = aged_binding_with_a_child_set(&setup);
-    for name in ["children.json", "lifecycle.json", "children-lifecycle.json"] {
-        write_bytes(
-            &old_dir.join(format!(
-                ".{name}.invalid.00000000-0000-4000-8000-000000000001"
-            )),
-            b"{not json",
-        );
+fn aged_noncurrent_binding_retention_cases() {
+    const MOVED: &[&str] = &["children.json", "lifecycle.json", "children-lifecycle.json"];
+    const PROMPT_MOVED: &[&str] = &["prompts.json"];
+    let suffix = "00000000-0000-4000-8000-000000000001";
+    // (name, seed_file, moved_aside, pruned)
+    let cases: [(&str, &str, &[&str], bool); 5] = [
+        ("old noncurrent", "lifecycle.json", &[], true),
+        ("child set moved-aside", "children.json", MOVED, true),
+        ("prompt moved-aside", "children.json", PROMPT_MOVED, true),
+        ("newer child set kept", "children.json", &[], false),
+        ("childrens lifecycle", "children-lifecycle.json", &[], true),
+    ];
+    for (name, seed, moved, pruned) in cases {
+        let setup = Setup::new();
+        let old_dir = match seed {
+            "children.json" => aged_binding_with_a_child_set(&setup),
+            "children-lifecycle.json" => {
+                let path = bound_with_child_lifecycle_evidence(&setup);
+                setup.age_session_a_behind_b();
+                let rel = rel_path(&setup.root(), &path);
+                let (_, doc) = setup.doctor();
+                assert!(
+                    !doc.iter().any(|d| d.context.get("path") == Some(&rel)),
+                    "{name}: {doc:?}"
+                );
+                setup.binding_dir()
+            }
+            _ => {
+                setup.claim_and_bind();
+                let ev = json!({"tool_name": "Bash", "tool_use_id": "retained-fact"});
+                setup.provider_event("PreToolUse", "session-a", ev, 250);
+                let dir = setup.binding_dir();
+                assert!(dir.join(seed).exists(), "{name}");
+                setup.age_session_a_behind_b();
+                dir
+            }
+        };
+        for file in moved {
+            write_bytes(&old_dir.join(format!(".{file}.invalid.{suffix}")), b"{bad");
+        }
+        if moved == PROMPT_MOVED {
+            let launch = setup.launch_id();
+            let bid = binding_id("claude", "session-a", launch);
+            let extra = json!({
+                "latest": {"observation_id": "00000000-0000-4000-8000-000000000002", "observed_mono_ns": mono_ns(250), "written_at_unix_ns": mono_ns(1)},
+                "answers": []
+            });
+            let rec = binding_record("lead_prompts", &setup.address(), launch, &bid, extra);
+            write_json(&old_dir.join("prompts.json"), &rec);
+        }
+        let seeded = old_dir.join(seed);
+        if !pruned {
+            patch_json(&seeded, |set| set["schema"] = json!(999));
+        }
+        let (_, diags) = setup.run_sweep_apply();
+        assert_eq!(!old_dir.exists(), pruned, "{name}: {diags:?}");
+        assert_eq!(seeded.exists(), !pruned, "{name}: {diags:?}");
+        let cur = setup.binding_dir_for("claude", "session-b");
+        assert!(cur.exists(), "{name}");
     }
-    let (_, diagnostics) = setup.run_sweep_apply();
-    assert!(!old_dir.exists(), "{diagnostics:?}");
-}
-
-// The lead's prompt record, and one a writer moved aside, go with their
-// binding once it has aged out.
-#[test]
-fn an_old_binding_holding_a_prompt_record_is_pruned_whole() {
-    let setup = Setup::new();
-    let old_dir = aged_binding_with_a_child_set(&setup);
-    let launch = setup.launch_id();
-    write_json(
-        &old_dir.join("prompts.json"),
-        &binding_record(
-            "lead_prompts",
-            &setup.address(),
-            launch,
-            &binding_id("claude", "session-a", launch),
-            json!({
-                "latest": {
-                    "observation_id": "00000000-0000-4000-8000-000000000002",
-                    "observed_mono_ns": mono_ns(250), "written_at_unix_ns": mono_ns(1),
-                },
-                "answers": [],
-            }),
-        ),
-    );
-    write_bytes(
-        &old_dir.join(".prompts.json.invalid.00000000-0000-4000-8000-000000000001"),
-        b"{not json",
-    );
-    let (_, diagnostics) = setup.run_sweep_apply();
-    assert!(!old_dir.exists(), "{diagnostics:?}");
-}
-
-// A child set a later writer wrote may be one a newer version still needs,
-// so the binding holding it is kept however old.
-#[test]
-fn an_old_binding_holding_a_newer_child_set_is_kept() {
-    let setup = Setup::new();
-    let path = aged_binding_with_a_child_set(&setup).join("children.json");
-    patch_json(&path, |set| set["schema"] = json!(999));
-    let (_, diagnostics) = setup.run_sweep_apply();
-    assert!(path.exists(), "{diagnostics:?}");
 }
 
 /// Binds session-a and records one tool call of one of its sub-agents, which
@@ -1467,19 +1485,6 @@ fn bound_with_child_lifecycle_evidence(setup: &Setup) -> PathBuf {
     let path = setup.binding_dir().join("children-lifecycle.json");
     assert!(path.exists());
     path
-}
-
-// Children's lifecycle evidence goes with its binding once the binding has
-// aged out, and doctor does not call it unknown on the way.
-#[test]
-fn an_old_binding_holding_childrens_lifecycle_evidence_is_pruned_whole() {
-    let setup = Setup::new();
-    let path = bound_with_child_lifecycle_evidence(&setup);
-    let old_dir = setup.binding_dir();
-    setup.age_session_a_behind_b();
-    assert_no_path_diagnostic(&setup.doctor().1, &setup.root(), &path);
-    let (_, diagnostics) = setup.run_sweep_apply();
-    assert!(!old_dir.exists(), "{diagnostics:?}");
 }
 
 // The children's evidence is checked as a lifecycle record: a lead
@@ -1817,103 +1822,87 @@ fn assert_tab_detail(details: &[Value], window_id: u64, expected: &Value) {
     assert_json_subset(tab_order_detail(details, window_id), expected);
 }
 
+/// Tab-order collection removes a file only when empty (a closed window's last
+/// draw) or every pane it names is verified absent. Live panes, bare legacy
+/// ids, remote tabs naming no pane, unprobed panes, and unrecorded servers
+/// (e.g. removed incarnation records, still keeping sweep complete) are kept.
 #[test]
-fn sweep_collects_a_tab_order_only_when_every_pane_it_names_is_verified_absent() {
+fn sweep_tab_order_collection_rules() {
+    #[track_caller]
+    fn check_keep(name: &str, setup: &Setup, win: u64, path: &Path, reason: &str, n: usize) {
+        for _ in 0..n {
+            let (applied, diags) = setup.run_sweep_apply();
+            let got = tab_order_detail(&applied.details, win);
+            assert_eq!(got["action"], "keep", "{name}: {got}");
+            assert_eq!(got["reason"], reason, "{name}: {got}");
+            if n > 1 {
+                assert_no_diag_for(name, &diags, DiagnosticCode::ProbeUnavailable);
+                assert_eq!(applied.failed_steps, 0, "{name}");
+            }
+        }
+        assert!(path.exists(), "{name}");
+    }
+
+    // Pane 42 is in the mux listing; 43 and 44 are not, and the process probe says gone.
     let setup = Setup::bound();
     setup.processes.set(Presence::Absent);
     let root = setup.root();
-    // Pane 42 is in the mux listing; 43 and 44 are not, and the process probe
-    // says they are gone.
-    let live = write_tab_order(&root, 7, &[&setup.v2_marker("42"), &setup.v2_marker("43")]);
-    let dead = write_tab_order(&root, 8, &[&setup.v2_marker("43"), &setup.v2_marker("44")]);
+    let (m42, m43) = (setup.v2_marker("42"), setup.v2_marker("43"));
+    let live = write_tab_order(&root, 7, &[&m42, &m43]);
+    let dead = write_tab_order(&root, 8, &[&m43, &setup.v2_marker("44")]);
     let unclaimed = write_tab_order(&root, 9, &["17"]);
+    // A window with no tabs has closed; an empty order is the bar's last draw.
     let empty = write_tab_order(&root, 10, &[]);
-
     let (preview, _) = setup.run_sweep_preview();
-    for (win, expected) in [
-        (7, json!({"action": "keep", "reason": "present"})),
-        (8, json!({"action": "collect", "path": "tabs/8.json"})),
-        (9, json!({"reason": "no_address"})),
-        // A window with no tabs has closed; an empty order is the bar's last draw.
-        (10, json!({"action": "collect"})),
+    for (name, win, action, reason) in [
+        ("mixed live/dead", 7, "keep", Some("present")),
+        ("all absent", 8, "collect", None),
+        ("legacy id", 9, "keep", Some("no_address")),
+        ("empty order", 10, "collect", None),
     ] {
-        assert_tab_detail(&preview.details, win, &expected);
+        let pd = tab_order_detail(&preview.details, win);
+        assert_eq!(pd["action"], action, "{name}: {pd}");
+        if let Some(r) = reason {
+            assert_eq!(pd["reason"], r, "{name}: {pd}");
+        }
     }
+    let d8 = tab_order_detail(&preview.details, 8);
+    assert_eq!(d8["path"], "tabs/8.json", "all absent");
     assert!(
         live.exists() && dead.exists() && unclaimed.exists() && empty.exists(),
-        "a preview writes nothing"
-    );
-
-    let (applied, _) = setup.run_sweep_apply();
-    assert_tab_detail(&applied.details, 8, &json!({"action": "collected"}));
-    assert_tab_detail(&applied.details, 10, &json!({"action": "collected"}));
-    assert!(
-        !dead.exists() && !empty.exists(),
-        "the dead windows' orders are collected"
-    );
-    assert!(live.exists() && unclaimed.exists(), "everything else stays");
-}
-
-#[test]
-fn sweep_keeps_a_tab_order_whose_tabs_name_no_pane() {
-    let setup = Setup::new();
-    // A window holding only remote-domain panes that publish no id draws its
-    // tabs with empty pane lists; nothing in the file can show it closed.
-    let unnamed = write_tab_order_tabs(
-        &setup.root(),
-        11,
-        vec![json!({"marker_ids": [], "number": 1, "text": "remote"})],
+        "preview writes nothing"
     );
     let (applied, _) = setup.run_sweep_apply();
-    assert_tab_detail(
-        &applied.details,
-        11,
-        &json!({"action": "keep", "reason": "no_pane_named"}),
-    );
-    assert!(unnamed.exists());
-}
-
-#[test]
-fn sweep_keeps_a_tab_order_whose_panes_could_not_be_probed() {
-    let setup = Setup::bound();
-    setup.processes.set(Presence::Unavailable);
-    let unknown = write_tab_order(&setup.root(), 11, &[&setup.v2_marker("43")]);
-    let (applied, _) = setup.run_sweep_apply();
-    assert_tab_detail(
-        &applied.details,
-        11,
-        &json!({"action": "keep", "reason": "unavailable"}),
-    );
-    assert!(unknown.exists());
-}
-
-/// A tab order can outlive the records of the server it names, as when a
-/// server's incarnation records are removed by hand. There is no socket to
-/// ask, so the file is kept, but no probe failed and no later sweep could
-/// decide more, so the sweep stays complete.
-#[test]
-fn sweep_keeps_a_tab_order_naming_an_unrecorded_pane_without_calling_it_unprobed() {
-    let setup = Setup::bound();
-    let root = setup.root();
-    let address = setup.address();
-    let unrecorded_inc = format!("v2:{}:{}:7", address.realm_id, "b".repeat(64));
-    let unrecorded_realm = format!("v2:{}:{}:7", "c".repeat(64), address.incarnation_id);
-    let only_unrecorded = write_tab_order(&root, 9, &[&unrecorded_inc, &unrecorded_realm]);
-    // Sorts before the listed pane, so it is looked at first.
-    let before_present = format!("v2:{}:{}:7", address.realm_id, "0".repeat(64));
-    let with_present = write_tab_order(&root, 10, &[&before_present, &setup.v2_marker("42")]);
-    for _ in 0..2 {
-        let (applied, diagnostics) = setup.run_sweep_apply();
-        assert_tab_detail(
-            &applied.details,
-            9,
-            &json!({"action": "keep", "reason": "not_recorded"}),
-        );
-        assert_tab_detail(&applied.details, 10, &json!({"reason": "present"}));
-        assert_no_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
-        assert_eq!(applied.failed_steps, 0);
+    for (name, win) in [("all absent", 8), ("empty order", 10)] {
+        let ad = tab_order_detail(&applied.details, win);
+        assert_eq!(ad["action"], "collected", "{name}: {ad}");
     }
-    assert!(only_unrecorded.exists() && with_present.exists());
+    assert!(
+        !dead.exists() && !empty.exists() && live.exists() && unclaimed.exists(),
+        "only dead/empty orders collected"
+    );
+
+    // Remote-domain panes publish no id; empty pane lists cannot show the window closed.
+    let s = Setup::new();
+    let tabs = vec![json!({"marker_ids": [], "number": 1, "text": "remote"})];
+    let p = write_tab_order_tabs(&s.root(), 11, tabs);
+    check_keep("remote no pane", &s, 11, &p, "no_pane_named", 1);
+
+    let s = Setup::bound();
+    s.processes.set(Presence::Unavailable);
+    let p = write_tab_order(&s.root(), 11, &[&s.v2_marker("43")]);
+    check_keep("unprobed pane", &s, 11, &p, "unavailable", 1);
+
+    // Unrecorded servers stay without marking sweep incomplete; sorts before listed pane.
+    let s = Setup::bound();
+    let addr = s.address();
+    let unrec_i = format!("v2:{}:{}:7", addr.realm_id, "b".repeat(64));
+    let unrec_r = format!("v2:{}:{}:7", "c".repeat(64), addr.incarnation_id);
+    let before = format!("v2:{}:{}:7", addr.realm_id, "0".repeat(64));
+    let p9 = write_tab_order(&s.root(), 9, &[&unrec_i, &unrec_r]);
+    let p10 = write_tab_order(&s.root(), 10, &[&before, &s.v2_marker("42")]);
+    check_keep("unrecorded server", &s, 9, &p9, "not_recorded", 2);
+    check_keep("unrecorded before live", &s, 10, &p10, "present", 1);
 }
 
 #[test]

@@ -57,8 +57,8 @@ fn a_leads_observation_goes_to_lifecycle_json_and_a_childs_to_its_own_file() {
     }
 }
 
-// However much its children record, the lead's newest observation stays, and
-// its pool never gets a floor from their eviction.
+// However much its children record, the lead's newest observation stays, its
+// pool never gets a floor from their eviction, and `attention inspect` agrees.
 #[test]
 fn more_child_observations_than_a_pool_holds_leave_the_leads_newest_in_place() {
     let fx = claude();
@@ -73,15 +73,29 @@ fn more_child_observations_than_a_pool_holds_leave_the_leads_newest_in_place() {
         general.get("retention_floor_mono_ns").is_none(),
         "{general}"
     );
-    assert!(
-        general_obs(&lead_snap)
-            .iter()
-            .any(|i| i["kind"] == "response_finished" && i["observed_mono_ns"] == mono(300)),
-        "{general}"
-    );
+    let has_stop = general_obs(&lead_snap)
+        .iter()
+        .any(|i| i["kind"] == "response_finished" && i["observed_mono_ns"] == mono(300));
+    assert!(has_stop, "{general}");
     let children = fx.json("children-lifecycle.json");
     assert_eq!(general_obs(&children).len(), 64);
     assert!(children["pools"]["general"]["retention_floor_mono_ns"].is_string());
+
+    // `attention inspect` surfaces the same lead Stop, capped child pool, and child-only floor.
+    let lc = available_lifecycle(&fx);
+    let in_inspect = lc
+        .observations
+        .iter()
+        .any(|p| p.pool == "general" && p.observation.observed_mono_ns == mono(300));
+    assert!(in_inspect);
+    let child_count = lc
+        .observations
+        .iter()
+        .filter(|p| p.pool == "child_general")
+        .count();
+    assert_eq!(child_count, 64);
+    let floor_keys: Vec<_> = lc.retention_floors.keys().collect();
+    assert_eq!(floor_keys, ["child_general"]);
 }
 
 /// Records the lead's tool call at 300, then adds a child's observation at 350
@@ -107,25 +121,16 @@ fn older_lifecycle_json(fx: &Fixture) -> PathBuf {
 
 // A `lifecycle.json` written before children had their own file holds both
 // actors' observations. A child's next observation goes to the children's file
-// and leaves the old one as it is: nothing is moved.
+// without moving or editing the old one, and inspect reads the lead's
+// observation from it and the children's from their own file without a diagnostic.
 #[test]
-fn a_childs_observation_leaves_an_older_lifecycle_json_as_it_is() {
+fn older_lifecycle_json_stays_untouched_and_inspect_filters_its_child_entry() {
     let fx = claude();
     let path = older_lifecycle_json(&fx);
     let before = fs::read(&path).unwrap();
     child_ev(&fx, "PreToolUse", "child-a", 400);
     assert_eq!(fs::read(&path).unwrap(), before);
     assert!(fx.has("children-lifecycle.json"));
-}
-
-// Such a file stays valid: inspect shows it available with the lead's
-// observation, and the children's from their own file, and leaves out the
-// child's observation it holds without a diagnostic.
-#[test]
-fn inspect_reads_an_older_lifecycle_json_without_the_childs_observation_it_holds() {
-    let fx = claude();
-    older_lifecycle_json(&fx);
-    child_ev(&fx, "PreToolUse", "child-a", 400);
     let lc = available_lifecycle(&fx);
     assert!(lc.diagnostics.is_empty(), "{:?}", lc.diagnostics);
     let entries: Vec<_> = lc
@@ -143,9 +148,10 @@ fn inspect_reads_an_older_lifecycle_json_without_the_childs_observation_it_holds
 }
 
 // The children's file is the only one a child's observation reads, and the
-// lead's observations never read it.
+// lead's observations never read it; oversized files past the lifecycle bound
+// are also quarantined and started again.
 #[test]
-fn a_corrupt_childrens_file_is_started_again_and_leaves_the_leads_alone() {
+fn a_corrupt_or_oversized_childrens_file_is_started_again_and_leaves_the_leads_alone() {
     let fx = claude();
     child_ev(&fx, "PreToolUse", "child-a", 300);
     let children = fx.write("children-lifecycle.json", b"{not json");
@@ -178,12 +184,8 @@ fn a_corrupt_childrens_file_is_started_again_and_leaves_the_leads_alone() {
             .iter()
             .any(|id| id == "child-b")
     );
-}
 
-// A children's file is as large as a lead's may be, and no larger, whatever
-// the general record bound allows.
-#[test]
-fn the_childrens_file_is_read_under_the_lifecycle_bound() {
+    // A children's file is bounded by lifecycle_max_json_bytes, not max_json_bytes.
     let fx = claude();
     child_ev(&fx, "PreToolUse", "child-a", 300);
     let path = fx.file("children-lifecycle.json");
@@ -192,12 +194,8 @@ fn the_childrens_file_is_read_under_the_lifecycle_bound() {
     let mut padded = fs::read(&path).unwrap();
     padded.resize(limits.lifecycle_max_json_bytes + 1, b' ');
     fs::write(&path, &padded).unwrap();
-    // Read as a valid file, it would have kept its observation and gained
-    // the new one; read as too large, it is invalid and started again.
-    assert_eq!(
-        child_ev(&fx, "PreToolUse", "child-a", 400).disposition,
-        Disposition::Applied
-    );
+    let res = child_ev(&fx, "PreToolUse", "child-a", 400);
+    assert_eq!(res.disposition, Disposition::Applied);
     assert_quarantined(&path, Some(&padded));
     let snap = fx.json("children-lifecycle.json");
     let obs = general_obs(&snap);
@@ -307,21 +305,8 @@ pub(super) fn two_file_cases() -> Vec<(
     ]
 }
 
-fn assembled_view(case: &str) -> LifecycleView {
-    let (_, lead, children) = two_file_cases()
-        .into_iter()
-        .find(|(n, _, _)| *n == case)
-        .expect("case");
-    LifecycleView::assemble(
-        lead.as_ref(),
-        children.as_ref(),
-        Some("99999999999999999999"),
-        vec![],
-    )
-}
-
 #[track_caller]
-fn assert_shown(view: &LifecycleView, expected: &[(u64, &str)]) {
+fn assert_shown(case_name: &str, view: &LifecycleView, expected: &[(u64, &str)]) {
     let got: Vec<_> = view
         .observations
         .iter()
@@ -336,7 +321,7 @@ fn assert_shown(view: &LifecycleView, expected: &[(u64, &str)]) {
         .iter()
         .map(|(id, pool)| (format!("{id:012}"), *pool))
         .collect();
-    assert_eq!(got, want);
+    assert_eq!(got, want, "{case_name}");
 }
 
 fn floors_map(pairs: &[(&str, u64)]) -> BTreeMap<String, String> {
@@ -346,124 +331,88 @@ fn floors_map(pairs: &[(&str, u64)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-// A child's observation in `lifecycle.json` opens no request and adds no
-// diagnostic, and the file still reads as the lead's evidence.
 #[test]
-fn a_childs_observation_in_lifecycle_json_is_left_out_without_a_diagnostic() {
-    let view = assembled_view("a lifecycle file holding children's observations and a floor");
-    assert_shown(&view, &[(1, "general")]);
-    assert!(view.requests.is_empty() && view.diagnostics.is_empty() && view.snapshot_id.is_some());
-    assert_eq!(view.retention_floors, floors_map(&[("lead_general", 20)]));
+fn two_file_assembly_separates_lead_and_child_observations_and_floors() {
+    type AssemblyExpect<'a> = (&'a [(u64, &'a str)], &'a [(&'a str, u64)], bool);
+    let both: &[(u64, &str)] = &[(1, "general"), (3, "child_general")];
+    for (name, lead, children) in two_file_cases() {
+        let (shown, floors, has_id): AssemblyExpect<'_> = match name {
+            // A child's observation in `lifecycle.json` opens no request and adds no
+            // diagnostic, and the file still reads as the lead's evidence.
+            "a lifecycle file holding children's observations and a floor" => {
+                (&[(1, "general")], &[("lead_general", 20)], true)
+            }
+            // Children's observations are shown only from the children's file, whatever a
+            // copy in `lifecycle.json` holds: one observed later than the children's copy,
+            // and one observed at the same instant with different content, are both left out.
+            "children's observations in both files" => (
+                &[(1, "general"), (5, "child_general"), (3, "child_general")],
+                &[],
+                true,
+            ),
+            "only the children's file" => (&[(3, "child_general")], &[], false),
+            // Each file's floor appears under its own key, and no key stands for both.
+            "request floors in both files" => {
+                (both, &[("child_requests", 9), ("lead_requests", 5)], true)
+            }
+            "a request floor in the children's file only" => (both, &[("child_requests", 9)], true),
+            _ => unreachable!("unexpected two_file_cases entry: {name}"),
+        };
+        let now = Some("99999999999999999999");
+        let view = LifecycleView::assemble(lead.as_ref(), children.as_ref(), now, vec![]);
+        assert!(
+            view.diagnostics.is_empty() && view.requests.is_empty(),
+            "{name}: {:?}",
+            view.diagnostics
+        );
+        assert_shown(name, &view, shown);
+        assert_eq!(view.retention_floors, floors_map(floors), "{name}");
+        assert_eq!(
+            view.snapshot_id.is_some(),
+            has_id,
+            "{name}: lead snapshot id"
+        );
+    }
 }
 
-// Children's observations are shown only from the children's file, whatever a
-// copy in `lifecycle.json` holds: one observed later than the children's copy,
-// and one observed at the same instant with different content, are both left
-// out.
 #[test]
-fn the_childrens_observations_come_only_from_the_childrens_file() {
-    let view = assembled_view("children's observations in both files");
-    assert_shown(
-        &view,
-        &[(1, "general"), (5, "child_general"), (3, "child_general")],
-    );
-    assert!(view.diagnostics.is_empty());
-}
-
-#[test]
-fn the_childrens_file_alone_is_shown_and_names_no_snapshot() {
-    let view = assembled_view("only the children's file");
-    assert_shown(&view, &[(3, "child_general")]);
-    assert!(view.diagnostics.is_empty());
-    assert_eq!(
-        view.snapshot_id, None,
-        "the snapshot id is the lead's file's"
-    );
-}
-
-// Each file's floor appears under its own key, and no key stands for both.
-#[test]
-fn each_files_floor_is_named_for_its_file() {
-    assert_eq!(
-        assembled_view("request floors in both files").retention_floors,
-        floors_map(&[("child_requests", 9), ("lead_requests", 5)])
-    );
-    assert_eq!(
-        assembled_view("a request floor in the children's file only").retention_floors,
-        floors_map(&[("child_requests", 9)])
-    );
-}
-
-// A provider that runs no sub-agents has no children's file to read, and a
-// stray one changes nothing, as in the plugin.
-#[test]
-fn inspect_reads_no_childrens_file_for_a_provider_without_sub_agents() {
+fn inspect_two_file_resilience_across_providers_and_corrupt_or_missing_files() {
+    use DiagnosticCode::RecordInvalid;
+    use LifecycleAvailability::{Available, Invalid};
+    let assert_lc = |name: &str, fx: &Fixture, pools: &[&str]| {
+        let lc = fx.facts().lifecycle;
+        let got: Vec<_> = lc.observations.iter().map(|p| p.pool.as_str()).collect();
+        assert_eq!(got, pools, "{name}");
+        lc
+    };
+    // A provider that runs no sub-agents has no children's file to read, and a
+    // stray one changes nothing, as in the plugin.
     let fx = Fixture::started("pi", SESSION);
     fs::create_dir_all(fx.dir()).unwrap();
     fx.write("children-lifecycle.json", b"{not json");
-    let lc = fx.facts().lifecycle;
-    assert!(lc.diagnostics.is_empty(), "{:?}", lc.diagnostics);
-    assert_ne!(lc.availability, LifecycleAvailability::Invalid);
-}
+    let lc = assert_lc("pi stray children", &fx, &[]);
+    assert!(lc.availability != Invalid && lc.diagnostics.is_empty());
 
-// What `attention inspect` shows once a child has recorded more than its
-// pool holds.
-#[test]
-fn inspect_keeps_the_leads_newest_past_more_child_observations_than_a_pool_holds() {
-    let fx = claude();
-    lead_ev(&fx, "Stop", 300);
-    for i in 0..100 {
-        child_ev(&fx, "PreToolUse", "child-a", 1_000 + i);
-    }
-    let lc = available_lifecycle(&fx);
-    assert!(
-        lc.observations
-            .iter()
-            .any(|p| p.pool == "general" && p.observation.observed_mono_ns == mono(300))
-    );
-    assert_eq!(
-        lc.observations
-            .iter()
-            .filter(|p| p.pool == "child_general")
-            .count(),
-        64
-    );
-    assert_eq!(
-        lc.retention_floors.keys().collect::<Vec<_>>(),
-        ["child_general"]
-    );
-}
-
-#[test]
-fn inspect_shows_a_binding_whose_only_lifecycle_evidence_is_its_childrens() {
     let fx = claude();
     child_ev(&fx, "PreToolUse", "child-a", 300);
     let _ = fs::remove_file(fx.file("lifecycle.json"));
-    let lc = available_lifecycle(&fx);
-    assert_eq!(lc.observations.len(), 1);
-    assert_eq!(lc.observations[0].pool, "child_general");
-}
+    assert_eq!(
+        assert_lc("only children", &fx, &["child_general"]).availability,
+        Available
+    );
 
-#[test]
-fn inspect_shows_the_leads_evidence_past_a_corrupt_childrens_file_and_says_so() {
     let fx = claude();
     child_ev(&fx, "PreToolUse", "child-a", 300);
     fx.write("children-lifecycle.json", b"{not json");
     lead_ev(&fx, "PreToolUse", 400);
-    let lc = available_lifecycle(&fx);
-    assert_eq!(lc.observations.len(), 1);
-    assert_eq!(lc.observations[0].pool, "general");
-    assert_eq!(lc.diagnostics.len(), 1, "{:?}", lc.diagnostics);
-    assert_eq!(lc.diagnostics[0].code, DiagnosticCode::RecordInvalid);
-}
+    let lc = assert_lc("corrupt children", &fx, &["general"]);
+    assert_eq!(lc.availability, Available);
+    let codes: Vec<_> = lc.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, [RecordInvalid]);
 
-#[test]
-fn inspect_shows_no_childrens_evidence_while_the_leads_file_is_corrupt() {
     let fx = claude();
     lead_ev(&fx, "PreToolUse", 300);
     child_ev(&fx, "PreToolUse", "child-a", 400);
     fx.write("lifecycle.json", b"{not json");
-    let lc = fx.facts().lifecycle;
-    assert_eq!(lc.availability, LifecycleAvailability::Invalid);
-    assert!(lc.observations.is_empty());
+    assert_eq!(assert_lc("corrupt lead", &fx, &[]).availability, Invalid);
 }

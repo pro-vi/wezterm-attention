@@ -181,8 +181,8 @@ impl Obs {
 }
 
 #[track_caller]
-fn assert_unavailable_with_baseline(output: &Output, baseline: &Value) {
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+fn assert_unavailable_with_baseline(case: &str, output: &Output, baseline: &Value) {
+    assert_eq!(output.status.code(), Some(1), "{case}: {output:?}");
     let r = &baseline["result"];
     assert_fields(
         &stdout_json(output),
@@ -253,61 +253,88 @@ fn a_follower_produced_end_is_a_turn_end_like_any_other() {
 }
 
 #[test]
-fn an_answer_names_its_call_and_answers_the_call_filter() {
+fn an_answer_matches_its_own_call_filter_and_excludes_others() {
     let obs = Obs::codex();
-    let stream = obs.baseline(filters());
-    obs.async_question("call_q", 300);
-    obs.async_answer("call_q", 400);
-    let answer = stream.poll(&obs);
-    let answered = answer
-        .events
-        .iter()
-        .find(|e| e.event == "answer")
-        .expect("answer");
-    assert_fields(
-        answered,
-        json!({"tool_call_id": "call_q", "question_index": 0}),
-    );
-}
-
-#[test]
-fn an_answer_to_another_call_does_not_match_the_call_filter() {
-    let obs = Obs::codex();
-    let stream = obs.baseline(ObserveFilters {
+    let all = obs.baseline(filters());
+    let other = obs.baseline(ObserveFilters {
         call: Some("call_other".into()),
         ..filters()
     });
-    obs.async_answer("call_q", 300);
-    assert!(stream.poll(&obs).events.iter().all(|e| e.event != "answer"));
+    obs.async_question("call_q", 300);
+    obs.async_answer("call_q", 400);
+    let answered = all
+        .poll(&obs)
+        .events
+        .into_iter()
+        .find(|e| e.event == "answer")
+        .expect("answer");
+    assert_fields(
+        &answered,
+        json!({"tool_call_id": "call_q", "question_index": 0}),
+    );
+    assert!(other.poll(&obs).events.iter().all(|e| e.event != "answer"));
 }
 
 #[test]
-fn retention_past_the_cursor_is_a_gap_not_the_survivors() {
+fn observe_gap_detection_across_retention_floors_and_prompt_records() {
+    let assert_gap = |name: &str, answer: ObserveAnswer| {
+        assert_eq!(answer.outcome, ObserveOutcome::Gap, "{name}");
+        assert!(answer.cursor.is_none(), "{name}: gap ends cursor chain");
+        assert!(!answer.outcome.complete(), "{name}");
+    };
+    // Retention past cursor, and a late observation evicted below the cursor's
+    // newest stamp, both move the floor and end the cursor chain.
+    for (name, clear_obs, floor) in [
+        ("retention past cursor", true, 999),
+        ("floor below highest stamp", false, 200),
+    ] {
+        let obs = Obs::codex();
+        obs.prompt("go", 300);
+        let stream = obs.baseline(filters());
+        obs.edit_snapshot(|s| {
+            if clear_obs {
+                s.pools.general.observations.clear();
+            }
+            s.pools.general.retention_floor_mono_ns = Some(ns20(floor));
+        });
+        assert_gap(name, stream.poll(&obs));
+    }
+
+    // Floor moving between polls is a gap, not a timeout.
     let obs = Obs::codex();
     obs.prompt("go", 300);
     let stream = obs.baseline(filters());
-    obs.edit_snapshot(|s| {
-        s.pools.general.observations.clear();
-        s.pools.general.retention_floor_mono_ns = Some(ns20(999));
+    let path = obs.file("lifecycle.json");
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        let mut s: LifecycleSnapshot = read_json_file(&path);
+        s.pools.general.retention_floor_mono_ns = Some(ns20(200));
+        atomic_replace(&path, &json!(s)).unwrap();
     });
-    let answer = stream.poll(&obs);
-    assert_eq!(answer.outcome, ObserveOutcome::Gap);
-    assert!(answer.cursor.is_none(), "a gap ends the cursor chain");
-    assert!(!answer.outcome.complete());
-}
+    assert_gap(
+        "floor moving between polls",
+        stream.wait(&obs, Duration::from_secs(3)),
+    );
+    writer.join().unwrap();
 
-#[test]
-fn a_floor_that_moved_below_the_highest_stamp_is_still_a_gap() {
-    // A late observation stamped below the cursor's newest can arrive
-    // and be evicted while a newer one stays: the floor moved, so the
-    // chain ends instead of returning the survivors as if complete.
+    // An absent prompt record is not a gap when it never existed.
     let obs = Obs::codex();
     obs.prompt("go", 300);
-    let stream = obs.baseline(filters());
-    obs.edit_snapshot(|s| s.pools.general.retention_floor_mono_ns = Some(ns20(200)));
-    let answer = stream.poll(&obs);
-    assert_eq!(answer.outcome, ObserveOutcome::Gap);
-    assert!(answer.cursor.is_none());
+    fs::remove_file(obs.file("prompts.json")).unwrap();
+    let absent = obs.baseline(filters()).poll(&obs);
+    assert_eq!(absent.outcome, ObserveOutcome::Timeout);
+
+    // Replacing prompts.json without answers the chain already reported is a gap,
+    // even well under 64 answers.
+    let obs = Obs::codex();
+    let mut stream = obs.baseline(filters());
+    obs.async_question("call_q", 300);
+    obs.async_answer("call_q", 400);
+    let answered = stream.poll(&obs);
+    assert_eq!(answered.outcome, ObserveOutcome::Events);
+    stream.advance(&answered);
+    obs.edit_prompts(|p| p.answers.clear());
+    assert_gap("answers missing from replacement", stream.poll(&obs));
 }
 
 #[test]
@@ -350,27 +377,63 @@ fn a_prompt_seen_only_in_the_prompt_record_is_not_reported_twice() {
 }
 
 #[test]
-fn a_replaced_binding_and_an_unreadable_lifecycle_are_their_own_outcomes() {
-    let obs = Obs::codex();
+fn observe_binding_replaced_and_unavailable_outcomes_preserve_cursor_and_scope() {
     // A scope naming a binding that is not the current one.
+    let obs = Obs::codex();
     let wrong = obs.setup.scope(Some("d".repeat(64)));
-    let answer = obs.observe_raw(&wrong, &filters(), None);
     assert_fields(
-        &answer,
+        &obs.observe_raw(&wrong, &filters(), None),
         json!({
             "outcome": "binding_replaced", "scope_relation": "binding_changed",
             "current_binding_id": binding_id("codex", SESSION, obs.launch_id()),
         }),
     );
-    // A lifecycle file that cannot be used: unavailable, and the caller's
-    // cursor is handed back unchanged to retry from.
+
+    // The launch's pointer now selects another binding whose records cannot be
+    // read: resuming with an unpinned scope + cursor still names the replacement.
+    let obs = Obs::codex();
+    let stream = obs.baseline(filters());
+    let replacement = "d".repeat(64);
+    patch_json_file(&obs.launch_dir().join("current-binding.json"), |p| {
+        p["binding_id"] = json!(replacement)
+    });
+    let other = obs.dir().parent().unwrap().join(&replacement);
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("lifecycle.json"), "invalid").unwrap();
+    assert_fields(
+        &obs.observe_raw(&obs.setup.scope(None), &filters(), Some(&stream.cursor)),
+        json!({"outcome": "binding_replaced", "current_binding_id": replacement}),
+    );
+
+    // An unreadable lifecycle returns unavailable with the caller's cursor and
+    // pinned scope across direct polls, CLI resume, and blocking CLI calls.
+    let obs = Obs::codex();
     let stream = obs.baseline(filters());
     obs.write("lifecycle.json", "invalid");
-    let answer = stream.poll(&obs);
     assert_fields(
-        &answer,
+        &stream.poll(&obs),
         json!({"outcome": "unavailable", "cursor": stream.encoded}),
     );
+    for (name, blocking) in [("cli resume", false), ("cli blocking", true)] {
+        let obs = Obs::codex();
+        let scope = obs.cli_scope();
+        let baseline = obs.cli_ok(&[], &scope);
+        let out = if blocking {
+            let path = obs.file("lifecycle.json");
+            let writer = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(500));
+                fs::write(path, "invalid").unwrap();
+            });
+            let out = obs.cli(&["--timeout-ms", "5000"], &scope);
+            writer.join().unwrap();
+            out
+        } else {
+            let cursor = baseline["result"]["cursor"].as_str().unwrap();
+            obs.write("lifecycle.json", "invalid");
+            obs.cli(&["--since", cursor], &scope)
+        };
+        assert_unavailable_with_baseline(name, &out, &baseline);
+    }
 }
 
 #[test]
@@ -398,97 +461,6 @@ fn observe_cli_baseline_events_and_usage_errors() {
         let out = obs.cli(options, &scope);
         assert_eq!(out.status.code(), Some(2), "{options:?}: {out:?}");
     }
-}
-
-#[test]
-fn an_unavailable_resume_keeps_its_cursor_pinned_scope() {
-    let obs = Obs::codex();
-    let scope = obs.cli_scope();
-    let baseline = obs.cli_ok(&[], &scope);
-    let cursor = baseline["result"]["cursor"].as_str().unwrap();
-    obs.write("lifecycle.json", "invalid");
-    assert_unavailable_with_baseline(&obs.cli(&["--since", cursor], &scope), &baseline);
-}
-
-#[test]
-fn an_unavailable_blocking_call_keeps_its_baseline_scope() {
-    let obs = Obs::codex();
-    let scope = obs.cli_scope();
-    let baseline = obs.cli_ok(&[], &scope);
-    let path = obs.file("lifecycle.json");
-    let writer = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(500));
-        fs::write(path, "invalid").unwrap();
-    });
-    let out = obs.cli(&["--timeout-ms", "5000"], &scope);
-    writer.join().unwrap();
-    assert_unavailable_with_baseline(&out, &baseline);
-}
-
-#[test]
-fn a_floor_moving_between_polls_is_a_gap_not_a_timeout() {
-    let obs = Obs::codex();
-    obs.prompt("go", 300);
-    let stream = obs.baseline(filters());
-    let path = obs.file("lifecycle.json");
-    let writer = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(200));
-        let mut s: LifecycleSnapshot = read_json_file(&path);
-        s.pools.general.retention_floor_mono_ns = Some(ns20(200));
-        atomic_replace(&path, &json!(s)).unwrap();
-    });
-    let answer = stream.wait(&obs, Duration::from_secs(3));
-    writer.join().unwrap();
-    assert_eq!(answer.outcome, ObserveOutcome::Gap);
-}
-
-#[test]
-fn an_absent_prompt_record_is_not_a_gap_when_it_never_existed() {
-    let obs = Obs::codex();
-    obs.prompt("go", 300);
-    fs::remove_file(obs.file("prompts.json")).unwrap();
-    assert_eq!(
-        obs.baseline(filters()).poll(&obs).outcome,
-        ObserveOutcome::Timeout
-    );
-}
-
-#[test]
-fn answers_missing_from_a_small_replacement_record_are_a_gap() {
-    let obs = Obs::codex();
-    let mut stream = obs.baseline(filters());
-    obs.async_question("call_q", 300);
-    obs.async_answer("call_q", 400);
-    let answered = stream.poll(&obs);
-    assert_eq!(answered.outcome, ObserveOutcome::Events);
-    stream.advance(&answered);
-    // The prompt record is replaced by one that no longer holds the
-    // answer the chain already reported, at well under 64 answers.
-    obs.edit_prompts(|p| p.answers.clear());
-    assert_eq!(stream.poll(&obs).outcome, ObserveOutcome::Gap);
-}
-
-#[test]
-fn a_replacement_is_named_even_when_its_records_are_unreadable() {
-    let obs = Obs::codex();
-    let stream = obs.baseline(filters());
-    // The caller resumes with the scope it originally asked with —
-    // unpinned — plus the cursor; the binding comes from the cursor.
-    let unpinned = obs.setup.scope(None);
-    // The launch's pointer now selects another binding, whose records
-    // cannot be read: that must not hide the replacement.
-    let replacement = "d".repeat(64);
-    patch_json_file(&obs.launch_dir().join("current-binding.json"), |p| {
-        p["binding_id"] = json!(replacement)
-    });
-    let other = obs.dir().parent().unwrap().join(&replacement);
-    fs::create_dir_all(&other).unwrap();
-    fs::write(other.join("lifecycle.json"), "invalid").unwrap();
-    let answer = obs.observe_raw(&unpinned, &filters(), Some(&stream.cursor));
-    assert_fields(
-        &answer,
-        json!({"outcome": "binding_replaced", "current_binding_id": replacement}),
-    );
 }
 
 #[test]

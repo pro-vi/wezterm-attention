@@ -9,64 +9,50 @@ fn write_tab_text(root: &Path, window_id: u64, text: &str) -> PathBuf {
     )
 }
 
-/// Tab text is drawn into a terminal by whoever reads it back, so a C1 control
-/// such as U+009B (a one-character CSI) is as unsafe as ESC. Every character
-/// Rust calls a control is refused, not only the C0 range.
+/// Invalid tab-order records are refused with `record_invalid` without hiding
+/// valid windows: every character Rust calls a control (including C1 U+009B
+/// CSI and U+0085, not just C0) is unsafe to draw into a terminal, and
+/// `"source": null` is refused in schema 1 as in schema 2.
 #[test]
-fn tab_text_with_any_control_character_is_refused() {
-    let scratch = Scratch::new();
-    let root = scratch.0.join("state");
-    for (window_id, text) in [
-        (1, "plain"),
-        (2, "csi \u{9b}31m"),
-        (3, "next line \u{85}"),
-        (4, "escape \u{1b}[31m"),
-        (5, "delete \u{7f}"),
-    ] {
-        write_tab_text(&root, window_id, text);
-    }
-    let (windows, diagnostics) = read_tab_publications(&root).expect("tab publications");
-    assert_eq!(
-        windows.iter().map(|w| w.window_id).collect::<Vec<_>>(),
-        vec![1]
-    );
-    assert_eq!(
-        diagnostics_of(&diagnostics, DiagnosticCode::RecordInvalid).len(),
-        4
-    );
-    assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
-}
-
-/// A tab order names its GUI source only from schema 2 on, and names it in
-/// full. A `"source": null` is a source that is not one: refused in a schema
-/// 1 file as in a schema 2 one, rather than read as no source.
-#[test]
-fn a_null_tab_source_is_refused_in_either_schema() {
-    let scratch = Scratch::new();
-    let root = scratch.0.join("state");
-    let tabs = root.join("tabs");
-    let incarnation = "b".repeat(64);
-    for (name, schema) in [("7".to_owned(), 1), (format!("{incarnation}-8"), 2)] {
-        let window_id: u64 = name.rsplit('-').next().unwrap().parse().unwrap();
-        write_json(
-            &tabs.join(format!("{name}.json")),
-            &json!({
-                "schema": schema, "window_id": window_id, "published_at_ms": 1,
-                "tabs": [], "source": null
-            }),
+fn invalid_tab_orders_are_refused_without_hiding_valid_windows() {
+    // (name, null_source, valid_window, invalid_count)
+    let cases = [("control chars", false, 1, 4), ("null source", true, 9, 2)];
+    for (name, null_source, valid_window, invalid_count) in cases {
+        let scratch = Scratch::new();
+        let root = scratch.0.join("state");
+        if null_source {
+            let tabs = root.join("tabs");
+            let v2 = format!("{}-8", "b".repeat(64));
+            for (file, schema, win) in [("7", 1, 7), (v2.as_str(), 2, 8)] {
+                let body = json!({
+                    "schema": schema, "window_id": win,
+                    "published_at_ms": 1, "tabs": [], "source": null
+                });
+                write_json(&tabs.join(format!("{file}.json")), &body);
+            }
+            write_tab_text(&root, 9, "plain");
+        } else {
+            let rows = [
+                (1, "plain"),
+                (2, "csi \u{9b}31m"),
+                (3, "next line \u{85}"),
+                (4, "escape \u{1b}[31m"),
+                (5, "delete \u{7f}"),
+            ];
+            for (win, text) in rows {
+                write_tab_text(&root, win, text);
+            }
+        }
+        let (windows, diags) = read_tab_publications(&root).expect("tab publications");
+        let ids: Vec<u64> = windows.iter().map(|w| w.window_id).collect();
+        let invalid = diagnostics_of(&diags, DiagnosticCode::RecordInvalid).len();
+        assert_eq!(ids, vec![valid_window], "{name}");
+        assert_eq!(
+            (invalid, diags.len()),
+            (invalid_count, invalid_count),
+            "{name}: {diags:?}"
         );
     }
-    write_tab_text(&root, 9, "plain");
-    let (windows, diagnostics) = read_tab_publications(&root).expect("tab publications");
-    assert_eq!(
-        windows.iter().map(|w| w.window_id).collect::<Vec<_>>(),
-        vec![9]
-    );
-    assert_eq!(
-        diagnostics_of(&diagnostics, DiagnosticCode::RecordInvalid).len(),
-        2
-    );
-    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
 }
 
 /// A `tabs/` that is a symlink points the tab-order collection at a directory

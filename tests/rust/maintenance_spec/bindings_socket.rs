@@ -178,18 +178,6 @@ fn typed_reads_distinguish_missing_io_invalid_and_future_without_changing_wrappe
 }
 
 #[test]
-fn bindings_socket_read_failures_are_not_empty_success() {
-    let setup = Setup::new();
-    let (scope, _, _) = setup.read_socket_bindings();
-    write_bytes(&setup.incarnation_dir(&scope), "not a directory");
-    let (_, rows, diagnostics) = setup.read_socket_bindings();
-    assert!(rows.is_empty() && !diagnostics.is_empty());
-    let (code, response, _) = setup.cli_json(&["bindings", "--socket", setup.socket(), "--json"]);
-    assert_eq!(code, Some(1));
-    assert_eq!(response["complete"], false);
-}
-
-#[test]
 fn bindings_socket_rebirth_discards_rows() {
     let setup = Setup::bound();
     let alias = setup._scratch.0.join("alias.sock");
@@ -299,24 +287,38 @@ fn publish_rejects_the_removed_realm_selector() {
     assert_eq!(status.code(), Some(1));
 }
 
+/// Truncation is explicit (exit 1, `complete: false`, stderr line naming
+/// returned/scanned) in both socket and legacy modes; stderr stays empty when
+/// no rows were dropped (`--all`, fitting limit, or selective filter).
 #[test]
-fn socket_truncation_is_explicit_and_legacy_shape_is_preserved() {
+fn truncation_and_stderr_reporting_matrix() {
     let setup = Setup::bound();
     setup.start_session("session-b", "clear", 300);
     let bin = setup.fake_wezterm_rows(r#"[{"pane_id":"42"}]"#);
-    for socket_mode in [true, false] {
-        let (code, response, stderr) =
-            run_bindings_mode(&setup, &bin, socket_mode, &["--limit", "1", "--json"]);
-        assert_eq!(code, Some(1));
-        assert_json_subset(
-            &response,
-            &json!({"complete": false, "result": {"scanned": 2, "returned": 1}}),
-        );
-        assert_eq!(response["result"].get("scope").is_some(), socket_mode);
-        assert_eq!(
-            stderr.trim(),
-            "attention bindings: returned 1 of 2; raise or drop --limit"
-        );
+    let lim1: &[&str] = &["--limit", "1", "--json"];
+    let codex: &[&str] = &["--json", "--limit", "1", "--provider", "codex"];
+    // (name, socket_mode, args, complete)
+    let cases: [(&str, bool, &[&str], bool); 5] = [
+        ("socket limit 1", true, lim1, false),
+        ("legacy limit 1", false, lim1, false),
+        ("all rows", false, &["--json", "--all"], true),
+        ("limit fits", false, &["--json", "--limit", "2"], true),
+        ("provider filter", false, codex, true),
+    ];
+    for (name, sock, args, complete) in cases {
+        let (code, resp, stderr) = run_bindings_mode(&setup, &bin, sock, args);
+        assert_eq!(resp["complete"], complete, "{name}: {resp}");
+        assert_eq!(resp["result"]["truncated"], !complete, "{name}");
+        assert_eq!(resp["result"].get("scope").is_some(), sock, "{name}");
+        if !complete {
+            let msg = "attention bindings: returned 1 of 2; raise or drop --limit";
+            assert_eq!(code, Some(1), "{name}: {resp}");
+            assert_eq!(resp["result"]["scanned"], 2, "{name}");
+            assert_eq!(resp["result"]["returned"], 1, "{name}");
+            assert_eq!(stderr.trim(), msg, "{name}");
+        } else {
+            assert!(stderr.is_empty(), "{name}: {stderr}");
+        }
     }
 }
 
@@ -336,31 +338,6 @@ fn a_truncated_answer_is_still_printed_when_stderr_cannot_be_written() {
     );
     assert_eq!(code, Some(1));
     assert_eq!(response["result"]["returned"], 1);
-}
-
-/// The stderr line fires only when rows were dropped: not for `--all`, not for
-/// a limit the matches fit under, and not for a filter that left few rows.
-#[test]
-fn only_a_query_that_dropped_rows_says_so_on_stderr() {
-    let setup = Setup::bound();
-    setup.start_session("session-b", "clear", 300);
-    let bin = setup.fake_wezterm_rows(r#"[{"pane_id":"42"}]"#);
-    for (args, complete) in [
-        (&["bindings", "--json", "--all"][..], true),
-        (&["bindings", "--json", "--limit", "2"], true),
-        (
-            &["bindings", "--json", "--limit", "1", "--provider", "codex"],
-            true,
-        ),
-        (&["bindings", "--json", "--limit", "1"], false),
-    ] {
-        let (_, response, stderr) = setup.cli_with_path(&bin, args);
-        assert_json_subset(
-            &response,
-            &json!({"complete": complete, "result": {"truncated": !complete}}),
-        );
-        assert_eq!(stderr.is_empty(), complete, "{args:?}: {stderr}");
-    }
 }
 
 /// A realm-wide answer lists every diagnostic, however many, and is still
@@ -388,77 +365,88 @@ fn realm_wide_diagnostics_are_all_listed_and_never_make_the_rows_incomplete() {
 }
 
 #[test]
-fn selected_invalid_future_and_unreadable_binding_records_degrade_the_query() {
-    let setup = Setup::bound();
-    let binding = setup.binding_dir().join("binding.json");
-    let assert_degraded = || {
-        let (_, rows, diagnostics) = setup.read_socket_bindings();
-        assert!(rows.is_empty() && !diagnostics.is_empty());
-    };
-    for bytes in [b"invalid".as_slice(), br#"{"schema":99}"#.as_slice()] {
-        fs::write(&binding, bytes).unwrap();
-        assert_degraded();
+fn socket_mode_degraded_and_unreadable_queries() {
+    #[track_caller]
+    fn degraded(setup: &Setup, name: &str, want_rows: usize) -> Vec<Diagnostic> {
+        let (_, rows, diags) = setup.read_socket_bindings();
+        assert_eq!(rows.len(), want_rows, "{name}: {rows:?}");
+        assert!(!diags.is_empty(), "{name}");
+        diags
     }
+    #[track_caller]
+    fn cli_incomplete(setup: &Setup, name: &str, dir_override: Option<&str>) {
+        let mut cmd = setup.command();
+        if let Some(dir) = dir_override {
+            cmd.env("WEZTERM_ATTENTION_DIR", dir);
+        }
+        let args = ["bindings", "--socket", setup.socket(), "--json"];
+        let (code, resp, _) = run_json(cmd.args(args));
+        if dir_override.is_none() {
+            assert_eq!(code, Some(1), "{name}: {resp}");
+        } else {
+            assert_ne!(code, Some(0), "{name}: {resp}");
+        }
+        assert_eq!(resp["complete"], false, "{name}: {resp}");
+    }
+
+    // Corrupted, future-schema, or directory-replaced binding.json degrades the query.
+    let s = Setup::bound();
+    let binding = s.binding_dir().join("binding.json");
+    for (name, bytes) in [
+        ("invalid", b"invalid".as_slice()),
+        ("future", br#"{"schema":99}"#.as_slice()),
+    ] {
+        fs::write(&binding, bytes).unwrap();
+        degraded(&s, name, 0);
+    }
+    // A directory named binding.json must fail as a selected record, not look empty.
     fs::remove_file(&binding).unwrap();
     fs::create_dir(&binding).unwrap();
-    // A directory named binding.json must be read as a failed selected record,
-    // rather than recursively treated as an empty binding inventory.
-    assert_degraded();
-}
+    degraded(&s, "binding is dir", 0);
 
-#[test]
-fn a_selected_binding_record_that_cannot_be_read_says_its_io_is_unavailable() {
-    let setup = Setup::bound();
-    let binding = setup.binding_dir().join("binding.json");
+    // Unreadable binding.json reports I/O unavailability (restore mode for scratch cleanup).
+    let s = Setup::bound();
+    let binding = s.binding_dir().join("binding.json");
     fs::set_permissions(&binding, fs::Permissions::from_mode(0o000)).unwrap();
-    let (_, rows, diagnostics) = setup.read_socket_bindings();
-    // Readable again so the scratch tree can be removed.
+    let diags = degraded(&s, "unreadable io", 0);
     fs::set_permissions(&binding, fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(rows.is_empty());
+    let want = "selected state record I/O is unavailable";
     assert!(
-        diagnostics.iter().any(|d| d
-            .message
-            .contains("selected state record I/O is unavailable")),
-        "{diagnostics:?}"
+        diags.iter().any(|d| d.message.contains(want)),
+        "unreadable io: {diags:?}"
     );
-}
 
-#[test]
-fn socket_query_does_not_call_a_skipped_symlink_complete() {
-    let setup = Setup::bound();
-    let (scope, _, _) = setup.read_socket_bindings();
+    // Incarnation directory replaced by a file is neither empty success nor complete.
+    let s = Setup::new();
+    let (scope, _, _) = s.read_socket_bindings();
+    write_bytes(&s.incarnation_dir(&scope), "not a directory");
+    degraded(&s, "incarnation file", 0);
+    cli_incomplete(&s, "incarnation file", None);
+
+    // Skipped dangling symlink inside the incarnation stays incomplete beside valid rows.
+    let s = Setup::bound();
+    let (scope, _, _) = s.read_socket_bindings();
     symlink(
         "/does-not-exist-synthetic",
-        setup.incarnation_dir(&scope).join("unknown-subtree"),
+        s.incarnation_dir(&scope).join("unknown-subtree"),
     )
     .unwrap();
-    let (_, rows, diagnostics) = setup.read_socket_bindings();
-    assert_eq!(rows.len(), 1);
-    assert!(!diagnostics.is_empty());
-}
+    degraded(&s, "skipped symlink", 1);
 
-#[test]
-fn invalid_state_root_is_incomplete_in_socket_mode() {
-    let setup = Setup::new();
-    let (code, response, _) = run_json(
-        setup
-            .command()
-            .env("WEZTERM_ATTENTION_DIR", "relative")
-            .args(["bindings", "--socket", setup.socket(), "--json"]),
-    );
-    assert_ne!(code, Some(0));
-    assert_eq!(response["complete"], false);
-}
+    // Relative state root is incomplete in socket mode.
+    cli_incomplete(&Setup::new(), "relative state root", Some("relative"));
 
-#[test]
-fn a_record_failure_cannot_hide_another_rows_unavailable_probe() {
-    let setup = Setup::bound();
-    setup.write_invalid_binding(&"0".repeat(64));
-    fs::remove_file(setup.realm_record_path()).unwrap();
-    let (_, rows, diagnostics) = setup.read_socket_bindings();
-    assert_eq!(rows.len(), 1);
-    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
-    assert_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
+    // A record failure cannot hide another row's unavailable probe.
+    let s = Setup::bound();
+    s.write_invalid_binding(&"0".repeat(64));
+    fs::remove_file(s.realm_record_path()).unwrap();
+    let diags = degraded(&s, "invalid + missing realm", 1);
+    for code in [
+        DiagnosticCode::RecordInvalid,
+        DiagnosticCode::ProbeUnavailable,
+    ] {
+        assert_diag_for("invalid + missing realm", &diags, code);
+    }
 }
 
 fn query_with(setup: &Setup, processes: &dyn ProcessProbe) -> Vec<BindingRow> {

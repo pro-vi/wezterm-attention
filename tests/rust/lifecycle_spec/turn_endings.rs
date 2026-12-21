@@ -142,17 +142,19 @@ pub(super) fn history_opened<T>(path: &Path, saved: &Path, hook: &thread::JoinHa
 }
 
 #[test]
-fn a_stop_checks_activity_and_clear_before_opening_history() {
-    let got = [None, Some("activity.json"), Some("activity-clear.json")]
-        .map(|bad| turn_end_opens_history("claude", bad));
-    assert_eq!(got, [true, false, false]);
-}
-
-#[test]
-fn an_interrupt_without_a_snapshot_checks_activity_and_end_before_opening_prompts() {
-    let got = [None, Some("activity.json"), Some("end.json")]
-        .map(|bad| turn_end_opens_history("codex", bad));
-    assert_eq!(got, [true, false, false]);
+fn turn_ends_check_activity_records_before_opening_history() {
+    for (name, provider, guards) in [
+        (
+            "claude stop",
+            "claude",
+            ["activity.json", "activity-clear.json"],
+        ),
+        ("codex interrupt", "codex", ["activity.json", "end.json"]),
+    ] {
+        let got =
+            [None, Some(guards[0]), Some(guards[1])].map(|b| turn_end_opens_history(provider, b));
+        assert_eq!(got, [true, false, false], "{name}");
+    }
 }
 
 struct ChildTurn {
@@ -182,6 +184,10 @@ impl ChildTurn {
     fn lead_tool(&self, at: u64) -> LifecycleResult {
         self.hook("PreToolUse", json!({"tool_name": self.tool}), at)
     }
+    #[track_caller]
+    fn assert_shown(&self, case: &str, want: &str) {
+        assert_eq!(self.shown(), want, "{case} {}", self.provider);
+    }
 }
 
 fn for_child_providers(mut f: impl FnMut(&ChildTurn)) {
@@ -195,18 +201,12 @@ fn for_child_providers(mut f: impl FnMut(&ChildTurn)) {
     }
 }
 
-fn for_waiting_child(mut f: impl FnMut(&ChildTurn)) {
-    for_child_providers(|c| {
-        c.ask("child-a", 400);
-        f(c);
-    });
-}
-
 // A sub-agent blocked on a permission prompt is waiting for the user just as
-// the lead would be. Codex has no Notification hook, so this is the only
-// signal that the tab needs attention.
+// the lead would be (Codex has no Notification hook, so this is the only tab
+// signal). While the lead polls tools, its notify stays until no child waits,
+// the child stops, or a lead prompt/stop replaces it.
 #[test]
-fn a_child_waiting_for_permission_asks_for_the_user() {
+fn waiting_child_notify_lifecycle_across_lead_and_child_events() {
     for_child_providers(|c| {
         let req = child(
             &c.provider,
@@ -221,66 +221,54 @@ fn a_child_waiting_for_permission_asks_for_the_user() {
             "{}",
             c.provider
         );
-        assert_eq!(c.shown(), "notify", "{}", c.provider);
+        c.assert_shown("child ask", "notify");
         let raw = c.text("children-lifecycle.json");
         assert!(
             raw.contains("approval_requested") && raw.contains("child-a"),
             "{raw}"
         );
     });
-}
 
-// While a lead waits on a sub-agent it keeps calling tools (Codex polls
-// wait_agent), and each call would repaint the tab as thinking. The child is
-// still waiting for the user, so its notify stays until that child moves on.
-#[test]
-fn a_waiting_childs_notify_outlasts_the_leads_tool_calls() {
-    for_waiting_child(|c| {
+    for_child_providers(|c| {
+        c.ask("child-a", 400);
         c.pre("child-b", 450);
         assert_eq!(c.lead_tool(500).disposition, "ignored", "{}", c.provider);
-        assert_eq!(c.shown(), "notify", "{}", c.provider);
+        c.assert_shown("lead tool held", "notify");
         assert!(c.text("lifecycle.json").contains(c.tool), "{}", c.provider);
         c.pre("child-a", 600);
         c.lead_tool(700);
-        assert_eq!(c.shown(), "thinking", "{}", c.provider);
+        c.assert_shown("child moved on", "thinking");
     });
-}
 
-#[test]
-fn a_waiting_childs_notify_ends_when_the_child_stops() {
-    for_waiting_child(|c| {
+    for_child_providers(|c| {
+        c.ask("child-a", 400);
         c.child("SubagentStop", "child-a", 500);
         c.lead_tool(600);
-        assert_eq!(c.shown(), "thinking", "{}", c.provider);
+        c.assert_shown("child stopped", "thinking");
     });
-}
 
-// A user prompt or the end of the lead's turn replaces the notify as it would
-// replace any other: the user has acted, or the turn is over.
-#[test]
-fn a_prompt_or_a_turn_end_replaces_a_waiting_childs_notify() {
-    for (name, expected) in [("UserPromptSubmit", "thinking"), ("Stop", "stop")] {
-        for_waiting_child(|c| {
-            c.apply_at(&lead(&c.provider, name), 500);
-            assert_eq!(c.shown(), expected, "{} {name}", c.provider);
-        });
-    }
-}
-
-// Two children wait at once. The notify stays until neither is waiting,
-// whichever of them is answered first.
-#[test]
-fn a_notify_stays_while_any_child_still_waits() {
+    // Two children wait at once. The notify stays until neither is waiting,
+    // whichever of them is answered first.
     for_child_providers(|c| {
         c.ask("child-a", 400);
         c.ask("child-b", 450);
         c.pre("child-b", 500);
         c.lead_tool(550);
-        assert_eq!(c.shown(), "notify", "{}", c.provider);
+        c.assert_shown("second still waiting", "notify");
         c.pre("child-a", 600);
         c.lead_tool(650);
-        assert_eq!(c.shown(), "thinking", "{}", c.provider);
+        c.assert_shown("both done", "thinking");
     });
+
+    // A user prompt or the end of the lead's turn replaces the notify as it would
+    // replace any other: the user has acted, or the turn is over.
+    for (ev_name, expected) in [("UserPromptSubmit", "thinking"), ("Stop", "stop")] {
+        for_child_providers(|c| {
+            c.ask("child-a", 400);
+            c.apply_at(&lead(&c.provider, ev_name), 500);
+            c.assert_shown(ev_name, expected);
+        });
+    }
 }
 
 // The child set only holds the notify. A child set that cannot be
@@ -293,8 +281,10 @@ fn a_child_permission_request_shows_past_an_unreadable_child_set() {
         make_dir_blocking_file(&c.file("children.json"));
         assert_diag(&c.ask("child-a", 400), "partial", "probe_unavailable");
         assert_eq!(c.shown(), "notify", "{}", c.provider);
-        let raw = c.text("children-lifecycle.json");
-        assert!(raw.contains("approval_requested"), "{raw}");
+        assert!(
+            c.text("children-lifecycle.json")
+                .contains("approval_requested")
+        );
     });
     for_child_providers(|c| {
         c.write("children.json", b"{not json");
@@ -348,20 +338,16 @@ impl TurnCase {
             .unwrap()
     }
     #[track_caller]
-    fn assert_ended(&self, active: bool, at: u64) {
-        assert_eq!(
-            self.stop_turn(active, at).disposition,
-            "applied",
-            "{}",
-            self.provider
-        );
-        assert_eq!(self.shown(), "stop", "{} at {at}", self.provider);
+    fn assert_ended(&self, case: &str, active: bool, at: u64) {
+        let disp = self.stop_turn(active, at).disposition;
+        assert_eq!(disp, "applied", "{case} {}", self.provider);
+        assert_eq!(self.shown(), "stop", "{case} {} at {at}", self.provider);
         let want = json!({"kind": "response_finished", "observed_mono_ns": mono(at)});
         assert_fields(&self.newest(), want);
     }
     #[track_caller]
-    fn assert_superseded(&self, at: u64) {
-        assert_eq!(self.shown(), "thinking", "{}", self.provider);
+    fn assert_superseded(&self, case: &str, at: u64) {
+        assert_eq!(self.shown(), "thinking", "{case} {}", self.provider);
         let lc = self.json("lifecycle.json");
         let order = mono(at);
         let obs = lc["pools"]["general"]["observations"].as_array().unwrap();
@@ -369,7 +355,11 @@ impl TurnCase {
             .iter()
             .find(|i| i["observed_mono_ns"] == order)
             .expect("missing turn end");
-        assert_eq!(end["turn_end"]["status"], "superseded", "{}", self.provider);
+        assert_eq!(
+            end["turn_end"]["status"], "superseded",
+            "{case} {}",
+            self.provider
+        );
     }
 }
 
@@ -384,95 +374,68 @@ fn for_turn_providers(session: &str, mut check: impl FnMut(&TurnCase)) {
     }
 }
 
-// A Stop hook that blocks lets the agent go on with the same turn, and the
-// next Stop says so with `stop_hook_active`. Each of those Stops ends the turn
-// again: the tab shows it finished, and the newest end follows the
-// continuation's tool calls. The turn's id is the same on all of them.
+// A Stop hook that blocks lets the agent go on with the same turn under the
+// same turn id (`stop_hook_active`), and prompts typed mid-turn live in the
+// prompt record alone. Codex 0.163.0 also runs a turn again under the same id
+// for queued input with `stop_hook_active` false.
 #[test]
-fn each_stop_after_a_blocked_stop_ends_the_turn_again() {
+fn blocked_and_continued_turn_stops_resolve_order_replay_and_supersession() {
+    // Each Stop after a blocked Stop ends the turn again after continuation tools.
     for_turn_providers("blocked", |t| {
         t.on("turn-1", "UserPromptSubmit", json!({}), 300);
         for (i, active) in [false, true, true].into_iter().enumerate() {
             let at = 400 + 100 * i as u64;
             let p = json!({"tool_name": t.tool, "tool_use_id": format!("call-{at}")});
             t.on("turn-1", "PreToolUse", p, at);
-            t.assert_ended(active, at + 50);
+            t.assert_ended("blocked", active, at + 50);
         }
     });
-}
 
-// A prompt typed while the turn runs is kept in the prompt record alone, and
-// it shows the lead went on with the turn: after a second blocked Stop and
-// such a prompt, the next Stop ends the turn though no tool ran between them.
-#[test]
-fn a_stop_after_a_prompt_typed_in_a_continuation_ends_the_turn_again() {
+    // A prompt typed while the turn runs shows the lead went on even without tools.
     for_turn_providers("typed", |t| {
         t.stop_after_first_prompt();
         t.stop_turn(true, 500);
         t.prompt("and this", 600);
-        t.assert_ended(true, 700);
+        t.assert_ended("typed", true, 700);
     });
-}
-
-// A turn end observed before a prompt of its own turn and written after it,
-// as a Stop is when the prompt arrives while its checks run, does not end the
-// turn: the prompt record alone holds that prompt, and it is newer.
-#[test]
-fn a_stop_older_than_a_prompt_typed_in_its_turn_leaves_the_turn_running() {
+    // A turn end observed before a prompt of its own turn and written after it is superseded.
     for_turn_providers("raced", |t| {
         t.stop_after_first_prompt();
         t.continuation_tool();
         t.prompt("and this", 600);
         t.stop_turn(true, 500);
-        t.assert_superseded(500);
+        t.assert_superseded("raced", 500);
     });
-}
-
-// Once a prompt of another turn was recorded, an end of the turn before it is
-// that turn's end delivered again: after a blocked Stop's continuation ended
-// and the next prompt began a new turn, the continuation's Stop delivered
-// again leaves the new turn running.
-#[test]
-fn a_stop_of_a_turn_delivered_again_after_the_next_turn_began_is_a_repeat() {
+    // Once a newer turn began, replaying an earlier continuation's Stop is a repeat.
     for_turn_providers("replayed", |t| {
         t.stop_after_first_prompt();
         t.continuation_tool();
         t.stop_turn(true, 500);
         t.on("turn-2", "UserPromptSubmit", json!({"prompt": "next"}), 600);
+        let disp = t.stop_turn(true, 700).disposition;
+        assert_eq!(disp, "skipped", "replayed {}", t.provider);
+        assert_eq!(t.shown(), "thinking", "replayed {}", t.provider);
         assert_eq!(
-            t.stop_turn(true, 700).disposition,
-            "skipped",
-            "{}",
+            t.newest()["observed_mono_ns"],
+            mono(600),
+            "replayed {}",
             t.provider
         );
-        assert_eq!(t.shown(), "thinking", "{}", t.provider);
-        assert_eq!(t.newest()["observed_mono_ns"], mono(600), "{}", t.provider);
     });
-}
-
-// A Stop observed before the next turn's prompt and written after it is that
-// turn's last end, not a delivery of an earlier one: it is stored, superseded
-// by the newer prompt, and leaves the new turn running.
-#[test]
-fn a_stop_observed_before_the_next_turns_prompt_is_stored_superseded() {
+    // A Stop observed before the next turn's prompt and written after it is stored superseded.
     for_turn_providers("late", |t| {
         t.stop_after_first_prompt();
         t.continuation_tool();
         t.on("turn-2", "UserPromptSubmit", json!({"prompt": "next"}), 600);
         t.stop_turn(true, 500);
-        t.assert_superseded(500);
+        t.assert_superseded("late", 500);
     });
-}
-
-// A Stop of a turn the lead went on with is that turn's new end, whatever its
-// `stop_hook_active`: Codex 0.163.0 runs a turn again under the same id for
-// input queued while it ran, and each run's Stop starts the flag false.
-#[test]
-fn a_turns_second_unblocked_stop_after_a_typed_prompt_ends_it_again() {
+    // `stop_hook_active`: Codex 0.163.0 runs a turn again under the same id for
+    // input queued while it ran, and each run's Stop starts the flag false.
     for_turn_providers("steered", |t| {
         t.stop_after_first_prompt();
         t.prompt("and this", 450);
-        t.assert_ended(false, 500);
+        t.assert_ended("steered", false, 500);
     });
 }
 

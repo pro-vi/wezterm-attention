@@ -56,13 +56,7 @@ fn stop_payload() -> Value {
 }
 
 fn quiet_entry(provider: &str, ev: &str, name: &str, check: &Path) -> Value {
-    json!({
-        "provider": provider,
-        "event": ev,
-        "kind": "quiet",
-        "name": name,
-        "executable": check,
-    })
+    json!({"provider": provider, "event": ev, "kind": "quiet", "name": name, "executable": check})
 }
 
 fn overwrite_check_file(path: &Path, checks: &Value) {
@@ -198,17 +192,18 @@ impl HoldHarness {
 
     fn records(&self) -> (Value, Value) {
         let dir = self.setup.binding_dir(self.provider, SESSION);
-        let act = read_json_file(dir.join("activity.json"));
-        let life = read_json_file(dir.join("lifecycle.json"));
-        (act, life)
+        (
+            read_json_file(dir.join("activity.json")),
+            read_json_file(dir.join("lifecycle.json")),
+        )
     }
 
     fn activity(&self) -> Value {
-        let path = self
-            .setup
-            .binding_dir(self.provider, SESSION)
-            .join("activity.json");
-        read_json_file(path)
+        read_json_file(
+            self.setup
+                .binding_dir(self.provider, SESSION)
+                .join("activity.json"),
+        )
     }
 
     /// Assert activity `type` and `hold_notes` (`Some(true)` = wezpup quiet, `Some(false)` = absent).
@@ -327,6 +322,16 @@ impl HoldHarness {
         })
     }
 
+    fn paused_quiet(
+        &self,
+        ev: &str,
+        patch: Value,
+        update: impl FnOnce() + Send,
+        at: u128,
+    ) -> HookOutcome {
+        self.paused(QUIET_LINE, update, |path| self.quiet(ev, patch, path, at))
+    }
+
     fn quiet(&self, name: &str, patch: Value, check: &Path, at: u128) -> HookOutcome {
         let spec = [format!("wezpup={}", check.display())];
         let regs = validate_checks(&[], &spec, DEFAULT_BUDGET).unwrap();
@@ -382,10 +387,10 @@ impl HoldHarness {
     }
 
     #[track_caller]
-    fn assert_evidence_changed(&self, outcome: &HookOutcome) {
-        assert_eq!(outcome.hold_checks[0].stage, EvidenceChanged);
-        assert!(outcome.hold_checks[0].note.is_none());
-        assert!(self.activity().get("hold_notes").is_none());
+    fn assert_evidence_changed(&self, case: &str, outcome: &HookOutcome) {
+        assert_eq!(outcome.hold_checks[0].stage, EvidenceChanged, "{case}");
+        assert!(outcome.hold_checks[0].note.is_none(), "{case}");
+        assert!(self.activity().get("hold_notes").is_none(), "{case}");
     }
 }
 
@@ -522,32 +527,24 @@ fn next_unheld_stop_replaces_held_stop_and_delivers_exact_receipt() {
 }
 
 #[test]
-fn newer_prompt_supersedes_stop_while_checks_run_without_locks() {
-    assert_newer_prompt_supersedes_stop(false);
-}
-
-#[test]
-fn newer_prompt_supersedes_stop_while_already_thinking() {
-    assert_newer_prompt_supersedes_stop(true);
-}
-
-fn assert_newer_prompt_supersedes_stop(already_thinking: bool) {
-    let h = HoldHarness::new("claude");
-    if already_thinking {
-        h.event("UserPromptSubmit", json!({}), 300);
+fn mid_check_prompt_rotation_and_host_changes_supersede_or_abort_hold_stop() {
+    // Newer prompt supersedes Stop while checks run without locks (fresh or already thinking).
+    for (name, already_thinking) in [("fresh pane", false), ("already thinking", true)] {
+        let h = HoldHarness::new("claude");
+        if already_thinking {
+            h.event("UserPromptSubmit", json!({}), 300);
+        }
+        let outcome = h.paused_hold_stop(&h.setup.env, || {
+            let res = h.event("UserPromptSubmit", json!({}), 500);
+            assert_ne!(res.disposition, "ignored", "{name}");
+        });
+        let end = outcome.turn_end.as_ref().unwrap();
+        assert_eq!(disposition(&outcome), "ignored", "{name}");
+        assert_eq!((end.status, end.held), (Superseded, Some(false)), "{name}");
+        assert_eq!(h.activity()["type"], "thinking", "{name}");
     }
-    let outcome = h.paused_hold_stop(&h.setup.env, || {
-        let res = h.event("UserPromptSubmit", json!({}), 500);
-        assert_ne!(res.disposition, "ignored");
-    });
-    assert_eq!(disposition(&outcome), "ignored");
-    assert_eq!(end_status(&outcome), Superseded);
-    assert_eq!(outcome.turn_end.as_ref().unwrap().held, Some(false));
-    h.expect_act("thinking", None);
-}
 
-#[test]
-fn binding_rotation_during_hold_check_cannot_follow_new_occupant() {
+    // Binding rotation during hold check cannot follow the new occupant.
     let h = HoldHarness::new("claude");
     let outcome = h.paused_hold_stop(&h.setup.env, || {
         let fork = event(
@@ -558,45 +555,43 @@ fn binding_rotation_during_hold_check_cannot_follow_new_occupant() {
         );
         assert_eq!(h.setup.apply(&fork, &mono_ns(500)).disposition, "replaced");
     });
+    let rep = h.setup.binding_dir("claude", "replacement");
+    let old = h.setup.binding_dir("claude", SESSION);
     assert!(outcome.admission.is_none() && outcome.turn_end.is_none());
     assert!(outcome.hold_checks[0].note.is_some());
-    let rep = h.setup.binding_dir("claude", "replacement");
-    assert!(!rep.join("activity.json").exists());
-    let cur = h.setup.binding_dir("claude", SESSION);
-    assert!(!cur.join("lifecycle.json").exists());
-}
+    assert!(!rep.join("activity.json").exists() && !old.join("lifecycle.json").exists());
 
-#[test]
-fn inherited_host_changed_during_hold_check_writes_no_turn_end() {
+    // Inherited host changed during hold check writes no turn end.
     let tty = ControllingTerminal::Device(PANE_TTY_DEVICE + 1);
     let other_tty = process_facts(AGENT_PID, SHELL_PID, tty);
-    for state in [
-        ProcessRead::Gone,
-        ProcessRead::Unknown,
-        ProcessRead::Found(other_tty),
+    for (name, state) in [
+        ("gone", ProcessRead::Gone),
+        ("unknown", ProcessRead::Unknown),
+        ("other tty", ProcessRead::Found(other_tty)),
     ] {
         let h = HoldHarness::new("claude");
         let env = h.setup.naming(AGENT_PID);
         let before = super::self_claim::records(&h.setup);
         let outcome = h.paused_hold_stop(&env, || h.setup.processes.set(AGENT_PID, state));
-        assert!(outcome.hold_checks[0].note.is_some());
-        assert_eq!(disposition(&outcome), "ignored");
-        assert!(outcome.admission.is_none() && outcome.turn_end.is_none());
-        assert_eq!(super::self_claim::records(&h.setup), before);
+        assert!(outcome.hold_checks[0].note.is_some(), "{name}");
+        assert_eq!(disposition(&outcome), "ignored", "{name}");
+        assert!(
+            outcome.admission.is_none() && outcome.turn_end.is_none(),
+            "{name}"
+        );
+        assert_eq!(super::self_claim::records(&h.setup), before, "{name}");
     }
 }
 
 #[test]
-fn running_task_gate_does_not_require_reconciliation_ids() {
+fn hold_check_bypasses_adjacent_events_and_unavailable_reply() {
+    // Running-task gate accepts unknown task kinds without reconciliation ids.
     let h = HoldHarness::new("claude");
     let mut input = stop_payload();
     input["background_tasks"] = json!([{"type":"future_task","status":"running"}]);
     h.run_hold(&input, &h.hold_script(), &["--strict"]);
     assert_eq!(h.activity()["hold_notes"]["jev"]["hold"], true);
-}
 
-#[test]
-fn hold_check_bypasses_adjacent_events_and_unavailable_reply() {
     for (tasks, reply, reason) in [
         (json!([]), json!("text"), "not_applicable"),
         (Value::Null, json!("text"), "not_applicable"),
@@ -613,8 +608,10 @@ fn hold_check_bypasses_adjacent_events_and_unavailable_reply() {
         input["background_tasks"] = tasks;
         input["last_assistant_message"] = reply;
         let c = &h.hold_report(&input, &check)["result"]["hold_checks"][0];
-        assert_eq!(c["stage"], "not_dispatched");
-        assert_eq!(c["reason"], reason);
+        assert_eq!(
+            (&c["stage"], &c["reason"]),
+            (&json!("not_dispatched"), &json!(reason))
+        );
         assert!(!ran.exists() && h.activity().get("hold_notes").is_none());
     }
     let h = HoldHarness::new("claude");
@@ -670,7 +667,7 @@ fn native_stop_replay_ignores_execution_audit() {
 }
 
 #[test]
-fn existing_provider_turn_end_kinds_have_unheld_receipts() {
+fn existing_provider_turn_end_kinds_have_unheld_receipts_and_supersede_when_older() {
     for (provider, native) in [
         ("claude", "StopFailure"),
         ("codex", "Interrupt"),
@@ -679,20 +676,22 @@ fn existing_provider_turn_end_kinds_have_unheld_receipts() {
         let h = HoldHarness::new(provider);
         let result = h.with_outcome(native, json!({}), 300);
         let end = result.turn_end.as_ref().unwrap();
-        assert_eq!(end.held, Some(false), "{provider} {native}");
-        assert_eq!(end.status, Recorded, "{provider} {native}");
+        assert_eq!(
+            (end.held, end.status),
+            (Some(false), Recorded),
+            "{provider} {native}"
+        );
     }
     let h = HoldHarness::new("pi");
     let patch = json!({"role":"assistant","stop_reason":"error"});
     assert!(h.with_outcome("message_end", patch, 300).turn_end.is_none());
-}
 
-#[test]
-fn older_interrupt_is_superseded_by_a_newer_prompt() {
     let h = HoldHarness::new("codex");
     h.event("UserPromptSubmit", json!({}), 500);
-    let outcome = h.with_outcome("Interrupt", json!({}), 400);
-    assert_eq!(end_status(&outcome), Superseded);
+    assert_eq!(
+        end_status(&h.with_outcome("Interrupt", json!({}), 400)),
+        Superseded
+    );
     h.expect_act("thinking", None);
 }
 
@@ -768,16 +767,18 @@ fn quiet_checks_receive_frozen_history_without_reply_or_background_tasks() {
         let note = &last_end(&snapshot)["turn_end"]["hold_checks"][0]["note"];
         assert_eq!(note["quiet"], true);
         let input: Value = read_json_file(captured);
-        assert_eq!(input["provider"], provider);
-        assert_eq!(input["reply"]["availability"], "not_requested");
+        let want = json!({"provider": provider, "reply": {"availability": "not_requested"}, "prospective_observation": {"source_event": "Stop"}});
+        assert_fields(&input, want);
         assert!(input["lifecycle"]["snapshot_id"].is_string());
         assert_eq!(
             input["lifecycle"]["observations"].as_array().unwrap().len(),
             1
         );
-        let prosp = &input["prospective_observation"];
-        assert_eq!(prosp["source_event"], "Stop");
-        assert!(prosp.get("written_at_unix_ns").is_none());
+        assert!(
+            input["prospective_observation"]
+                .get("written_at_unix_ns")
+                .is_none()
+        );
         if provider == "codex" {
             let repeated = h.quiet_stop(&check, 500);
             assert_eq!(repeated.observation_id, outcome.observation_id);
@@ -825,118 +826,144 @@ fn a_quiet_check_sees_a_question_answered_during_its_turn() {
 }
 
 #[test]
-fn a_quiet_check_on_the_command_line_attaches_its_note_and_prints_nothing() {
+fn cli_check_flag_budget_stage_and_quiet_hook_lines() {
+    // Malformed --quiet-check and out-of-range --check-budget-ms report cleanly.
+    let setup = Setup::new();
+    let bad_flag = "attention: bad_usage: --quiet-check requires NAME=/absolute/executable\n";
+    let bad_budget =
+        "invalid value '0' for '--check-budget-ms <CHECK_BUDGET_MS>': 0 is not in 1..=86400000";
+    for (name, flag, arg, needle) in [
+        ("malformed quiet flag", "--quiet-check", "wezpup", bad_flag),
+        ("zero check budget", "--check-budget-ms", "0", bad_budget),
+    ] {
+        let out = event_hook(&setup, "claude", "Stop", &[flag, arg], &stop_payload());
+        assert_ok(&out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{name}: {stderr}");
+    }
+
+    // A failed check without --debug still names its stage under --strict.
+    let h = HoldHarness::new("claude");
+    let hold = format!("jev={}", h.script("/bin/cat >/dev/null\nexit 99").display());
+    let out = h.cli(
+        "Stop",
+        &["--strict", "--hold-check", &hold],
+        &stop_payload(),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(report["result"]["hold_checks"][0]["stage"], "failed");
+
+    // Quiet check on Stop and on UserPromptSubmit (without --include-prompt) attach notes silently.
     let h = HoldHarness::new("claude");
     h.event("UserPromptSubmit", json!({}), 300);
-    let check = h.script(&format!("/bin/cat >/dev/null\nprintf '%s' '{QUIET_LINE}'"));
-    let mut input = stop_payload();
-    input.as_object_mut().unwrap().remove("background_tasks");
-    let quiet = format!("wezpup={}", check.display());
-    let output = h.cli("Stop", &["--quiet-check", &quiet], &input);
-    assert_ok(&output);
-    assert!(output.stderr.is_empty());
+    let check = h.logging();
+    let quiet = format!("wezpup={}", check.path.display());
+    let mut stop_in = stop_payload();
+    stop_in.as_object_mut().unwrap().remove("background_tasks");
+    let out = h.cli("Stop", &["--quiet-check", &quiet], &stop_in);
+    assert_ok(&out);
+    assert!(out.stderr.is_empty());
     h.expect_act("stop", Some(true));
+
+    let prompt_body = json!({"hook_event_name": "UserPromptSubmit", "session_id": SESSION, "prompt": AGENT_PROMPT});
+    let out = h.cli(
+        "UserPromptSubmit",
+        &["--strict", "--quiet-check", &quiet],
+        &prompt_body,
+    );
+    assert_ok(&out);
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    assert_eq!(check.expect_inputs(2)[1]["prompt"]["text"], AGENT_PROMPT);
+    h.expect_act("thinking", Some(true));
 }
 
 #[test]
-fn a_malformed_quiet_check_is_reported_under_its_own_flag() {
-    let setup = Setup::new();
-    let flags = ["--quiet-check", "wezpup"];
-    let output = event_hook(&setup, "claude", "Stop", &flags, &stop_payload());
-    assert_ok(&output);
-    let want = "attention: bad_usage: --quiet-check requires NAME=/absolute/executable\n";
-    assert_eq!(String::from_utf8_lossy(&output.stderr), want);
-}
+fn mid_check_prompt_child_permission_and_tool_mutations_discard_or_supersede() {
+    // Prompts committed during quiet Stop check discard the note; a same-turn
+    // prompt (kept only in prompts.json) still supersedes the older Stop.
+    for (name, same_turn, order, disp, stage) in [
+        ("older prompt", false, 350, "applied", EvidenceChanged),
+        ("newer prompt", false, 500, "ignored", EvidenceChanged),
+        ("same-turn prompt", true, 500, "ignored", Completed),
+    ] {
+        let h = HoldHarness::new("claude");
+        let prompt = if same_turn {
+            json!({"prompt_id":"turn-1"})
+        } else {
+            json!({})
+        };
+        let stop = if same_turn {
+            json!({"prompt_id":"turn-1","stop_hook_active":false})
+        } else {
+            json!({"turn_id":"driven-turn"})
+        };
+        h.event("UserPromptSubmit", prompt.clone(), 300);
+        let out = h.paused_quiet(
+            "Stop",
+            stop,
+            || {
+                h.event("UserPromptSubmit", prompt, order);
+            },
+            400,
+        );
+        assert_eq!(
+            (disposition(&out), out.hold_checks[0].stage),
+            (disp, stage),
+            "{name}"
+        );
+        assert!(h.activity().get("hold_notes").is_none(), "{name}");
+        if same_turn {
+            assert_eq!(end_status(&out), Superseded, "{name}");
+        } else {
+            assert!(out.hold_checks[0].note.is_none(), "{name}");
+        }
+    }
 
-#[test]
-fn a_check_budget_outside_its_range_is_refused() {
-    let setup = Setup::new();
-    let flags = ["--check-budget-ms", "0"];
-    let output = event_hook(&setup, "claude", "Stop", &flags, &stop_payload());
-    assert_ok(&output);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let want =
-        "invalid value '0' for '--check-budget-ms <CHECK_BUDGET_MS>': 0 is not in 1..=86400000";
-    assert!(stderr.contains(want), "{stderr}");
-}
-
-#[test]
-fn a_failed_check_without_debug_still_names_its_stage() {
-    let h = HoldHarness::new("claude");
-    let check = h.script("/bin/cat >/dev/null\nexit 99");
-    let hold = format!("jev={}", check.display());
-    let flags = ["--strict", "--hold-check", &hold];
-    let output = h.cli("Stop", &flags, &stop_payload());
-    assert_eq!(output.status.code(), Some(1));
-    let report: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(report["result"]["hold_checks"][0]["stage"], "failed");
-}
-
-#[test]
-fn a_prompt_committed_during_quiet_check_discards_its_note() {
-    for (prompt_order, expected) in [(350, "applied"), (500, "ignored")] {
+    // Child permission committed during quiet or hold Stop check discards the note.
+    for (name, hold) in [("quiet check", false), ("hold check", true)] {
         let h = HoldHarness::new("claude");
         h.event("UserPromptSubmit", json!({}), 300);
+        h.event("SubagentStart", json!({"agent_id":"child-a"}), 310);
+        let body = json!({
+            "hook_event_name": "Stop", "session_id": SESSION, "last_assistant_message": "still waiting",
+            "background_tasks": [{"id": "child-a", "type": "subagent", "status": "running"}],
+        });
+        let stop = parse_provider_event("claude", "Stop", &body, &h.setup.env);
+        let perm = json!({"agent_id":"child-a","tool_name":"Bash"});
         let outcome = h.paused(
-            QUIET_LINE,
+            if hold { HOLD_LINE } else { QUIET_LINE },
             || {
-                h.event("UserPromptSubmit", json!({}), prompt_order);
+                h.event("PermissionRequest", perm, 350);
             },
-            |p| h.quiet_stop(p, 400),
+            |path| {
+                let spec = [format!("checker={}", path.display())];
+                let (hs, qs) = if hold {
+                    (&spec[..], &[][..])
+                } else {
+                    (&[][..], &spec[..])
+                };
+                let regs = validate_checks(hs, qs, DEFAULT_BUDGET).unwrap();
+                h.stop_checks(&h.setup.env, &stop, &body, &regs, 400)
+            },
         );
-        h.assert_evidence_changed(&outcome);
-        assert_eq!(disposition(&outcome), expected, "{prompt_order}");
+        h.assert_evidence_changed(name, &outcome);
+        assert_eq!(outcome.turn_end.unwrap().held, Some(false), "{name}");
     }
-}
 
-#[test]
-fn a_child_permission_committed_during_quiet_check_discards_its_note() {
-    permission_during_check(false);
-}
-
-#[test]
-fn a_child_permission_committed_during_hold_check_discards_its_note() {
-    permission_during_check(true);
-}
-
-fn permission_during_check(hold: bool) {
+    // A tool call recorded during a first prompt's check discards its note.
     let h = HoldHarness::new("claude");
-    h.event("UserPromptSubmit", json!({}), 300);
-    h.event("SubagentStart", json!({"agent_id":"child-a"}), 310);
-    let body = json!({
-        "hook_event_name": "Stop",
-        "session_id": SESSION,
-        "last_assistant_message": "still waiting",
-        "background_tasks": [{
-            "id": "child-a",
-            "type": "subagent",
-            "status": "running",
-        }],
-    });
-    let stop = parse_provider_event("claude", "Stop", &body, &h.setup.env);
-    let answer = if hold { HOLD_LINE } else { QUIET_LINE };
-    let outcome = h.paused(
-        answer,
+    let call = json!({"tool_name":"Bash","tool_use_id":"call_1"});
+    let out = h.paused_quiet(
+        "UserPromptSubmit",
+        json!({"prompt": AGENT_PROMPT}),
         || {
-            h.event(
-                "PermissionRequest",
-                json!({"agent_id":"child-a","tool_name":"Bash"}),
-                350,
-            );
+            h.event("PreToolUse", call, 290);
         },
-        |path| {
-            let spec = [format!("checker={}", path.display())];
-            let regs = if hold {
-                validate_checks(&spec, &[], DEFAULT_BUDGET)
-            } else {
-                validate_checks(&[], &spec, DEFAULT_BUDGET)
-            }
-            .unwrap();
-            h.stop_checks(&h.setup.env, &stop, &body, &regs, 400)
-        },
+        300,
     );
-    h.assert_evidence_changed(&outcome);
-    assert_eq!(outcome.turn_end.unwrap().held, Some(false));
+    h.assert_evidence_changed("tool during first prompt", &out);
+    h.expect_act("thinking", None);
 }
 
 // External checks compare deadline_mono_ns against CLOCK_MONOTONIC_RAW;
@@ -992,26 +1019,6 @@ fn the_guide_example_input_has_the_fields_a_hold_check_receives() {
     assert_eq!(keys(&example), keys(&delivered));
 }
 
-// A prompt typed while Stop hooks run shares the turn id (kept only in
-// prompts.json) and still supersedes the older Stop when committed mid-check.
-#[test]
-fn a_same_turn_prompt_committed_during_quiet_check_supersedes_the_stop() {
-    let h = HoldHarness::new("claude");
-    let prompt = json!({"prompt_id":"turn-1"});
-    h.event("UserPromptSubmit", prompt.clone(), 300);
-    let stop_patch = json!({"prompt_id":"turn-1","stop_hook_active":false});
-    let outcome = h.paused(
-        QUIET_LINE,
-        || {
-            h.event("UserPromptSubmit", prompt.clone(), 500);
-        },
-        |path| h.quiet("Stop", stop_patch, path, 400),
-    );
-    assert_check(&outcome, "ignored", Completed);
-    assert_eq!(end_status(&outcome), Superseded);
-    assert!(h.activity().get("hold_notes").is_none());
-}
-
 #[test]
 fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mark() {
     for provider in ["claude", "codex"] {
@@ -1026,17 +1033,14 @@ fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mar
             "wezpup_submitted"
         );
         validate_record(&started, Some("activity")).unwrap();
-        let inputs = check.expect_inputs(1);
-        let i0 = &inputs[0];
-        assert_eq!(i0["phase"], "before_thinking");
-        assert_eq!(i0["source_event"], "UserPromptSubmit");
-        assert_eq!(i0["prompt"]["availability"], "available");
-        assert_eq!(i0["prompt"]["text"], AGENT_PROMPT);
-        assert_eq!(i0["transcript_path"], "/tmp/session.jsonl");
-        assert_eq!(
-            i0["prospective_observation"]["source_event"],
-            "UserPromptSubmit"
-        );
+        let i0 = &check.expect_inputs(1)[0];
+        let want = json!({
+            "phase": "before_thinking", "source_event": "UserPromptSubmit",
+            "prompt": {"availability": "available", "text": AGENT_PROMPT},
+            "transcript_path": "/tmp/session.jsonl",
+            "prospective_observation": {"source_event": "UserPromptSubmit"},
+        });
+        assert_fields(i0, want);
         for absent in ["reply", "background_tasks", "lifecycle"] {
             assert!(i0.get(absent).is_none(), "{provider} {absent}");
         }
@@ -1136,46 +1140,6 @@ fn a_turns_first_tool_call_answer_replaces_the_prompts_note() {
 }
 
 #[test]
-fn a_tool_call_recorded_during_a_first_prompts_check_discards_its_note() {
-    let h = HoldHarness::new("claude");
-    let call = json!({"tool_name":"Bash","tool_use_id":"call_1"});
-    let outcome = h.paused(
-        QUIET_LINE,
-        || {
-            h.event("PreToolUse", call, 290);
-        },
-        |path| {
-            h.quiet(
-                "UserPromptSubmit",
-                json!({"prompt": AGENT_PROMPT}),
-                path,
-                300,
-            )
-        },
-    );
-    h.assert_evidence_changed(&outcome);
-    h.expect_act("thinking", None);
-}
-
-#[test]
-fn a_quiet_check_on_a_prompt_hook_line_reads_the_prompt_without_include_prompt() {
-    let h = HoldHarness::new("claude");
-    let check = h.logging();
-    let quiet = format!("wezpup={}", check.path.display());
-    let body = json!({
-        "hook_event_name": "UserPromptSubmit",
-        "session_id": SESSION,
-        "prompt": AGENT_PROMPT,
-    });
-    let flags = ["--strict", "--quiet-check", &quiet];
-    let output = h.cli("UserPromptSubmit", &flags, &body);
-    assert_ok(&output);
-    assert!(output.stdout.is_empty() && output.stderr.is_empty());
-    assert_eq!(check.expect_inputs(1)[0]["prompt"]["text"], AGENT_PROMPT);
-    h.expect_act("thinking", Some(true));
-}
-
-#[test]
 fn a_lead_tool_call_held_by_a_waiting_child_runs_no_quiet_check() {
     let h = HoldHarness::new("claude");
     let check = h.logging();
@@ -1236,6 +1200,9 @@ fn a_stop_the_user_has_not_seen_stays_under_an_applications_turn() {
 fn only_an_applications_turn_keeps_the_unseen_stop() {
     let h = HoldHarness::new("claude");
     let check = h.logging();
+    let assert_no_unseen = |h: &HoldHarness, q| {
+        assert!(h.expect_act("thinking", q).get("unseen_stop").is_none());
+    };
     h.event("Stop", json!({"turn_id":"t1"}), 300);
     let first = h.activity();
     check.set("");
@@ -1246,8 +1213,7 @@ fn only_an_applications_turn_keeps_the_unseen_stop() {
     assert!(h.render("quiet_render").starts_with("raw=stop shown=stop "));
     h.quiet_tool("call_1", "t2", &check.path, 315);
     let person = h.activity();
-    assert!(person.get("unseen_stop").is_none());
-    assert_eq!(person["event_id"], unclaimed["event_id"]);
+    assert!(person.get("unseen_stop").is_none() && person["event_id"] == unclaimed["event_id"]);
     assert!(
         h.render("quiet_render")
             .starts_with("raw=thinking shown=thinking ")
@@ -1256,17 +1222,13 @@ fn only_an_applications_turn_keeps_the_unseen_stop() {
 
     h.event("Stop", json!({"turn_id":"t2"}), 320);
     h.event("UserPromptSubmit", json!({"turn_id":"t3"}), 330);
-    assert!(h.expect_act("thinking", None).get("unseen_stop").is_none());
+    assert_no_unseen(&h, None);
 
     h.run_hold(&stop_payload(), &h.hold_script(), &[]);
     assert_eq!(h.activity()["hold_notes"]["jev"]["hold"], true);
     check.set(QUIET_LINE);
     h.quiet_prompt("t4", AGENT_PROMPT, &check.path, LATE);
-    assert!(
-        h.expect_act("thinking", Some(true))
-            .get("unseen_stop")
-            .is_none()
-    );
+    assert_no_unseen(&h, Some(true));
 
     let unix = "00000000012345678900";
     apply_mark_activity(
@@ -1281,15 +1243,9 @@ fn only_an_applications_turn_keeps_the_unseen_stop() {
     )
     .unwrap();
     h.quiet_prompt("t5", AGENT_PROMPT, &check.path, LATE + 2);
-    assert!(
-        h.expect_act("thinking", Some(true))
-            .get("unseen_stop")
-            .is_none()
-    );
-}
+    assert_no_unseen(&h, Some(true));
 
-#[test]
-fn a_prompt_whose_check_failed_keeps_the_unseen_stop_for_its_first_tool_call() {
+    // A prompt whose check failed keeps the unseen_stop until its first tool call claims it.
     let h = HoldHarness::new("claude");
     let check = h.logging();
     let failing = h.script("/bin/cat > /dev/null\nexit 3");
@@ -1297,15 +1253,19 @@ fn a_prompt_whose_check_failed_keeps_the_unseen_stop_for_its_first_tool_call() {
     let first = h.activity();
     let out = h.quiet_prompt("t2", PEER_PROMPT, &failing, 310);
     assert_ne!(out.hold_checks[0].stage, Completed);
-    let prompted = h.expect_act("thinking", Some(false));
-    assert_eq!(prompted["unseen_stop"]["event_id"], first["event_id"]);
+    assert_eq!(
+        h.expect_act("thinking", Some(false))["unseen_stop"]["event_id"],
+        first["event_id"]
+    );
     h.quiet_tool("call_1", "t2", &check.path, 315);
-    let claimed = h.expect_act("thinking", Some(true));
-    assert_eq!(claimed["unseen_stop"]["event_id"], first["event_id"]);
+    assert_eq!(
+        h.expect_act("thinking", Some(true))["unseen_stop"]["event_id"],
+        first["event_id"]
+    );
 }
 
 #[test]
-fn a_check_in_checks_json_runs_on_a_hook_line_that_does_not_name_it() {
+fn checks_json_dispatch_ordering_and_hold_checks() {
     for (provider, other) in [("claude", "codex"), ("codex", "claude")] {
         let h = HoldHarness::new(provider);
         let check = h.logging();
@@ -1320,28 +1280,46 @@ fn a_check_in_checks_json_runs_on_a_hook_line_that_does_not_name_it() {
         assert_ok(&output);
         assert!(output.stderr.is_empty(), "{provider}");
         let i0 = &check.expect_inputs(1)[0];
-        assert_eq!(i0["phase"], "before_thinking");
-        assert_eq!(i0["check_name"], "wezpup");
-        assert_eq!(i0["prompt"]["text"], AGENT_PROMPT);
+        let want = json!({"phase": "before_thinking", "check_name": "wezpup", "prompt": {"text": AGENT_PROMPT}});
+        assert_fields(i0, want);
         h.expect_act("thinking", Some(true));
         assert!(!order.exists(), "{provider}: check for another hook ran");
     }
-}
 
-#[test]
-fn the_lines_checks_run_before_those_of_checks_json() {
+    // CLI line checks run before checks.json checks.
     let h = HoldHarness::new("codex");
     let order = h.scratch("order");
-    let first = h.ordered(&order, "line");
-    let later = h.ordered(&order, "file");
-    let entry = quiet_entry("codex", "UserPromptSubmit", "later", &later);
-    h.write_checks(&json!([entry]));
+    let (first, later) = (h.ordered(&order, "line"), h.ordered(&order, "file"));
+    h.write_checks(&json!([quiet_entry(
+        "codex",
+        "UserPromptSubmit",
+        "later",
+        &later
+    )]));
     let flag = format!("first={}", first.display());
     assert_ok(&h.prompt_hook(&["--quiet-check", &flag]));
     assert_eq!(fs::read_to_string(&order).unwrap(), "line\nfile\n");
-    let notes = &h.activity()["hold_notes"];
-    assert_eq!(notes["first"]["quiet"], true);
-    assert_eq!(notes["later"]["quiet"], true);
+    assert_fields(
+        &h.activity()["hold_notes"],
+        json!({"first": {"quiet": true}, "later": {"quiet": true}}),
+    );
+
+    // Hold check registered in checks.json holds a Claude Stop.
+    let h = HoldHarness::new("claude");
+    let check = h.hold_script();
+    let mut entry = quiet_entry("claude", "Stop", "jev", &check);
+    entry["kind"] = json!("hold");
+    h.write_checks(&json!([entry]));
+    let budget = CHECK_BUDGET.as_millis().to_string();
+    let out = h.cli(
+        "Stop",
+        &["--strict", "--check-budget-ms", &budget],
+        &stop_payload(),
+    );
+    assert_ok(&out);
+    let (activity, snapshot) = h.records();
+    assert_eq!(activity["hold_notes"]["jev"]["hold"], true);
+    assert_eq!(last_end(&snapshot)["turn_end"]["held"], true);
 }
 
 #[test]
@@ -1404,35 +1382,34 @@ fn a_checks_json_that_is_not_used_leaves_the_event_recorded_without_its_checks()
     run("record_invalid: checks.json is invalid: ", |p, _| {
         fs::write(p, "{").unwrap()
     });
-    run(
-        "record_invalid: checks.json is invalid: unknown field `env`",
-        |p, c| {
-            let mut e = quiet_entry("codex", "UserPromptSubmit", "wezpup", c);
-            e["env"] = json!({});
-            overwrite_check_file(p, &json!([e]));
-        },
-    );
-    run(
-        "future_schema: checks.json has schema 2; this build reads schema 1",
-        |p, _| {
-            let body = json!({"schema":2, "checks":[], "consumers":[]}).to_string();
-            fs::write(p, body).unwrap();
-        },
-    );
+    let unk = "record_invalid: checks.json is invalid: unknown field `env`";
+    run(unk, |p, c| {
+        let mut e = quiet_entry("codex", "UserPromptSubmit", "wezpup", c);
+        e["env"] = json!({});
+        overwrite_check_file(p, &json!([e]));
+    });
+    let fut = "future_schema: checks.json has schema 2; this build reads schema 1";
+    run(fut, |p, _| {
+        let body = json!({"schema":2, "checks":[], "consumers":[]}).to_string();
+        fs::write(p, body).unwrap();
+    });
     // Rejects check names containing ':' or '=' that would misparse in CLI NAME[:MS]=PATH syntax.
     let colon = "record_invalid: checks.json names a check \"wezpup:100ms\"";
     bad_entry("UserPromptSubmit", "wezpup:100ms", None, colon);
     let eq = "record_invalid: checks.json names a check \"a=/x\"";
     bad_entry("UserPromptSubmit", "a=/x", Some(Path::new("/y")), eq);
     // A FIFO would block a plain open without O_NONBLOCK.
-    run(
-        "record_invalid: checks.json is not a regular file",
-        |p, _| {
-            fs::remove_file(p).unwrap();
-            let status = Command::new("/usr/bin/mkfifo").arg(p).status().unwrap();
-            assert!(status.success());
-        },
-    );
+    let fifo_err = "record_invalid: checks.json is not a regular file";
+    run(fifo_err, |p, _| {
+        fs::remove_file(p).unwrap();
+        assert!(
+            Command::new("/usr/bin/mkfifo")
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    });
     let unreg = "record_invalid: checks.json names codex Notification, which is not a hook Attention registers";
     bad_entry("Notification", "wezpup", None, unreg);
     let rel = "record_invalid: checks.json registers checks for codex UserPromptSubmit that a hook line could not: --quiet-check requires a unique lowercase name and absolute executable path";
@@ -1446,19 +1423,4 @@ fn a_checks_json_that_is_not_used_leaves_the_event_recorded_without_its_checks()
     run(perm_err, |p, _| {
         fs::set_permissions(p, fs::Permissions::from_mode(0o620)).unwrap()
     });
-}
-
-#[test]
-fn a_hold_check_in_checks_json_holds_a_claude_stop() {
-    let h = HoldHarness::new("claude");
-    let check = h.hold_script();
-    let mut entry = quiet_entry("claude", "Stop", "jev", &check);
-    entry["kind"] = json!("hold");
-    h.write_checks(&json!([entry]));
-    let budget = CHECK_BUDGET.as_millis().to_string();
-    let flags = ["--strict", "--check-budget-ms", &budget];
-    assert_ok(&h.cli("Stop", &flags, &stop_payload()));
-    let (activity, snapshot) = h.records();
-    assert_eq!(activity["hold_notes"]["jev"]["hold"], true);
-    assert_eq!(last_end(&snapshot)["turn_end"]["held"], true);
 }

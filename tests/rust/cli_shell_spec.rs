@@ -1369,20 +1369,6 @@ return config
 }
 
 #[test]
-fn a_state_root_that_has_published_no_tab_order_answers_completely() {
-    let scratch = Scratch::new();
-    let state = scratch.state();
-    fs::create_dir_all(&state).unwrap();
-    let default = cli_at(&state).arg("tabs").output().unwrap();
-    let explicit = cli_at(&state).args(["tabs", "--json"]).output().unwrap();
-    assert_eq!(default.status.code(), Some(0));
-    assert_eq!(default.stdout, explicit.stdout, "tabs is a read command");
-    let want = json!({"status": "ok", "complete": true, "result": {"windows": []}});
-    assert_json_subset(&parse_json(&default.stdout), &want);
-    assert!(!state.join("tabs").exists());
-}
-
-#[test]
 fn a_variable_that_is_not_utf8_is_skipped_instead_of_stopping_every_command() {
     let scratch = Scratch::new();
     let state = scratch.state();
@@ -1495,21 +1481,6 @@ fn printed_json_escapes_c1_control_characters_and_keeps_their_value() {
     assert!(diag_msg(&env).contains(arg));
 }
 
-#[test]
-fn a_query_that_could_not_run_is_incomplete_and_exits_one() {
-    let scratch = Scratch::new();
-    for (args, root) in [
-        ("tabs", "relative/state"),
-        ("bindings --all", "relative/state"),
-        ("bindings --socket /missing.sock", "/unused/state"),
-    ] {
-        let mut cmd = scratch.cli(Path::new(root));
-        let out = json_cmd(cmd.args(args.split_whitespace()), None);
-        assert_eq!(out.0, Some(1), "{args}");
-        assert_eq!(out.1["complete"].as_bool(), Some(false), "{args}");
-    }
-}
-
 /// An apply that set out to remove a file and could not has not done what it
 /// reports: its answer is incomplete, it exits 1, and the file is still
 /// there. The preview of the same state decides the same thing and removes
@@ -1536,16 +1507,6 @@ fn a_sweep_apply_whose_removal_failed_is_incomplete_and_exits_one() {
     assert_eq!(applied.1["complete"].as_bool(), Some(false));
     assert!(diag_count(&applied.1, None) > 0);
     assert!(order.exists());
-}
-
-#[test]
-fn doctor_findings_beside_a_complete_report_exit_zero() {
-    let scratch = Scratch::new();
-    let state = scratch.state();
-    fs::create_dir_all(&state).unwrap();
-    set_mode(&state, 0o755);
-    let out = run_json(&scratch, "doctor --json", None);
-    assert_envelope(&out, 0, "findings", true);
 }
 
 #[test]
@@ -1581,29 +1542,82 @@ fn a_hook_command_never_exits_two_and_says_why_on_stderr() {
     }
 }
 
-/// Doctor reads this machine's processes, which no environment here can hide:
-/// a running Codex shared server whose hooks call Attention makes this report
-/// `findings` (`session_detached`), and the test fails for that reason alone.
+/// CLI envelope, exit-code, default-JSON, and help-pointer contract across
+/// read, maintenance, hook, and mark commands:
+/// - Doctor reads this machine's processes, which no environment here can hide:
+///   a running Codex shared server whose hooks call Attention makes the
+///   unobserved case report `findings` (`session_detached`), failing for that
+///   reason alone.
+/// - `tabs`, `doctor`, and `sweep` emit JSON envelopes by default with empty
+///   stderr; complete reports with findings exit 0, incomplete queries exit 1.
+/// - Only usage errors carry a `help` pointer (or `help:` line in text stderr).
 #[test]
-fn doctor_that_had_nothing_to_look_at_says_unobserved_not_healthy() {
+fn cli_envelope_exit_code_and_help_pointer_matrix() {
     let scratch = Scratch::new();
-    let mut cmd = scratch.cli(&scratch.0.join("never-created"));
-    let out = json_cmd(cmd.args(["doctor", "--json"]), None);
-    assert_envelope(&out, 0, "unobserved", true);
-}
+    let empty = scratch.0.join("empty");
+    let m755 = scratch.0.join("m755");
+    let absent = scratch.0.join("absent");
+    fs::create_dir_all(&empty).unwrap();
+    fs::create_dir_all(&m755).unwrap();
+    set_mode(&m755, 0o755);
+    let (rel, unused) = (Path::new("relative/state"), Path::new("/unused/state"));
+    #[track_caller]
+    fn check(
+        scratch: &Scratch,
+        name: &str,
+        root: &Path,
+        args: &str,
+        exit: i32,
+        st: Option<&str>,
+    ) -> JsonOut {
+        let mut cmd = scratch.cli(root);
+        let out = json_cmd(cmd.args(args.split_whitespace()), None);
+        assert_eq!(out.0, Some(exit), "{name}: {}", out.1);
+        assert_eq!(out.1["complete"], exit == 0, "{name}: {}", out.1);
+        if let Some(status) = st {
+            assert_eq!(out.1["status"], status, "{name}: {}", out.1);
+        }
+        out
+    }
+    let tabs = check(&scratch, "empty tabs", &empty, "tabs", 0, Some("ok"));
+    let explicit = cli_at(&empty).args(["tabs", "--json"]).output().unwrap();
+    let default = cli_at(&empty).arg("tabs").output().unwrap();
+    assert_eq!(default.stdout, explicit.stdout, "tabs is a read command");
+    assert_eq!(tabs.1["result"]["windows"], json!([]), "empty tabs");
+    assert!(!empty.join("tabs").exists(), "empty tabs");
+    let cases = [
+        ("rel tabs", rel, "tabs", 1, None),
+        ("rel bindings", rel, "bindings --all", 1, None),
+        (
+            "missing sock",
+            unused,
+            "bindings --socket /missing.sock",
+            1,
+            None,
+        ),
+        (
+            "doctor 0755",
+            m755.as_path(),
+            "doctor --json",
+            0,
+            Some("findings"),
+        ),
+        (
+            "doctor empty",
+            absent.as_path(),
+            "doctor --json",
+            0,
+            Some("unobserved"),
+        ),
+    ];
+    for (name, root, args, exit, st) in cases {
+        check(&scratch, name, root, args, exit, st);
+    }
 
-/// Doctor and sweep print the JSON envelope on their own, as the read
-/// commands do: what they found is in it, and stderr stays empty. A usage
-/// error is an envelope too.
-#[test]
-fn doctor_and_sweep_print_the_json_envelope_by_default() {
-    let scratch = Scratch::new();
-    let bad_id = "c".repeat(64);
-    write_unreadable_binding(
-        &scratch.state(),
-        "00000000-0000-4000-8000-000000000701",
-        &bad_id,
-    );
+    // Default JSON parity, findings without `help`, and usage errors with `help`.
+    let state = scratch.state();
+    let launch = "00000000-0000-4000-8000-000000000701";
+    write_unreadable_binding(&state, launch, &"c".repeat(64));
     for cmd in ["doctor", "sweep"] {
         let out = run_json(&scratch, cmd, None);
         let req = run_json(&scratch, &format!("{cmd} --json"), None);
@@ -1611,56 +1625,38 @@ fn doctor_and_sweep_print_the_json_envelope_by_default() {
         assert!(out.2.is_empty() && out.1["command"] == cmd, "{cmd}");
         assert_eq!(out.1["diagnostics"], req.1["diagnostics"], "{cmd}");
         assert!(diag_count(&out.1, Some("record_invalid")) > 0, "{cmd}");
+        let diags = out.1["diagnostics"].as_array().unwrap();
+        assert!(diags.iter().all(|d| d.get("help").is_none()), "{cmd}");
         let bad = run_json(&scratch, &format!("{cmd} --no-such-flag"), None);
-        assert_usage_err(&bad, 2, None);
+        let help = format!("attention {cmd} --help");
+        assert_usage_err(&bad, 2, Some(&help));
     }
-}
 
-/// A diagnostic names a command for help only when that command helps with
-/// it in particular: a usage error names its command's `--help`. Every other
-/// diagnostic, the ones doctor prints included, has no `help`, and printed as
-/// text it has no `help:` line.
-#[test]
-fn only_a_usage_error_names_a_command_for_help() {
-    let scratch = Scratch::new();
-    let state = scratch.state();
-    let bid = "c".repeat(64);
-    write_unreadable_binding(&state, "00000000-0000-4000-8000-000000000701", &bid);
-    let (_, doctor, _) = run_json(&scratch, "doctor", None);
-    let diags = doctor["diagnostics"].as_array().unwrap();
-    assert!(!diags.is_empty() && diags.iter().all(|d| d.get("help").is_none()));
-    let bad = run_json(&scratch, "doctor --no-such-flag", None);
-    assert_usage_err(&bad, 2, Some("attention doctor --help"));
-
-    let run = |args: &str| {
-        let mut c = scratch.cli(&state);
-        run_cmd(c.args(args.split_whitespace()), None)
-    };
+    let run = |args: &str| run_cmd(scratch.cli(&state).args(args.split_whitespace()), None);
     // A hook's usage error names its own help too: an empty stdin is one.
     let hook = run("hooks event claude Stop --debug");
-    assert_eq!(hook.status.code(), Some(0));
     let hook_env = parse_json(&hook.stderr);
-    assert_eq!(hook_env["status"], "usage_error");
+    assert_eq!(hook.status.code(), Some(0), "hook usage");
+    assert_eq!(hook_env["status"], "usage_error", "hook usage");
     assert_eq!(
-        hook_env["diagnostics"][0]["help"],
-        "attention hooks event --help"
+        hook_env["diagnostics"][0]["help"], "attention hooks event --help",
+        "hook usage"
     );
 
-    // Without a launch, mark fails past its command line.
-    let failed = run("mark thinking");
-    let failed_stderr = String::from_utf8(failed.stderr).unwrap();
-    assert_eq!(failed.status.code(), Some(1));
-    assert!(failed_stderr.starts_with("attention: "));
-    assert!(!failed_stderr.lines().any(|l| l.starts_with("help:")));
-
-    let misused = run("mark review --frame 3");
-    let misused_stderr = String::from_utf8(misused.stderr).unwrap();
-    assert_eq!(misused.status.code(), Some(2));
-    assert!(
-        misused_stderr
-            .lines()
-            .any(|l| l == "help: attention mark --help")
-    );
+    // Text stderr omits `help:` on runtime failure (`mark thinking`) and includes it on usage error.
+    for (name, args, exit, has_help) in [
+        ("mark runtime", "mark thinking", 1, false),
+        ("mark usage", "mark review --frame 3", 2, true),
+    ] {
+        let out = run(args);
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{name}: {err}");
+        assert!(err.starts_with("attention: "), "{name}: {err}");
+        let want = "help: attention mark --help";
+        assert_eq!(err.lines().any(|l| l == want), has_help, "{name}: {err}");
+        let any_help = err.lines().any(|l| l.starts_with("help:"));
+        assert!(has_help || !any_help, "{name}: {err}");
+    }
 }
 
 /// `checks add` and `checks remove` change one entry of `checks.json` by the
@@ -1794,44 +1790,38 @@ fn checks_added_at_once_are_all_kept() {
     assert_eq!(kept, names);
 }
 
-/// A command line `checks add` cannot use is answered with its own JSON
-/// envelope, as the other commands that print one by default are.
+/// `checks` refusal guards: invalid CLI flags emit a JSON usage error, a file
+/// named as the state root is refused without changing its mode, and lock
+/// contention writes nothing.
 #[test]
-fn a_checks_command_line_that_cannot_be_used_is_a_json_usage_error() {
+fn checks_refusal_guards() {
     let out = isolated_json("checks add --provider codex --kind loud");
     assert_usage_err(&out, 2, Some("attention checks add --help"));
     assert_eq!(out.1["command"], "checks add");
-}
 
-/// A state root that names a file is refused, and the file keeps its mode.
-#[test]
-fn checks_commands_leave_a_file_named_as_the_state_root_alone() {
     let scratch = Scratch::new();
-    let state = scratch.state();
-    fs::write(&state, "not a directory\n").unwrap();
-    set_mode(&state, 0o644);
+    let (file_root, locked_root) = (scratch.0.join("file"), scratch.0.join("locked"));
+    fs::write(&file_root, "not a directory\n").unwrap();
+    set_mode(&file_root, 0o644);
     let entry = check_entry("PreToolUse", "wezpup", None);
     for verb in ["add", "remove"] {
-        let out = checks_command(&state, verb, &entry);
-        assert_eq!(out.0, Some(1), "{}", out.1);
-        assert_eq!(diag_code(&out.1), "state_permissions", "{}", out.1);
-        assert_eq!(file_mode(&state), 0o644, "{verb}");
+        let out = checks_command(&file_root, verb, &entry);
+        assert_eq!(
+            (out.0, diag_code(&out.1)),
+            (Some(1), "state_permissions"),
+            "{verb}"
+        );
+        assert_eq!(file_mode(&file_root), 0o644, "{verb}");
     }
-}
-
-/// A command that cannot take the lock within its time says so and writes
-/// nothing.
-#[test]
-fn a_checks_command_that_cannot_take_the_lock_writes_nothing() {
-    let scratch = Scratch::new();
-    let state = scratch.state();
-    let entry = check_entry("PreToolUse", "wezpup", None);
-    let lock = state.join(".checks.lock");
+    let lock = locked_root.join(".checks.lock");
     let out = wezterm_attention::records::with_lock(&lock, Duration::from_secs(1), || {
-        Ok(checks_command(&state, "add", &entry))
+        Ok(checks_command(&locked_root, "add", &entry))
     })
     .unwrap();
-    assert_eq!(out.0, Some(1), "{}", out.1);
-    assert_eq!(diag_code(&out.1), "probe_unavailable", "{}", out.1);
-    assert!(!state.join("checks.json").exists());
+    assert_eq!(
+        (out.0, diag_code(&out.1)),
+        (Some(1), "probe_unavailable"),
+        "lock contention"
+    );
+    assert!(!locked_root.join("checks.json").exists(), "lock contention");
 }

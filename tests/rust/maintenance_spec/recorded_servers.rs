@@ -51,18 +51,25 @@ fn failed_presence_checks_open_one_connection_per_socket_per_command() {
 }
 
 #[track_caller]
-fn assert_ended_by_absence(runs: &[Vec<Value>], binding_dir: &Path) {
-    assert_sweep_actions(&runs[0], "absence", &["first_absence"]);
-    assert_sweep_actions(&runs[1], "absence", &["end"]);
-    assert_eq!(end_reason(binding_dir), Some(json!("sweep_absent")));
+fn assert_ended_by_absence(runs: &[Vec<Value>], setup: &Setup, case: &str) {
+    assert_actions_for(case, &runs[0], "absence", &["first_absence"]);
+    assert_actions_for(case, &runs[1], "absence", &["end"]);
+    assert_eq!(
+        end_reason(&setup.binding_dir()),
+        Some(json!("sweep_absent")),
+        "{case}"
+    );
 }
 
 #[track_caller]
-fn assert_unended_with_no_absence(runs: &[Vec<Value>], binding_dir: &Path, pane: &Path) {
-    assert_eq!(end_reason(binding_dir), None);
-    assert!(!pane.join("absence-probe.json").exists());
+fn assert_unended_with_no_absence(runs: &[Vec<Value>], setup: &Setup, case: &str) {
+    assert_eq!(end_reason(&setup.binding_dir()), None, "{case}");
+    assert!(
+        !setup.pane_dir().join("absence-probe.json").exists(),
+        "{case}"
+    );
     for details in runs {
-        assert_sweep_actions(details, "absence", &[]);
+        assert_actions_for(case, details, "absence", &[]);
     }
 }
 
@@ -93,69 +100,6 @@ fn bind_panes(setup: &Setup, count: u32) {
         );
         setup.claim_and_bind_in(&env, &format!("session-{index}"), "startup", 200);
     }
-}
-
-/// `chmod` on a live socket changes its incarnation, and the server and its
-/// panes run on. Whatever the process probe says, that shows nothing gone,
-/// so two applies a minute apart end nothing, and the change is reported once
-/// as history rather than as a probe that did not answer.
-#[test]
-fn a_live_socket_whose_metadata_changed_ends_nothing() {
-    for presence in NON_ABSENT {
-        let setup = Setup::bound();
-        change_socket_metadata(&setup);
-        setup.processes.set(presence);
-        let (runs, diagnostics) = setup.two_applies(&setup.panes, &setup.processes);
-        assert_unended_with_no_absence(&runs, &setup.binding_dir(), &setup.pane_dir());
-        assert_no_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
-        assert_diagnostic(&diagnostics, DiagnosticCode::IncarnationChanged);
-    }
-}
-
-#[track_caller]
-fn assert_old_pane_tree_kept(
-    setup: &Setup,
-    panes: &dyn PaneLister,
-    presence: Presence,
-    require_empty_actions: bool,
-) {
-    setup.processes.set(presence);
-    let before = tree_bytes(&setup.root());
-    let (runs, _) = setup.two_applies(panes, &setup.processes);
-    for details in &runs {
-        if require_empty_actions {
-            assert_sweep_actions(details, "pane_retention", &[]);
-        } else {
-            assert_no_sweep_action(details, "pane_retention", "prune");
-        }
-    }
-    assert!(setup.pane_dir().join("reviews").exists(), "{presence:?}");
-    assert_eq!(tree_bytes(&setup.root()), before, "{presence:?}");
-}
-
-/// The same for an old pane's whole tree: its reviews survive.
-#[test]
-fn a_live_socket_whose_metadata_changed_keeps_an_old_panes_tree() {
-    for presence in NON_ABSENT {
-        let setup = Setup::bound();
-        wezterm_attention::lifecycle::apply_mark_review(&setup.env, "build").expect("mark review");
-        setup.end_long_ago();
-        change_socket_metadata(&setup);
-        assert_old_pane_tree_kept(&setup, &setup.panes, presence, true);
-    }
-}
-
-/// A new server bound the old path, and the process listing read every
-/// process and found none carrying the old pane: that pane is gone.
-#[test]
-fn a_replaced_socket_with_no_process_left_on_the_pane_is_reclaimed() {
-    let setup = Setup::bound();
-    setup.stop_listening();
-    setup.remove_socket();
-    let _new_server = UnixListener::bind(setup.socket()).expect("rebind socket");
-    setup.processes.set(Presence::Absent);
-    let (runs, _) = setup.two_applies(&setup.panes, &setup.processes);
-    assert_ended_by_absence(&runs, &setup.binding_dir());
 }
 
 /// The pid of a process that has exited.
@@ -206,130 +150,222 @@ fn fill_accept_queue(socket: &str) -> (Vec<std::os::fd::OwnedFd>, bool) {
     (queued, false)
 }
 
-/// A live mux whose accept queue is full: its listing fails, and a new
-/// connection is refused on macOS although the server and its panes run on.
-/// Whatever the process probe says, two applies a minute apart end nothing.
-#[test]
-fn a_live_mux_with_a_full_accept_queue_ends_nothing() {
-    for presence in NON_ABSENT {
-        let setup = Setup::bound();
-        let (_queued, refused) = fill_accept_queue(setup.socket());
-        if cfg!(target_os = "macos") {
-            assert!(refused, "the full queue must refuse a connection");
-        }
-        setup.processes.set(presence);
-        let (runs, diagnostics) = setup.two_applies(&StubPanes::unanswered(), &setup.processes);
-        assert_eq!(
-            end_reason(&setup.binding_dir()),
-            None,
-            "{presence:?}: {diagnostics:?}"
-        );
-        assert!(
-            !setup.pane_dir().join("absence-probe.json").exists(),
-            "{presence:?}"
-        );
-        for details in &runs {
-            assert_no_sweep_action(details, "absence", "end");
-        }
-    }
+#[derive(Clone, Copy)]
+enum Sock {
+    Meta,
+    Replaced,
+    FullQueue,
+    Stopped,
+    Removed,
 }
 
-/// The same for an old pane's whole tree: it survives with its reviews.
-#[test]
-fn a_live_mux_with_a_full_accept_queue_keeps_an_old_panes_tree() {
-    for presence in NON_ABSENT {
-        let setup = Setup::bound();
+fn open_sock(
+    state: Sock,
+    gui_exited: Option<bool>,
+    aged: bool,
+    case: &str,
+) -> (Setup, Box<dyn std::any::Any>, bool) {
+    let setup = match gui_exited {
+        Some(true) => Setup::bound_at(&format!("gui-sock-{}", exited_pid())),
+        Some(false) => Setup::bound_at(&format!("gui-sock-{}", std::process::id())),
+        None => Setup::bound(),
+    };
+    if aged {
         wezterm_attention::lifecycle::apply_mark_review(&setup.env, "build").expect("mark review");
         setup.end_long_ago();
-        let (_queued, _) = fill_accept_queue(setup.socket());
-        assert_old_pane_tree_kept(&setup, &StubPanes::unanswered(), presence, false);
+    }
+    let use_unans = matches!(state, Sock::FullQueue | Sock::Stopped);
+    let guard: Box<dyn std::any::Any> = match state {
+        Sock::Meta => {
+            change_socket_metadata(&setup);
+            Box::new(())
+        }
+        Sock::Replaced => {
+            setup.stop_listening();
+            setup.remove_socket();
+            Box::new(UnixListener::bind(setup.socket()).expect("rebind"))
+        }
+        Sock::FullQueue => {
+            let (queued, refused) = fill_accept_queue(setup.socket());
+            if cfg!(target_os = "macos") {
+                assert!(refused, "{case}: full queue must refuse");
+            }
+            Box::new(queued)
+        }
+        Sock::Stopped => {
+            setup.stop_listening();
+            Box::new(())
+        }
+        Sock::Removed => {
+            setup.remove_socket();
+            Box::new(())
+        }
+    };
+    (setup, guard, use_unans)
+}
+
+/// Socket state × process presence decides binding reclamation vs history
+/// retention and aged pane-tree survival:
+/// - `chmod` on a live socket changes its incarnation while running on
+///   (`incarnation_changed`, never `probe_unavailable`); a live mux with a full
+///   accept queue refuses connections on macOS while running on.
+/// - A replaced/refusing socket with no process carrying the pane, or a stale /
+///   gone `gui-sock-<pid>` whose GUI exited, reclaims the binding cleanly.
+/// - A refusing/gone GUI whose process runs, or a refusing mux with nothing
+///   proving exit, keeps records as history.
+#[test]
+fn socket_state_and_process_presence_decide_binding_and_pane_retention() {
+    #[derive(Clone, Copy)]
+    enum Expect {
+        Reclaim(bool),
+        Kept(Option<DiagnosticCode>),
+        NoEnd,
+        Tree(bool),
+    }
+    use DiagnosticCode::*;
+    use Expect::*;
+    use Presence::*;
+    use Sock::*;
+    let all: &[Presence] = &NON_ABSENT;
+    let abs: &[Presence] = &[Absent];
+    let uns: &[Presence] = &[Unseen];
+    let inc = Some(IncarnationChanged);
+    let refu = Some(SocketRefused);
+    let gone = Some(SocketGone);
+    // (name, sock, gui_exited, presences, expect)
+    let cases = [
+        ("meta changed", Meta, None, all, Kept(inc)),
+        ("meta tree", Meta, None, all, Tree(true)),
+        ("replaced absent", Replaced, None, abs, Reclaim(false)),
+        ("full queue", FullQueue, None, all, NoEnd),
+        ("full queue tree", FullQueue, None, all, Tree(false)),
+        ("exited gui stale", Stopped, Some(true), uns, Reclaim(true)),
+        ("live gui refusing", Stopped, Some(false), uns, Kept(refu)),
+        ("refusing mux", Stopped, None, all, Kept(None)),
+        ("exited gui gone", Removed, Some(true), uns, Reclaim(true)),
+        ("live gui gone", Removed, Some(false), uns, Kept(gone)),
+        ("refusing absent", Stopped, None, abs, Reclaim(true)),
+    ];
+    for (name, state, gui, presences, expect) in cases {
+        let aged = matches!(expect, Tree(_));
+        for (idx, &presence) in presences.iter().enumerate() {
+            let label = format!("{name} ({presence:?})");
+            let (setup, _guard, use_unans) = open_sock(state, gui, aged, &label);
+            let addr = setup.address();
+            setup.processes.set(presence);
+            let unans = StubPanes::unanswered();
+            let panes: &dyn PaneLister = if use_unans { &unans } else { &setup.panes };
+            if matches!((state, gui), (Stopped, Some(true))) {
+                let (rows, diags) = setup.bindings_with(panes, &setup.processes);
+                let pres = rows[0].pane_presence;
+                assert_eq!(pres, PanePresence::VerifiedAbsent, "{label}");
+                assert!(diags.is_empty(), "{label}: {diags:?}");
+                let (_, doc) = wezterm_attention::maintenance::doctor_with_environment(
+                    &setup.root(),
+                    &BTreeMap::new(),
+                    Some(panes),
+                    Some(&setup.processes),
+                    &SystemProcessInspector,
+                )
+                .expect("doctor");
+                assert_no_diag_for(&label, &doc, RealmUnavailable);
+            }
+            let before = aged.then(|| tree_bytes(&setup.root()));
+            let (runs, diags) = setup.two_applies(panes, &setup.processes);
+            match expect {
+                Reclaim(clean) => {
+                    assert_ended_by_absence(&runs, &setup, &label);
+                    if clean {
+                        assert!(diags.is_empty(), "{label}: {diags:?}");
+                    }
+                }
+                Kept(diag) => {
+                    assert_unended_with_no_absence(&runs, &setup, &label);
+                    match diag {
+                        Some(IncarnationChanged) => {
+                            assert_no_diag_for(&label, &diags, ProbeUnavailable);
+                            assert_diag_for(&label, &diags, IncarnationChanged);
+                        }
+                        Some(SocketRefused) => {
+                            let c = diagnostic_codes(&diags);
+                            assert_eq!(c, ["socket_refused", "socket_refused"], "{label}");
+                        }
+                        Some(code) => assert_diag_for(&label, &diags, code),
+                        None if idx + 1 == presences.len() => {
+                            let want = json!(addr.incarnation_id);
+                            setup.for_each_maintenance_cli(
+                                "exit 3",
+                                "socket_refused",
+                                |_, _, r| {
+                                    let inc = &r[0]["context"]["incarnations"][0]["incarnation_id"];
+                                    assert_eq!(r.len(), 1, "{label}: {r:?}");
+                                    assert_eq!(inc, &want, "{label}");
+                                },
+                            );
+                            assert_eq!(end_reason(&setup.binding_dir()), None, "{label}");
+                        }
+                        None => {}
+                    }
+                }
+                NoEnd => {
+                    let probe = setup.pane_dir().join("absence-probe.json");
+                    assert_eq!(end_reason(&setup.binding_dir()), None, "{label}: {diags:?}");
+                    assert!(!probe.exists(), "{label}");
+                    for d in &runs {
+                        assert_no_action_for(&label, d, "absence", "end");
+                    }
+                }
+                Tree(empty) => {
+                    for d in &runs {
+                        if empty {
+                            assert_actions_for(&label, d, "pane_retention", &[]);
+                        } else {
+                            assert_no_action_for(&label, d, "pane_retention", "prune");
+                        }
+                    }
+                    assert!(setup.pane_dir().join("reviews").exists(), "{label}");
+                    assert_eq!(tree_bytes(&setup.root()), before.unwrap(), "{label}");
+                }
+            }
+        }
     }
 }
 
-/// A GUI that quit and left its socket file behind: its `gui-sock-<pid>`
-/// process no longer exists, so its local panes ended with it. The pane reads
-/// absent, the binding ends after two sightings, and every answer is complete.
+/// An unanswered mux leaves doctor and sweep incomplete with exit 1, whether
+/// checking a bound pane or a tab-order file naming its pane.
 #[test]
-fn an_exited_guis_stale_socket_file_is_reclaimed() {
-    let setup = Setup::bound_at(&format!("gui-sock-{}", exited_pid()));
-    setup.stop_listening();
-    setup.processes.set(Presence::Unseen);
-    let unanswered = StubPanes::unanswered();
-    let (rows, diagnostics) = setup.bindings_with(&unanswered, &setup.processes);
-    assert_eq!(
-        rows[0].pane_presence,
-        PanePresence::VerifiedAbsent,
-        "{diagnostics:?}"
+fn unanswered_mux_leaves_maintenance_cli_incomplete() {
+    #[track_caller]
+    fn check(name: &str, setup: &Setup, cmds: &[&[&str]], tab: Option<&Path>) {
+        for args in cmds {
+            let (code, resp) = setup.cli_outside_with_script("exit 3", args);
+            assert_eq!(
+                (code, &resp["complete"]),
+                (Some(1), &json!(false)),
+                "{name} {args:?}"
+            );
+            if let Some(p) = tab {
+                assert!(p.exists(), "{name} {args:?}");
+            } else {
+                assert_eq!(resp["status"], "unavailable", "{name} {args:?}");
+            }
+        }
+    }
+    let s = Setup::new();
+    s.claim();
+    let p = write_tab_order(&s.root(), 5, &[&s.v2_marker("42")]);
+    check(
+        "tab order",
+        &s,
+        &[&["sweep", "--json"], &["sweep", "--apply", "--json"]],
+        Some(&p),
     );
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let (_, doctor_diags) = wezterm_attention::maintenance::doctor_with_environment(
-        &setup.root(),
-        &BTreeMap::new(),
-        Some(&unanswered),
-        Some(&setup.processes),
-        &SystemProcessInspector,
-    )
-    .expect("doctor");
-    assert_no_diagnostic(&doctor_diags, DiagnosticCode::RealmUnavailable);
-    let (runs, diagnostics) = setup.two_applies(&unanswered, &setup.processes);
-    assert_ended_by_absence(&runs, &setup.binding_dir());
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-}
-
-/// A GUI socket that refuses while its process still runs shows nothing gone:
-/// the records are kept, and reported as history.
-#[test]
-fn a_refusing_gui_socket_whose_process_runs_is_kept() {
-    let setup = Setup::bound_at(&format!("gui-sock-{}", std::process::id()));
-    setup.stop_listening();
-    setup.processes.set(Presence::Unseen);
-    let (runs, diagnostics) = setup.two_applies(&StubPanes::unanswered(), &setup.processes);
-    for details in &runs {
-        assert_sweep_actions(details, "absence", &[]);
-    }
-    assert_eq!(end_reason(&setup.binding_dir()), None);
-    assert_eq!(
-        diagnostic_codes(&diagnostics),
-        ["socket_refused", "socket_refused"]
+    check(
+        "bound mux",
+        &Setup::bound(),
+        &[&["doctor", "--json"], &["sweep", "--json"]],
+        None,
     );
-}
-
-/// A mux socket that refuses, with nothing to show its server gone: every
-/// record is kept, and doctor and sweep report it once as history and stay
-/// complete.
-#[test]
-fn a_refusing_mux_socket_is_kept_as_history() {
-    let setup = Setup::bound();
-    let address = setup.address();
-    setup.stop_listening();
-    for presence in NON_ABSENT {
-        setup.processes.set(presence);
-        let (runs, _) = setup.two_applies(&StubPanes::unanswered(), &setup.processes);
-        assert_unended_with_no_absence(&runs, &setup.binding_dir(), &setup.pane_dir());
-    }
-    setup.for_each_maintenance_cli("exit 3", "socket_refused", |_, _, refused| {
-        assert_eq!(refused.len(), 1);
-        assert_eq!(
-            refused[0]["context"]["incarnations"][0]["incarnation_id"],
-            json!(address.incarnation_id)
-        );
-    });
-    assert_eq!(end_reason(&setup.binding_dir()), None);
-}
-
-/// A tab-order file naming a pane whose mux did not answer is kept, and its
-/// fate is undecided, so sweep is incomplete, as it is for a binding.
-#[test]
-fn a_tab_order_pane_whose_mux_does_not_answer_leaves_sweep_incomplete() {
-    let setup = Setup::new();
-    setup.claim();
-    let path = write_tab_order(&setup.root(), 5, &[&setup.v2_marker("42")]);
-    for arguments in [&["sweep", "--json"][..], &["sweep", "--apply", "--json"]] {
-        let (code, response) = setup.cli_outside_with_script("exit 3", arguments);
-        assert_eq!(code, Some(1), "{arguments:?}: {response}");
-        assert_eq!(response["complete"], false, "{arguments:?}: {response}");
-        assert!(path.exists());
-    }
 }
 
 /// However the pane listing fails -- no answer, or an answer that is not a
@@ -378,32 +414,6 @@ fn an_apply_asks_an_unanswered_socket_once() {
     assert_eq!(panes.calls(), 1);
 }
 
-/// A missing `gui-sock-<pid>` socket whose GUI process has exited: the GUI's
-/// local panes ended with it, so the pane is absent, and the binding ends
-/// after two sightings although the process listing could not read every
-/// process.
-#[test]
-fn a_gone_gui_socket_whose_process_exited_is_reclaimed() {
-    let setup = Setup::bound_at(&format!("gui-sock-{}", exited_pid()));
-    setup.remove_socket();
-    setup.processes.set(Presence::Unseen);
-    let (runs, diagnostics) = setup.two_applies(&setup.panes, &setup.processes);
-    assert_ended_by_absence(&runs, &setup.binding_dir());
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-}
-
-/// The same name with a process that still runs proves nothing: the GUI may
-/// still run with its socket removed.
-#[test]
-fn a_gone_gui_socket_whose_process_runs_is_kept() {
-    let setup = Setup::bound_at(&format!("gui-sock-{}", std::process::id()));
-    setup.remove_socket();
-    setup.processes.set(Presence::Unseen);
-    let (runs, diagnostics) = setup.two_applies(&setup.panes, &setup.processes);
-    assert_unended_with_no_absence(&runs, &setup.binding_dir(), &setup.pane_dir());
-    assert_diagnostic(&diagnostics, DiagnosticCode::SocketGone);
-}
-
 /// Sixty panes under a socket that is gone, with nothing to show the server
 /// gone, are sixty panes of kept history. Doctor and sweep report it as one
 /// diagnostic that names the incarnation, where it lies, and how many panes
@@ -425,21 +435,6 @@ fn many_panes_under_a_gone_socket_leave_doctor_and_sweep_complete() {
             );
         }
     });
-}
-
-/// A mux whose socket carries the incarnation and does not answer leaves its
-/// panes unknown: doctor and sweep both say so and exit 1.
-#[test]
-fn a_mux_that_does_not_answer_leaves_doctor_and_sweep_incomplete() {
-    let setup = Setup::bound();
-    for arguments in [&["doctor", "--json"][..], &["sweep", "--json"]] {
-        let (code, response) = setup.cli_outside_with_script("exit 3", arguments);
-        assert_eq!(code, Some(1), "{arguments:?}: {response}");
-        assert_json_subset(
-            &response,
-            &json!({"complete": false, "status": "unavailable"}),
-        );
-    }
 }
 
 /// Every reader names a removed socket the same way: `socket_gone`.
@@ -465,17 +460,40 @@ fn every_reader_calls_a_removed_socket_gone() {
     assert_window_unavailable(&windows[0], WindowCheckReason::SocketGone);
 }
 
-/// Inspect agrees with bindings about a server shown to have exited: the
-/// scope matches and the pane is absent.
+/// `inspect` agrees with `bindings` about stopped sockets: an exited GUI's
+/// stale socket matches with an absent pane; a refusing mux socket leaves the
+/// scope unavailable with a `scope`-facet `socket_refused`.
 #[test]
-fn inspect_reads_a_pane_of_an_exited_server_as_absent() {
-    let setup = Setup::bound_at(&format!("gui-sock-{}", exited_pid()));
-    setup.stop_listening();
-    let facts =
-        setup.inspect_with_panes(&setup.claude_scope("session-a"), &StubPanes::unanswered());
-    assert_eq!(facts.scope_relation, ScopeRelation::Matched);
-    assert_eq!(facts.pane_presence, PanePresence::VerifiedAbsent);
-    assert!(facts.diagnostics.is_empty(), "{:?}", facts.diagnostics);
+fn inspect_reads_exited_and_refusing_sockets_consistently() {
+    #[track_caller]
+    fn check(name: &str, gui: Option<bool>, rel: ScopeRelation, pres: Option<PanePresence>) {
+        let (setup, _g, _) = open_sock(Sock::Stopped, gui, false, name);
+        let f =
+            setup.inspect_with_panes(&setup.claude_scope("session-a"), &StubPanes::unanswered());
+        assert_eq!(f.scope_relation, rel, "{name}: {:?}", f.diagnostics);
+        if let Some(p) = pres {
+            assert_eq!(f.pane_presence, p, "{name}");
+            assert!(f.diagnostics.is_empty(), "{name}: {:?}", f.diagnostics);
+        } else {
+            assert_eq!(
+                diagnostic_codes(&f.diagnostics),
+                ["socket_refused"],
+                "{name}"
+            );
+            assert_eq!(
+                f.diagnostics[0].context.get("facet"),
+                Some(&json!("scope")),
+                "{name}"
+            );
+        }
+    }
+    check(
+        "exited gui",
+        Some(true),
+        ScopeRelation::Matched,
+        Some(PanePresence::VerifiedAbsent),
+    );
+    check("refusing mux", None, ScopeRelation::Unavailable, None);
 }
 
 /// What sweep could not decide about a pane names that pane and its binding,
@@ -503,36 +521,6 @@ fn sweep_names_each_pane_it_could_not_decide_once() {
             assert_eq!(item.context, expected, "{item:?}");
         }
     }
-}
-
-/// A refusing socket is read as a gone one is: when the process listing read
-/// every process and none carries the pane, the pane is absent, and two
-/// applies end its binding.
-#[test]
-fn a_refusing_socket_with_no_process_left_on_the_pane_is_reclaimed() {
-    let setup = Setup::bound();
-    setup.stop_listening();
-    setup.processes.set(Presence::Absent);
-    let (runs, diagnostics) = setup.two_applies(&StubPanes::unanswered(), &setup.processes);
-    assert_ended_by_absence(&runs, &setup.binding_dir());
-    assert!(diagnostics.is_empty(), "{diagnostics:?}");
-}
-
-/// `inspect` answers a scope whose socket refuses as it answers one whose
-/// socket is gone or replaced: the scope is unavailable, and the scope facet
-/// says why.
-#[test]
-fn inspect_answers_a_refusing_scope_as_a_gone_one() {
-    let setup = Setup::bound();
-    setup.stop_listening();
-    let facts =
-        setup.inspect_with_panes(&setup.claude_scope("session-a"), &StubPanes::unanswered());
-    assert_eq!(facts.scope_relation, ScopeRelation::Unavailable);
-    assert_eq!(diagnostic_codes(&facts.diagnostics), ["socket_refused"]);
-    assert_eq!(
-        facts.diagnostics[0].context.get("facet"),
-        Some(&json!("scope"))
-    );
 }
 
 /// The same session bound under a refusing server and a live one is not a
@@ -608,59 +596,59 @@ fn run_bindings_env(setup: &Setup, extra: &[(&str, &[u8])]) -> (Option<i32>, Val
     (code, response["diagnostics"].clone())
 }
 
-/// A `WEZTERM_ATTENTION_DIR` that is not UTF-8 names no root this command can
-/// use, and is refused as a relative one is, rather than ignored in favour of
-/// the default root.
+/// Non-UTF-8 `WEZTERM_ATTENTION_DIR` or deciding `XDG_STATE_HOME` is refused
+/// rather than falling back to `HOME`. Per the XDG spec, a relative
+/// `XDG_STATE_HOME` is ignored (even non-UTF-8), and `WEZTERM_ATTENTION_DIR`
+/// overrides `XDG_STATE_HOME`.
 #[test]
-fn a_state_directory_that_is_not_utf8_is_refused() {
+fn non_utf8_state_dir_and_xdg_state_home_matrix() {
+    const DIR: &str = "WEZTERM_ATTENTION_DIR";
+    const XDG: &str = "XDG_STATE_HOME";
     let setup = Setup::new();
-    let refused = run_bindings_env(&setup, &[("WEZTERM_ATTENTION_DIR", b"/tmp/state-\xe9")]);
-    let relative = run_bindings_env(&setup, &[("WEZTERM_ATTENTION_DIR", b"relative")]);
-    assert_eq!(refused.0, relative.0);
-    assert_eq!(refused.1[0]["code"], relative.1[0]["code"]);
-    assert_json_subset(
-        &refused.1[0],
-        &json!({"code": "record_invalid", "message": "WEZTERM_ATTENTION_DIR is not UTF-8"}),
+    let (bad, valid) = (b"/tmp/state-\xe9".as_slice(), setup.env[DIR].as_bytes());
+    #[track_caller]
+    fn check(
+        setup: &Setup,
+        name: &str,
+        env: &[(&str, &[u8])],
+        exit: i32,
+        var: Option<&str>,
+    ) -> (Option<i32>, Value) {
+        let got = run_bindings_env(setup, env);
+        assert_eq!(got.0, Some(exit), "{name}: {got:?}");
+        if let Some(v) = var {
+            assert_eq!(got.1[0]["code"], "record_invalid", "{name}");
+            assert_eq!(got.1[0]["message"], format!("{v} is not UTF-8"), "{name}");
+        }
+        got
+    }
+    let dir_bad = check(&setup, "dir non-utf8", &[(DIR, bad)], 1, Some(DIR));
+    let dir_rel = run_bindings_env(&setup, &[(DIR, b"relative")]);
+    assert_eq!(
+        (dir_bad.0, &dir_bad.1[0]["code"]),
+        (dir_rel.0, &dir_rel.1[0]["code"]),
+        "dir non-utf8 vs relative"
     );
-}
-
-/// An `XDG_STATE_HOME` that is not UTF-8 is refused the same way when it is
-/// what decides the root, rather than skipped for the root under `HOME`,
-/// which the plugin would not read. A `WEZTERM_ATTENTION_DIR` that decides
-/// the root makes it irrelevant.
-#[test]
-fn a_state_home_that_is_not_utf8_is_refused_where_it_decides_the_root() {
-    let setup = Setup::new();
-    let not_utf8 = b"/tmp/state-\xe9";
-    let refused = run_bindings_env(&setup, &[("XDG_STATE_HOME", not_utf8)]);
-    assert_eq!(refused.0, Some(1), "{refused:?}");
-    assert_json_subset(
-        &refused.1[0],
-        &json!({"code": "record_invalid", "message": "XDG_STATE_HOME is not UTF-8"}),
-    );
-    let decided = run_bindings_env(
+    check(&setup, "xdg non-utf8", &[(XDG, bad)], 1, Some(XDG));
+    check(
         &setup,
-        &[
-            ("XDG_STATE_HOME", not_utf8),
-            (
-                "WEZTERM_ATTENTION_DIR",
-                setup.env["WEZTERM_ATTENTION_DIR"].as_bytes(),
-            ),
-        ],
+        "xdg overridden",
+        &[(XDG, bad), (DIR, valid)],
+        0,
+        None,
     );
-    assert_eq!(decided.0, Some(0), "{decided:?}");
-}
-
-/// A relative `XDG_STATE_HOME` never decides the root, since the XDG spec
-/// says to ignore it, so one that is also not UTF-8 is ignored as a relative
-/// one that is UTF-8 is, and the root under `HOME` answers.
-#[test]
-fn a_relative_state_home_that_is_not_utf8_is_ignored() {
-    let setup = Setup::new();
-    let not_utf8 = run_bindings_env(&setup, &[("XDG_STATE_HOME", b"state-\xe9")]);
-    let relative = run_bindings_env(&setup, &[("XDG_STATE_HOME", b"state-e")]);
-    assert_eq!(not_utf8.0, Some(0), "{not_utf8:?}");
-    assert_eq!(not_utf8, relative);
+    let xdg_rel = check(
+        &setup,
+        "relative xdg non-utf8",
+        &[(XDG, b"state-\xe9")],
+        0,
+        None,
+    );
+    assert_eq!(
+        xdg_rel,
+        run_bindings_env(&setup, &[(XDG, b"state-e")]),
+        "relative xdg non-utf8 vs utf8"
+    );
 }
 
 /// Removes the socket file and, when `rebind`, binds a new server at its path:
@@ -762,7 +750,7 @@ fn a_server_replaced_while_sweep_lists_ends_only_on_proof() {
             lister.calls()
         );
         if ends {
-            assert_ended_by_absence(&runs, &setup.binding_dir());
+            assert_ended_by_absence(&runs, &setup, "server replaced");
         } else {
             for run in &runs {
                 assert_no_sweep_action(run, "absence", "end");

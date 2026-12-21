@@ -8,37 +8,27 @@ use wezterm_attention::query::ScopeRelation;
 /// The bindings row for `scope`, the `bindings --socket` row for it, and
 /// inspect's answer, with the row inside it, must carry the same health,
 /// confidence and presence. Returns inspect's answer for further checks.
-fn assert_agree(setup: &Setup, scope: &PaneScope) -> PaneFacts {
-    let scoped = |row: &&BindingRow| {
-        row.address == *scope.address() && Some(row.binding_id.as_str()) == scope.binding_id()
+#[track_caller]
+fn assert_agree(setup: &Setup, scope: &PaneScope, case: &str) -> PaneFacts {
+    let matches = |r: &BindingRow| {
+        r.address == *scope.address() && Some(r.binding_id.as_str()) == scope.binding_id()
     };
+    let row_key = |r: &BindingRow| (r.binding_health, r.reader_confidence, r.pane_presence);
     let (rows, _) = setup.read_bindings();
-    let row = rows
-        .iter()
-        .find(scoped)
-        .expect("bindings row for the scope");
-    let (_, socket_rows, _) = setup.read_socket_bindings();
-    let socket_row = socket_rows
-        .iter()
-        .find(scoped)
-        .expect("bindings --socket row");
+    let row = rows.iter().find(|r| matches(r)).expect("bindings row");
+    let (_, sock_rows, _) = setup.read_socket_bindings();
+    let sock = sock_rows.iter().find(|r| matches(r)).expect("socket row");
     let facts = setup.inspect(scope);
-    let expected = json!({
-        "binding_health": row.binding_health,
-        "reader_confidence": row.reader_confidence,
-        "pane_presence": row.pane_presence,
-    });
-    for actual in [
-        json!(socket_row),
-        json!({
-            "binding_health": facts.binding_health,
-            "reader_confidence": facts.reader_confidence,
-            "pane_presence": facts.pane_presence,
-        }),
-        json!(facts.binding.as_ref().expect("inspect's binding row")),
-    ] {
-        assert_json_subset(&actual, &expected);
-    }
+    let inner = facts.binding.as_ref().expect("inspect binding row");
+    let want = row_key(row);
+    let fkey = (
+        facts.binding_health,
+        facts.reader_confidence,
+        facts.pane_presence,
+    );
+    assert_eq!(row_key(sock), want, "{case}: bindings --socket");
+    assert_eq!(fkey, want, "{case}: inspect");
+    assert_eq!(row_key(inner), want, "{case}: inspect.binding");
     facts
 }
 
@@ -49,93 +39,70 @@ fn assert_agree(setup: &Setup, scope: &PaneScope) -> PaneFacts {
 fn an_unreadable_record_beside_the_binding_is_a_diagnostic_not_binding_health() {
     let setup = Setup::bound();
     let scope = setup.claude_scope("session-a");
-    write_bytes(
-        &setup
-            .pane_dir()
-            .join("reviews")
-            .join(format!("{}.json", "a".repeat(64))),
-        "not json",
-    );
-    let facts = assert_agree(&setup, &scope);
+    let review = setup
+        .pane_dir()
+        .join(format!("reviews/{}.json", "a".repeat(64)));
+    write_bytes(&review, "not json");
+    let facts = assert_agree(&setup, &scope, "unreadable review");
     assert_eq!(facts.binding_health, BindingHealth::Valid);
     assert_eq!(facts.reader_confidence, ReaderConfidence::Confirmed);
     assert!(!facts.complete(), "the unreadable review is still reported");
     assert_diagnostic(&facts.diagnostics, DiagnosticCode::RecordInvalid);
 
     fs::write(setup.binding_dir().join("agents"), "not a directory").expect("agents");
-    let facts = assert_agree(&setup, &scope);
+    let facts = assert_agree(&setup, &scope, "agents not directory");
     assert_eq!(facts.binding_health, BindingHealth::Valid);
     assert_eq!(facts.reader_confidence, ReaderConfidence::Confirmed);
 }
 
 #[track_caller]
-fn assert_agree_health(setup: &Setup, expected: BindingHealth) {
-    assert_eq!(
-        assert_agree(setup, &setup.claude_scope("session-a")).binding_health,
-        expected
-    );
+fn assert_agree_health(setup: &Setup, expected: BindingHealth, case: &str) {
+    let got = assert_agree(setup, &setup.claude_scope("session-a"), case).binding_health;
+    assert_eq!(got, expected, "{case}");
 }
 
-/// An unreadable end record is part of the binding itself, and both answers
-/// call the binding invalid for it.
+/// `bindings`, `bindings --socket`, and `inspect` agree on `BindingHealth`
+/// across corrupted end records, live same-server and cross-server rivals, and
+/// history left behind under a restarted server (valid, not a rival).
 #[test]
-fn an_unreadable_end_record_is_invalid_health_in_both_answers() {
+fn cross_reader_binding_health_agreement() {
+    use BindingHealth::{Conflicted, Invalid, Valid};
+
     let setup = Setup::bound();
     fs::write(setup.binding_dir().join("end.json"), "not json").expect("end");
-    assert_agree_health(&setup, BindingHealth::Invalid);
-}
+    assert_agree_health(&setup, Invalid, "unreadable end record");
 
-/// A provider session bound at two live pane addresses is a conflict whichever
-/// command looks at it.
-#[test]
-fn a_conflicted_row_reads_conflicted_through_inspect() {
     let setup = Setup::bound();
-    let root = setup.root();
-    let record =
+    let rec =
         setup.write_resumed_binding("99", "00000000-0000-4000-8000-000000000702", "session-a");
     // As the writer does, the binding with its session index entry.
-    let (entry_path, entry) =
-        wezterm_attention::records::binding_session_entry(&root, &record).expect("entry");
-    atomic_replace(&entry_path, &entry).expect("write the entry");
+    let (p, e) = wezterm_attention::records::binding_session_entry(&setup.root(), &rec).unwrap();
+    atomic_replace(&p, &e).expect("write the entry");
     setup.panes.set(vec![
         pane_row("42", "/dev/ttys888"),
         pane_row("99", "/dev/ttys889"),
     ]);
-    assert_agree_health(&setup, BindingHealth::Conflicted);
-
+    assert_agree_health(&setup, Conflicted, "same-server rival");
     // The other pane is gone: history, not a rival.
     setup.set_pane_ids(&["42"]);
     setup.processes.set(Presence::Absent);
-    assert_agree_health(&setup, BindingHealth::Valid);
-}
+    assert_agree_health(&setup, Valid, "same-server rival gone");
 
-/// A rival binding of the same provider session under another server is a
-/// conflict for the row, and `bindings --socket` sees it although the rival is
-/// not one of that server's rows.
-#[test]
-fn a_rival_under_another_server_reads_conflicted_through_every_answer() {
     let setup = Setup::bound();
-    let (_second, _) =
+    let (_srv, _) =
         super::realm_filters::bind_on_another_socket(&setup, "second.sock", "session-a");
-    assert_agree_health(&setup, BindingHealth::Conflicted);
-}
+    assert_agree_health(&setup, Conflicted, "other-server rival");
 
-/// After the mux server restarts, a session resumed under the new server
-/// leaves its binding under the old one. That server is gone, so the old
-/// binding is history, not a rival, in every answer.
-#[test]
-fn a_binding_under_a_server_that_is_gone_does_not_conflict() {
     let setup = Setup::bound();
     setup.remove_socket();
-    let _new_server = UnixListener::bind(setup.socket()).expect("a new server on the same path");
+    let _srv = UnixListener::bind(setup.socket()).expect("rebind socket");
     setup.claim_and_bind();
     let (rows, _) = setup.read_bindings();
-    assert_eq!(rows.len(), 2, "one binding under each server: {rows:?}");
-    assert_agree_health(&setup, BindingHealth::Valid);
+    assert_eq!(rows.len(), 2, "restarted-server history: {rows:?}");
+    assert_agree_health(&setup, Valid, "restarted-server history");
     assert!(
-        rows.iter()
-            .all(|r| r.binding_health == BindingHealth::Valid),
-        "{rows:?}"
+        rows.iter().all(|r| r.binding_health == Valid),
+        "restarted-server history: {rows:?}"
     );
 }
 

@@ -89,22 +89,14 @@ fn the_latest_prompt_outlives_its_eviction_from_the_general_pool() {
     let prompt = prompt_ids(&c.lifecycle());
     assert_eq!(prompt.len(), 1);
     for i in 0..70 {
-        c.hook(
-            "PreToolUse",
-            json!({"tool_name": "Bash", "tool_use_id": format!("tool-{i}")}),
-            400 + i,
-        );
+        let p = json!({"tool_name": "Bash", "tool_use_id": format!("tool-{i}")});
+        c.hook("PreToolUse", p, 400 + i);
     }
     let view = c.lifecycle();
-    assert!(
-        prompt_ids(&view).is_empty(),
-        "the general pool still holds the prompt"
-    );
+    assert!(prompt_ids(&view).is_empty(), "general pool kept prompt");
     assert!(view["retention_floors"]["lead_general"].is_string());
-    assert_fields(
-        &view["latest_prompt"],
-        json!({"observation_id": prompt[0], "observed_mono_ns": mono_ns(300)}),
-    );
+    let want = json!({"observation_id": prompt[0], "observed_mono_ns": mono_ns(300)});
+    assert_fields(&view["latest_prompt"], want);
     let record = c.record();
     assert_eq!(record["latest"], view["latest_prompt"]);
     assert_eq!(record["answers"], json!([]));
@@ -122,7 +114,7 @@ fn a_prompt_delivered_late_leaves_the_newer_latest_prompt() {
 }
 
 #[test]
-fn an_invalid_prompt_record_is_moved_aside_and_started_again() {
+fn unusable_prompt_records_recover_or_preserve_the_pooled_prompt() {
     let c = PromptCase::new("claude");
     let path = c.write("prompts.json", b"{not json");
     let d = c.prompt(300).diagnostic.expect("restart reported");
@@ -133,88 +125,100 @@ fn an_invalid_prompt_record_is_moved_aside_and_started_again() {
     );
     assert_eq!(c.record()["latest"]["observed_mono_ns"], mono_ns(300));
     assert_quarantined(&path, None);
-}
 
-#[test]
-fn a_prompt_record_that_cannot_be_read_is_reported_and_the_prompt_still_recorded() {
-    let c = PromptCase::new("claude");
-    let path = c.file("prompts.json");
-    make_dir_blocking_file(&path);
-    assert!(
-        c.prompt(300).diagnostic.is_some(),
-        "the unreadable record is reported"
-    );
-    assert!(path.is_dir(), "the record is left as it is");
-    let view = c.lifecycle();
-    assert_eq!(prompt_ids(&view).len(), 1);
-    assert_fields(
-        &view,
-        json!({
-            "availability": "available",
-            "latest_prompt": {"observed_mono_ns": mono_ns(300)},
-        }),
-    );
-}
-
-#[test]
-fn inspect_reports_an_unusable_prompt_record_and_keeps_the_pooled_prompt() {
-    let c = PromptCase::new("claude");
-    c.prompt(300);
-    let path = c.file("prompts.json");
-    let valid = c.record();
-    for (field, value, code) in [
-        ("answers", json!("none"), "record_invalid"),
-        ("schema", json!(999), "future_schema"),
-    ] {
-        let mut record = valid.clone();
-        record[field] = value;
-        write_json_bytes(&path, &record);
+    // (name, patch_field, patch_value, expected_diag_code)
+    let cases = [
+        ("unreadable dir", None, Value::Null, ""),
+        (
+            "invalid answers",
+            Some("answers"),
+            json!("none"),
+            "record_invalid",
+        ),
+        // A record a newer writer wrote is left as it is.
+        ("future schema", Some("schema"), json!(999), "future_schema"),
+    ];
+    for (name, field, value, code) in cases {
+        let c = PromptCase::new("claude");
+        let path = c.file("prompts.json");
+        if let Some(field) = field {
+            c.prompt(300);
+            patch_raw_json_file(&path, |r| r[field] = value.clone());
+        } else {
+            make_dir_blocking_file(&path);
+            assert!(c.prompt(300).diagnostic.is_some(), "{name}");
+            assert!(path.is_dir(), "{name}");
+        }
         let view = c.lifecycle();
-        assert_fields(
-            &view,
-            json!({
-                "availability": "available",
-                "latest_prompt": {"observed_mono_ns": mono_ns(300)},
-            }),
-        );
-        let codes: Vec<_> = view["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|d| &d["code"])
-            .collect();
-        assert_eq!(codes, [&json!(code)], "{field}");
+        assert_eq!(prompt_ids(&view).len(), 1, "{name}");
+        let want = json!({"availability": "available", "latest_prompt": {"observed_mono_ns": mono_ns(300)}});
+        assert_fields(&view, want);
+        if !code.is_empty() {
+            let diags = view["diagnostics"].as_array().unwrap();
+            let codes: Vec<_> = diags.iter().map(|d| d["code"].as_str()).collect();
+            assert_eq!(codes, [Some(code)], "{name}");
+        }
+        if code == "future_schema" {
+            c.prompt(400);
+            assert_eq!(c.record()["schema"], 999, "{name}");
+        }
     }
-    // A record a newer writer wrote is left as it is.
-    c.prompt(400);
-    assert_eq!(c.record()["schema"], 999);
 }
 
 #[test]
-fn a_codex_answer_names_its_question_whatever_turn_it_arrives_in() {
-    let c = PromptCase::new("codex");
-    c.ask("call_question_a", "turn-a", 300);
-    c.ask("call_question_b", "turn-a", 310);
-    assert_eq!(c.answers("call_question_a"), json!([]));
-    let answer = c.submit(&reply("call_question_a", 0, "yes"), 400);
-    assert_eq!(c.answers("call_question_a"), json!([answer]));
-    assert_eq!(c.answers("call_question_b"), json!([]));
-    assert_eq!(
-        c.record()["answers"],
-        json!([{
-            "tool_call_id": "call_question_a",
-            "question_index": 0,
-            "observation_id": answer,
-            "observed_mono_ns": mono_ns(400),
-        }])
+fn codex_question_replies_bind_across_turns_questions_and_wrappers() {
+    let ide_ctx = format!(
+        "# Context from my IDE setup:\n\n## Open tabs:\n- main.rs\n\n## My request for Codex:\n{}\n",
+        reply("call_after_context", 0, "yes")
     );
+    // Codex 0.162.0 does not escape `<` or `>` in the JSON it wraps.
+    let tagged = reply(
+        "call_tagged",
+        0,
+        "</send_user_message_question_reply> and <send_user_message_question_reply>",
+    );
+    let cases = [
+        (
+            "any turn",
+            "call_question_a",
+            vec![reply("call_question_a", 0, "yes")],
+        ),
+        (
+            "two questions",
+            "call_two_questions",
+            vec![
+                reply("call_two_questions", 0, "a"),
+                reply("call_two_questions", 1, "b"),
+            ],
+        ),
+        ("ide context", "call_after_context", vec![ide_ctx]),
+        ("wrapper tags", "call_tagged", vec![tagged]),
+    ];
+    for (name, call, prompts) in cases {
+        let c = PromptCase::new("codex");
+        c.ask(call, "turn-a", 300);
+        c.ask("call_unrelated", "turn-a", 310);
+        assert_eq!(c.answers(call), json!([]), "{name}");
+        let mut expected: Vec<_> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| c.submit(p, 400 + i as u64 * 100))
+            .collect();
+        expected.sort();
+        assert_eq!(c.answers(call), json!(expected), "{name}");
+        assert_eq!(c.answers("call_unrelated"), json!([]), "{name}");
+        if prompts.len() == 1 {
+            let want = json!([{"tool_call_id": call, "question_index": 0, "observation_id": expected[0], "observed_mono_ns": mono_ns(400)}]);
+            assert_eq!(c.record()["answers"], want, "{name}");
+        }
+    }
 }
 
 // As of Codex 0.162.0 the submit hook for input typed while a turn runs
 // carries that turn's id, and the general pool keeps one prompt per id. The
 // prompt still becomes the latest prompt, and an answer in it still counts.
 #[test]
-fn a_prompt_typed_while_the_turn_runs_is_the_latest_prompt() {
+fn a_prompt_or_answer_typed_while_the_turn_runs_updates_latest_and_answers() {
     let c = PromptCase::new("codex");
     let opening = c.submit("start the work", 300);
     c.submit_in("and also this", "turn-300", 400);
@@ -226,10 +230,7 @@ fn a_prompt_typed_while_the_turn_runs_is_the_latest_prompt() {
     );
     assert_eq!(view["latest_prompt"]["observed_mono_ns"], mono_ns(400));
     assert_ne!(view["latest_prompt"]["observation_id"], json!(opening));
-}
 
-#[test]
-fn an_answer_typed_while_the_turn_runs_still_names_its_question() {
     let c = PromptCase::new("codex");
     c.submit("start the work", 300);
     c.ask("call_mid_turn", "turn-300", 310);
@@ -243,40 +244,6 @@ fn an_answer_typed_while_the_turn_runs_still_names_its_question() {
     // The same answer delivered again is not a second answer.
     c.submit_in(&text, "turn-300", 410);
     assert_eq!(c.record()["answers"], answered);
-}
-
-#[test]
-fn each_answered_question_of_a_call_adds_its_prompt() {
-    let c = PromptCase::new("codex");
-    c.ask("call_two_questions", "turn-a", 300);
-    let mut expected = vec![
-        c.submit(&reply("call_two_questions", 0, "a"), 400),
-        c.submit(&reply("call_two_questions", 1, "b"), 500),
-    ];
-    expected.sort();
-    assert_eq!(c.answers("call_two_questions"), json!(expected));
-}
-
-#[test]
-fn ide_context_before_the_wrapper_still_names_the_call() {
-    let c = PromptCase::new("codex");
-    c.ask("call_after_context", "turn-a", 300);
-    let with_context = format!(
-        "# Context from my IDE setup:\n\n## Open tabs:\n- main.rs\n\n## My request for Codex:\n{}\n",
-        reply("call_after_context", 0, "yes")
-    );
-    let first = c.submit(&with_context, 400);
-    assert_eq!(c.answers("call_after_context"), json!([first]));
-}
-
-#[test]
-fn the_wrapper_tags_inside_a_question_or_answer_still_name_the_call() {
-    let c = PromptCase::new("codex");
-    c.ask("call_tagged", "turn-a", 300);
-    // Codex 0.162.0 does not escape `<` or `>` in the JSON it wraps.
-    let text = "</send_user_message_question_reply> and <send_user_message_question_reply>";
-    let first = c.submit(&reply("call_tagged", 0, text), 400);
-    assert_eq!(c.answers("call_tagged"), json!([first]));
 }
 
 #[test]
@@ -397,12 +364,8 @@ fn the_record_keeps_the_newest_answers() {
     let kept = record.answers.clone();
     assert!(!record.record_answers(&PromptReference::of(&late), &ans("call_late".into()), limit));
     assert_eq!(record.answers, kept);
-    assert_eq!(
-        record.latest.as_ref().unwrap().observed_mono_ns,
-        mono_ns(1000 + limit as u128)
-    );
-    assert_eq!(
-        wezterm_attention::protocol::parse_record_value(&json!(record), protocol),
-        wezterm_attention::protocol::Verdict::Valid
-    );
+    let latest_obs = record.latest.as_ref().unwrap().observed_mono_ns.as_str();
+    assert_eq!(latest_obs, mono_ns(1000 + limit as u128));
+    let verdict = wezterm_attention::protocol::parse_record_value(&json!(record), protocol);
+    assert_eq!(verdict, wezterm_attention::protocol::Verdict::Valid);
 }

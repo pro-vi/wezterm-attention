@@ -815,6 +815,13 @@ fn patch_json_file(path: &Path, edit: impl FnOnce(&mut Value)) {
 }
 
 #[track_caller]
+fn patch_raw_json_file(path: &Path, edit: impl FnOnce(&mut Value)) {
+    let mut value: Value = read_json_file(path);
+    edit(&mut value);
+    fs::write(path, serde_json::to_vec(&value).expect("serialize JSON")).expect("write raw JSON");
+}
+
+#[track_caller]
 fn make_dir_blocking_file(path: &Path) {
     let _ = fs::remove_file(path);
     fs::create_dir_all(path).expect("create blocking directory");
@@ -973,7 +980,7 @@ fn same_claim_event_reaches_snapshot() {
     assert_eq!(
         first,
         fx.read("lifecycle.json"),
-        "native retry retains exact observation identity"
+        "native retry retains observation identity"
     );
 }
 
@@ -2049,53 +2056,40 @@ fn nested_startup_conflicts_and_nested_resume_replaces() {
 fn prompt_return_clears_lead_only_and_newer_hook_reactivates() {
     let fx = Fixture::started("claude", "session-a");
     fx.hook("PreToolUse", json!({"tool_name":"Bash"}), 300);
-    fx.hook(
-        "PreToolUse",
-        json!({"tool_name":"Bash","agent_id":"child-a","agent_type":"Explore"}),
-        350,
-    );
+    let child = json!({"tool_name":"Bash","agent_id":"child-a","agent_type":"Explore"});
+    fx.hook("PreToolUse", child, 350);
     assert_eq!(fx.shown(), "thinking");
     assert_eq!(live_child_ids(&fx, "claude", "session-a"), ["child-a"]);
-    assert_eq!(
-        prompt_return(&fx.env, &ns20(400)).unwrap().disposition,
-        "applied"
-    );
+    let ret = prompt_return(&fx.env, &ns20(400)).unwrap();
+    assert_eq!(ret.disposition, "applied");
     assert!(fx.has("activity-clear.json") && !fx.has("end.json"));
     assert_eq!(live_child_ids(&fx, "claude", "session-a"), ["child-a"]);
-    assert_eq!(
-        fx.hook("PreToolUse", json!({"tool_name":"Bash"}), 500)
-            .disposition,
-        "applied"
-    );
+    let next = fx.hook("PreToolUse", json!({"tool_name":"Bash"}), 500);
+    assert_eq!(next.disposition, "applied");
     assert!(fx.json("activity.json").get("publication_id").is_none());
 }
 
 #[test]
-fn codex_parent_stop_clears_children_with_the_same_observation() {
+fn codex_parent_stop_child_clearing_uses_surviving_activity_order() {
+    let child = |fx: &Fixture, agent, at| {
+        let p = json!({"tool_name":"shell","agent_id":agent,"agent_type":"worker"});
+        fx.hook("PreToolUse", p, at);
+    };
+    // Parent stop clears children older than its observation.
     let fx = Fixture::started("codex", "thread-a");
     for (agent, at) in [("child-a", 300), ("child-b", 350)] {
-        fx.hook(
-            "PreToolUse",
-            json!({"tool_name":"shell","agent_id":agent,"agent_type":"worker"}),
-            at,
-        );
+        child(&fx, agent, at);
     }
     assert_eq!(fx.stop(400).disposition, "applied");
     let exp =
         json!({"parent_clear": {"observed_mono_ns": ns20(400), "removed": ["child-a", "child-b"]}});
     assert_fields(&fx.json("children.json"), exp);
     assert!(live_child_ids(&fx, "codex", "thread-a").is_empty());
-}
 
-#[test]
-fn duplicate_codex_stop_keeps_a_child_newer_than_the_surviving_activity() {
+    // Duplicate stop keeps a child newer than the surviving activity.
     let fx = Fixture::started("codex", "thread-a");
     fx.stop(300);
-    fx.hook(
-        "PreToolUse",
-        json!({"tool_name":"shell","agent_id":"child-a","agent_type":"worker"}),
-        400,
-    );
+    child(&fx, "child-a", 400);
     fx.stop(500);
     assert_eq!(
         fx.json("children.json")["parent_clear"]["observed_mono_ns"],
@@ -2126,22 +2120,37 @@ fn malformed_agent_type_is_ignored_and_long_paths_use_the_path_limit() {
 }
 
 #[test]
-fn stale_pi_clear_preserves_newer_activity_and_review() {
-    let fx = Fixture::started("pi", "pi-a");
+fn pi_clear_fences_stale_events_and_shares_binding_with_review() {
+    let pi = || Fixture::started("pi", "pi-a");
+    // Stale clear preserves newer activity and review.
+    let fx = pi();
     let clear = fx.ev("bus", json!({"state":"clear"}));
     fx.apply_at(&clear, 300);
     fx.plain("agent_start", 400);
     fx.hook("bus", json!({"state":"review"}), 450);
     assert_eq!(fx.apply_at(&clear, 250).disposition, "ignored");
     assert!(fx.review_path("pi-bus").exists());
-}
 
-#[test]
-fn a_settle_covered_by_a_later_clear_is_ignored() {
-    let fx = Fixture::started("pi", "pi-a");
+    // Settle covered by a later clear is ignored.
+    let fx = pi();
     fx.plain("agent_start", 300);
     fx.hook("bus", json!({"state":"clear"}), 500);
     assert_eq!(fx.plain("agent_settled", 400).disposition, "ignored");
+
+    // Fresh manual activity is fenced by an existing clear.
+    let fx = pi();
+    fx.hook("bus", json!({"state":"clear"}), 400);
+    let res = fx.apply_mark("thinking", None, None, None, 300).unwrap();
+    assert_eq!(res.disposition, "ignored");
+    assert!(!fx.has("activity.json"));
+
+    // Review and clear share the current binding without ending it.
+    let fx = pi();
+    let review = fx.review_path("pi-bus");
+    fx.assert_disposition("bus", json!({"state":"review"}), 300, "applied");
+    assert!(review.exists());
+    fx.assert_disposition("bus", json!({"state":"clear"}), 400, "applied");
+    assert!(!review.exists() && fx.has("activity-clear.json") && !fx.has("end.json"));
 }
 
 #[test]
@@ -2199,30 +2208,26 @@ fn future_review_is_never_deleted_or_replaced() {
     let review = setup.review_path("pi-bus");
     fs::create_dir_all(review.parent().unwrap()).unwrap();
     let body = json!({
-        "kind": "review",
-        "schema": 999,
-        "address": addr,
-        "owner_id": "pi-bus",
-        "owner_key": key_hex("pi-bus"),
+        "kind": "review", "schema": 999, "address": addr,
+        "owner_id": "pi-bus", "owner_key": key_hex("pi-bus"),
         "event_id": "00000000-0000-4000-8000-000000000498",
     });
     let future = write_json_bytes(&review, &body);
     let rev = event("pi", "bus", "pi-a", json!({"state":"review"}));
-    let e1 = setup.apply_raw(&rev, 300).unwrap_err();
-    assert_eq!(e1.diagnostic.code, DiagnosticCode::FutureSchema);
-    assert_eq!(fs::read(&review).unwrap(), future);
-    let e2 = apply_mark_clear(&setup.env, "pi-bus", &ns20(400)).unwrap_err();
-    assert_eq!(e2.diagnostic.code, DiagnosticCode::FutureSchema);
-    assert_eq!(fs::read(&review).unwrap(), future);
-}
-
-#[test]
-fn fresh_manual_activity_is_fenced_by_an_existing_clear() {
-    let fx = Fixture::started("pi", "pi-a");
-    fx.hook("bus", json!({"state":"clear"}), 400);
-    let r = fx.apply_mark("thinking", None, None, None, 300).unwrap();
-    assert_eq!(r.disposition, "ignored");
-    assert!(!fx.has("activity.json"));
+    for (name, res) in [
+        ("pi review", setup.apply_raw(&rev, 300)),
+        (
+            "mark clear",
+            apply_mark_clear(&setup.env, "pi-bus", &ns20(400)),
+        ),
+    ] {
+        assert_eq!(
+            res.unwrap_err().diagnostic.code,
+            DiagnosticCode::FutureSchema,
+            "{name}"
+        );
+        assert_eq!(fs::read(&review).unwrap(), future, "{name}");
+    }
 }
 
 /// Whether process `pid` holds `path` open. Linux lists a process's
@@ -2301,17 +2306,16 @@ fn every_review_writer_obeys_claim_and_owner_locks() {
         .join(format!(".{}.lock", key_hex("pi-bus")));
     let review = event("pi", "bus", "pi-a", json!({"state":"review"}));
     let review_path = setup.review_path("pi-bus");
-    let err = with_lock(&owner_lock, Duration::from_secs(1), || {
+    let e1 = with_lock(&owner_lock, Duration::from_secs(1), || {
         setup.apply_raw(&review, 300)
     })
     .unwrap_err();
-    assert_eq!(err.diagnostic.code, DiagnosticCode::ProbeUnavailable);
-    assert!(!review_path.exists());
-    let err = with_lock(&pane.join(".claim.lock"), Duration::from_secs(1), || {
+    let e2 = with_lock(&pane.join(".claim.lock"), Duration::from_secs(1), || {
         apply_mark_review(&setup.env, "pi-bus")
     })
     .unwrap_err();
-    assert_eq!(err.diagnostic.code, DiagnosticCode::ProbeUnavailable);
+    assert_eq!(e1.diagnostic.code, DiagnosticCode::ProbeUnavailable);
+    assert_eq!(e2.diagnostic.code, DiagnosticCode::ProbeUnavailable);
     assert!(!review_path.exists());
 }
 
@@ -2334,37 +2338,31 @@ fn same_session_resume_reopens_an_older_end() {
 fn non_start_without_a_claim_is_stale_for_every_provider() {
     let mut setup = Setup::new();
     setup.env = setup.agent_env();
-    for row in json!([
-        ["claude", "PreToolUse", "session-a", {"tool_name": "Bash"}],
-        ["codex", "PreToolUse", "thread-a", {"tool_name": "shell"}],
-        ["pi", "agent_start", "pi-a", {}],
-    ])
-    .as_array()
-    .unwrap()
-    {
-        let r = setup.apply_hook(
-            row[0].as_str().unwrap(),
-            row[1].as_str().unwrap(),
-            row[2].as_str().unwrap(),
-            row[3].clone(),
-            200,
+    for (p, ev, s, patch) in [
+        (
+            "claude",
+            "PreToolUse",
+            "session-a",
+            json!({"tool_name": "Bash"}),
+        ),
+        (
+            "codex",
+            "PreToolUse",
+            "thread-a",
+            json!({"tool_name": "shell"}),
+        ),
+        ("pi", "agent_start", "pi-a", json!({})),
+    ] {
+        assert_diag(
+            &setup.apply_hook(p, ev, s, patch, 200),
+            "ignored",
+            "claim_stale",
         );
-        assert_diag(&r, "ignored", "claim_stale");
     }
 }
 
 #[test]
-fn pi_review_and_clear_share_the_current_binding_without_ending_it() {
-    let fx = Fixture::started("pi", "pi-a");
-    let review = fx.review_path("pi-bus");
-    fx.assert_disposition("bus", json!({"state":"review"}), 300, "applied");
-    assert!(review.exists());
-    fx.assert_disposition("bus", json!({"state":"clear"}), 400, "applied");
-    assert!(!review.exists() && fx.has("activity-clear.json") && !fx.has("end.json"));
-}
-
-#[test]
-fn manual_mark_targets_the_launch_and_a_duplicate_renews_its_time_limit() {
+fn manual_mark_targets_launch_renews_ttl_and_enforces_limits() {
     let setup = Setup::claimed();
     let notify = |at| {
         setup
@@ -2377,8 +2375,13 @@ fn manual_mark_targets_the_launch_and_a_duplicate_renews_its_time_limit() {
     assert_eq!(unchanged.disposition, "renewed");
     assert_eq!(unchanged.event_id, first.event_id);
     assert_eq!(notify(300).disposition, "renewed");
-    let stop = setup.apply_mark("stop", None, None, None, 400).unwrap();
-    assert_eq!(stop.disposition, "applied");
+    assert_eq!(
+        setup
+            .apply_mark("stop", None, None, None, 400)
+            .unwrap()
+            .disposition,
+        "applied"
+    );
     assert_eq!(
         apply_mark_review(&setup.env, "manual").unwrap().disposition,
         "applied"
@@ -2387,10 +2390,8 @@ fn manual_mark_targets_the_launch_and_a_duplicate_renews_its_time_limit() {
     assert!(review.exists());
     apply_mark_clear(&setup.env, "manual", &ns20(500)).unwrap();
     assert!(!review.exists());
-}
 
-#[test]
-fn a_mark_past_the_frame_or_ttl_limit_is_refused_and_one_at_the_limit_applies() {
+    // Frame and TTL bounds: past limit is refused, exact limit applies.
     let setup = Setup::claimed();
     let l = &wezterm_attention::protocol::manifest().unwrap().limits;
     let mark = |frame, ttl| setup.apply_mark("notify", frame, None, ttl, 200);
@@ -2401,8 +2402,12 @@ fn a_mark_past_the_frame_or_ttl_limit_is_refused_and_one_at_the_limit_applies() 
     ] {
         assert_eq!(mark(frame, ttl).unwrap_err().diagnostic.message, msg);
     }
-    let at_limit = mark(Some(l.frame_max), Some(l.ttl_ms_max)).unwrap();
-    assert_eq!(at_limit.disposition, "applied");
+    assert_eq!(
+        mark(Some(l.frame_max), Some(l.ttl_ms_max))
+            .unwrap()
+            .disposition,
+        "applied"
+    );
 }
 
 #[track_caller]
@@ -2456,14 +2461,8 @@ fn a_repeated_end_with_an_undelivered_consumer_still_fails_strict() {
     let repeated = event_hook(&setup, "claude", "SessionEnd", &flags, &body);
     assert_eq!(repeated.status.code(), Some(1), "{repeated:?}");
     let env = stderr_json(&repeated);
-    assert_fields(
-        &env,
-        json!({"complete": false, "result": {"native": {"disposition": "skipped"}}}),
-    );
-    assert_eq!(
-        env["result"]["consumers"][0]["reason"], "no_admitted_scope",
-        "{env}"
-    );
+    let want = json!({"complete": false, "result": {"native": {"disposition": "skipped"}, "consumers": [{"reason": "no_admitted_scope"}]}});
+    assert_fields(&env, want);
 }
 
 #[test]
@@ -2499,37 +2498,17 @@ fn a_known_event_skipped_on_purpose_passes_strict_and_says_why_only_under_debug(
             strict.stdout.is_empty() && strict.stderr.is_empty(),
             "{name}: {strict:?}"
         );
-        assert_fields(
-            &stderr_json(&run_ok(&["--strict", "--debug"])),
-            json!({
-                "status": "ok",
-                "diagnostics": [],
-                "result": {
-                    "disposition": "skipped",
-                    "diagnostic": null,
-                    "message": why,
-                },
-            }),
-        );
-        // The event admits no scope, so a consumer is owed no delivery and
-        // its absence is not a failure.
-        assert_fields(
-            &stderr_json(&run_ok(&flags)),
-            json!({
-                "status": "ok",
-                "complete": true,
-                "result": {
-                    "native": {"disposition": "skipped"},
-                    "consumers": [{
-                        "executable": "/nonexistent/consumer",
-                        "stage": "not_dispatched",
-                        "effect": "none",
-                        "reason": "no_admitted_scope",
-                        "exit_code": null,
-                    }],
-                },
-            }),
-        );
+        let dbg_want = json!({"status": "ok", "diagnostics": [], "result": {"disposition": "skipped", "diagnostic": null, "message": why}});
+        assert_fields(&stderr_json(&run_ok(&["--strict", "--debug"])), dbg_want);
+        // The event admits no scope, so a consumer is owed no delivery and its absence is not a failure.
+        let cons_want = json!({
+            "status": "ok", "complete": true,
+            "result": {
+                "native": {"disposition": "skipped"},
+                "consumers": [{"executable": "/nonexistent/consumer", "stage": "not_dispatched", "effect": "none", "reason": "no_admitted_scope", "exit_code": null}],
+            },
+        });
+        assert_fields(&stderr_json(&run_ok(&flags)), cons_want);
     }
     // A value this build does not know is still a version mismatch.
     let body = payload(
@@ -2650,32 +2629,36 @@ fn acknowledge(directory: &Path, activity_event_id: &str, event_id: &str) {
 }
 
 #[test]
-fn stop_after_an_acknowledged_stop_publishes_a_fresh_event_id() {
+fn stop_and_manual_mark_after_acknowledged_activity_publish_fresh_event_id() {
     let fx = Fixture::started("claude", "relight");
     let first = fx.plain("Stop", 300);
-    assert_eq!(first.disposition, "applied");
-    let acked = first.event_id.expect("event id");
-    acknowledge(&fx.dir(), &acked, "00000000-0000-4000-8000-000000000501");
+    acknowledge(
+        &fx.dir(),
+        first.event_id.as_deref().unwrap(),
+        "00000000-0000-4000-8000-000000000501",
+    );
     let second = fx.plain("Stop", 400);
-    assert_eq!(second.disposition, "applied");
-    assert_ne!(second.event_id.as_deref(), Some(acked.as_str()));
+    assert_eq!(
+        (first.disposition.as_str(), second.disposition.as_str()),
+        ("applied", "applied")
+    );
+    assert_ne!(second.event_id, first.event_id);
     assert!(!fx.has("activity-clear.json"));
-}
 
-#[test]
-fn manual_mark_after_an_acknowledged_mark_publishes_a_fresh_event_id() {
     let setup = Setup::claimed();
-    let first = setup.apply_mark("notify", None, None, None, 200).unwrap();
-    assert_eq!(first.disposition, "applied");
-    let acked = first.event_id.expect("event id");
+    let mark = |at| setup.apply_mark("notify", None, None, None, at).unwrap();
+    let first = mark(200);
     acknowledge(
         &setup.launch_dir(),
-        &acked,
+        first.event_id.as_deref().unwrap(),
         "00000000-0000-4000-8000-000000000502",
     );
-    let second = setup.apply_mark("notify", None, None, None, 300).unwrap();
-    assert_eq!(second.disposition, "applied");
-    assert_ne!(second.event_id.as_deref(), Some(acked.as_str()));
+    let second = mark(300);
+    assert_eq!(
+        (first.disposition.as_str(), second.disposition.as_str()),
+        ("applied", "applied")
+    );
+    assert_ne!(second.event_id, first.event_id);
 }
 
 // A repeated activity keeps its timestamp, which also controls child clears.

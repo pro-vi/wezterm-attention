@@ -149,15 +149,16 @@ impl ClaudeEscHarness {
     /// Claimed pane with Claude session "s" started, prompt at 300, clock at FOLLOW_CLOCK.
     fn prompted() -> Self {
         let mut setup = Setup::new();
-        let started = start_session(&setup, "claude", SESSION);
-        assert_eq!(started.disposition, "applied");
-        let patch = json!({"prompt":"go"});
+        assert_eq!(
+            start_session(&setup, "claude", SESSION).disposition,
+            "applied"
+        );
         apply_hook(
             &setup,
             "claude",
             SESSION,
             "UserPromptSubmit",
-            patch,
+            json!({"prompt":"go"}),
             &mono_ns(300),
         );
         setup.clock = FOLLOW_CLOCK;
@@ -276,6 +277,17 @@ impl ClaudeEscHarness {
     }
 
     #[track_caller]
+    fn assert_interrupt(&self, case: &str, script: &[Status], expected_at: Option<u128>) {
+        assert_eq!(recorded(&self.follow(script)), "applied", "{case}");
+        let ends = self.interrupts();
+        assert_eq!(ends.len(), 1, "{case}: {ends:?}");
+        if let Some(at) = expected_at {
+            assert_eq!(ends[0]["observed_mono_ns"], mono_ns(at), "{case}");
+        }
+        assert_eq!(shown_in(&self.dir()).as_deref(), None, "{case}");
+    }
+
+    #[track_caller]
     fn assert_unchanged(&self, script: &[Status], case: &str) -> Followed {
         let before = records(&self.setup);
         let followed = self.follow(script);
@@ -289,24 +301,25 @@ impl ClaudeEscHarness {
     }
 
     #[track_caller]
-    fn assert_resumes(&self) {
+    fn assert_resumes(&self, case: &str) {
         self.follow(&perm_to_busy());
-        self.assert_shown(Some("thinking"));
+        assert_eq!(shown_in(&self.dir()).as_deref(), Some("thinking"), "{case}");
     }
 
     #[track_caller]
-    fn assert_child_request_stands(&self, id: &str) {
+    fn assert_child_request_stands(&self, case: &str, id: &str) {
         let history: Value = read_json_file(self.file("children-lifecycle.json"));
         let asks = history["pools"]["requests"]["observations"]
             .as_array()
             .unwrap();
-        assert!(asks.iter().any(|a| {
+        let has_ask = asks.iter().any(|a| {
             a["kind"] == "approval_requested"
                 && a["actor"]["kind"] == "child"
                 && a["actor"]["agent_id"] == id
-        }));
-        self.assert_shown(Some("notify"));
-        self.assert_no_resume("uncounted child permission");
+        });
+        assert!(has_ask, "{case}: missing child approval request");
+        assert_eq!(shown_in(&self.dir()).as_deref(), Some("notify"), "{case}");
+        self.assert_no_resume(case);
     }
 
     fn ack(&self, event_id: &Value) -> String {
@@ -340,24 +353,51 @@ fn claude_idle_after_busy_records_user_interrupt_clear() {
 }
 
 #[test]
-fn every_change_from_working_to_no_turn_records_the_interrupt() {
+fn working_to_no_turn_transitions_record_the_interrupt_and_clear() {
+    // A truncated read mid-rewrite of Claude Code 2.1.300's status file is skipped
+    // rather than ending the follow.
+    let truncated = [
+        busy(100),
+        Status::Text(b"{\"pid\":4000,\"sessionId\":\"s\",\"sta"),
+        idle(200),
+    ];
     for (name, script) in [
-        ("shell after busy", [busy(100), status("shell", 200)]),
-        ("idle after permission", [perm(100), idle(200)]),
+        ("shell after busy", &[busy(100), status("shell", 200)][..]),
+        ("idle after permission", &[perm(100), idle(200)][..]),
+        ("truncated read mid-rewrite", &truncated[..]),
     ] {
-        let h = ClaudeEscHarness::prompted();
-        assert_eq!(recorded(&h.follow(&script)), "applied", "{name}");
-        assert_eq!(h.interrupts().len(), 1, "{name}");
-        h.assert_shown(None);
+        ClaudeEscHarness::prompted().assert_interrupt(name, script, None);
     }
-}
 
-#[test]
-fn esc_at_an_approval_prompt_clears_its_notify() {
-    let h = ClaudeEscHarness::at_permission();
-    assert_eq!(recorded(&h.follow(&[perm(100), idle(200)])), "applied");
-    assert_eq!(h.interrupts()[0]["observed_mono_ns"], mono_ns(401));
-    h.assert_shown(None);
+    let h = ClaudeEscHarness::prompted();
+    h.permission(400);
+    h.assert_interrupt("esc at approval prompt", &[perm(100), idle(200)], Some(401));
+
+    // As of Claude Code 2.1.300 a blocking Stop hook continues the same turn, so a
+    // later Esc ends it at 601.
+    let h = ClaudeEscHarness::prompted();
+    h.hook("Stop", json!({"stop_hook_active":false}), 500);
+    h.pre_tool("Bash", "call-1", 600);
+    h.assert_shown(Some("thinking"));
+    h.assert_interrupt("esc after blocked stop", &busy_to_idle(), Some(601));
+
+    // Pool eviction drops the prompt observation, but prompts.json still anchors
+    // the open turn (ordered at 465 after the last tool call).
+    let h = ClaudeEscHarness::prompted();
+    for call in 0..65 {
+        h.pre_tool("Bash", &format!("call-{call}"), 400 + call);
+    }
+    let snap: Value = read_json_file(h.file("lifecycle.json"));
+    let obs = snap["pools"]["general"]["observations"].as_array().unwrap();
+    assert!(!obs.iter().any(|i| i["kind"] == "prompt_submitted"));
+    h.assert_interrupt("prompt evicted from pool", &busy_to_idle(), Some(465));
+
+    // Next prompt took its stamp (850) before the follower wrote and commits after it.
+    let h = ClaudeEscHarness::prompted();
+    assert_eq!(recorded(&h.follow(&busy_to_idle())), "applied");
+    h.hook("UserPromptSubmit", json!({"prompt":"again"}), 850);
+    h.assert_shown(Some("thinking"));
+    assert!(h.interrupts()[0]["observed_mono_ns"].as_str().unwrap() < mono_ns(850).as_str());
 }
 
 #[test]
@@ -401,31 +441,58 @@ fn a_permission_wait_does_not_resume_on_ambiguous_status() {
 }
 
 #[test]
-fn a_permission_wait_cannot_replace_another_notification_or_a_failure() {
-    let check = |name: &str, patch: Value| {
+fn permission_wait_requires_an_unreplaced_current_lead_request() {
+    // Another alert, failure, newer permission, or child permission after lead permission stays.
+    let after = |name: &str, patch: Value| {
         let h = ClaudeEscHarness::at_permission();
         h.hook(name, patch, 500);
         h.assert_shown(Some("notify"));
         h.assert_no_resume(name);
     };
-    check("StopFailure", json!({"error":"server_error"}));
-    check("Notification", notice("elicitation_dialog"));
-    check("Notification", notice("auth_success"));
-    check("PermissionRequest", json!({"tool_name":"Read"}));
+    after("StopFailure", json!({"error":"server_error"}));
+    after("Notification", notice("elicitation_dialog"));
+    after("Notification", notice("auth_success"));
+    after("PermissionRequest", json!({"tool_name":"Read"}));
     let auto = json!({"tool_name":"Bash","permission_mode":"auto"});
-    check("PermissionDenied", auto);
+    after("PermissionDenied", auto);
     let call = json!({"tool_name":"Bash","tool_use_id":"call"});
-    check("PostToolUseFailure", call);
+    after("PostToolUseFailure", call);
     let intr = json!({"tool_name":"Bash","tool_use_id":"call","is_interrupt":true});
-    check("PostToolUse", intr);
+    after("PostToolUse", intr);
     let child = json!({"tool_name":"Bash","agent_id":"child","agent_type":"Explore"});
-    check("PermissionRequest", child);
-}
+    after("PermissionRequest", child.clone());
 
-#[test]
-fn a_permission_wait_shared_with_a_child_still_holds_after_an_untracked_notice() {
+    // Without a lead permission request, other events or child requests never trigger resume.
+    let from_prompt = |name: &str, patch: Value| {
+        let h = ClaudeEscHarness::prompted();
+        h.hook(name, patch, 400);
+        h.assert_no_resume(name);
+    };
+    from_prompt("PreToolUse", json!({"tool_name":"Bash"}));
+    from_prompt("StopFailure", json!({"error":"server_error"}));
+    from_prompt("Notification", notice("permission_prompt"));
+    from_prompt("Notification", notice("auth_success"));
+    from_prompt("Notification", notice("elicitation_dialog"));
+    let child_only = json!({"agent_id":"child","agent_type":"Explore"});
+    from_prompt("PermissionRequest", child_only);
+
+    // Cleared, resumed, or unreadable-end bindings refuse permission-wait resume.
     let h = ClaudeEscHarness::at_permission();
-    let child = json!({"tool_name":"Bash","agent_id":"child","agent_type":"Explore"});
+    let cleared = prompt_return(&h.setup.env, &mono_ns(500)).unwrap();
+    assert_eq!(cleared.disposition, "applied");
+    h.assert_no_resume("cleared");
+
+    let h = ClaudeEscHarness::at_permission();
+    let resumed = h.named("SessionStart", json!({"source":"resume"}), 500);
+    assert_eq!(resumed.disposition, "confirmed");
+    h.assert_no_resume("session resumed");
+
+    let h = ClaudeEscHarness::at_permission();
+    fs::write(h.file("end.json"), b"{").unwrap();
+    h.assert_no_resume("unreadable binding end");
+
+    // A permission wait shared with a child still holds after an untracked notice.
+    let h = ClaudeEscHarness::at_permission();
     h.hook("PermissionRequest", child, 500);
     h.hook("Notification", notice("auth_success"), 600);
     let result = h.named("PreToolUse", json!({"tool_name":"Bash"}), 700);
@@ -434,50 +501,27 @@ fn a_permission_wait_shared_with_a_child_still_holds_after_an_untracked_notice()
 }
 
 #[test]
-fn a_permission_wait_can_end_after_a_notice_or_a_successful_tool_result() {
-    let call = json!({"tool_name":"Bash","tool_use_id":"call"});
-    for (name, patch) in [
-        ("Notification", notice("permission_prompt")),
-        ("PostToolUse", call),
-    ] {
-        let h = ClaudeEscHarness::at_permission();
-        h.hook(name, patch, 500);
-        h.assert_shown(Some("notify"));
-        h.assert_resumes();
-    }
-}
-
-#[test]
-fn a_permission_wait_preserves_a_child_without_a_type_or_start() {
+fn permission_wait_preserves_uncounted_and_shared_child_requests() {
     let h = ClaudeEscHarness::at_permission();
     h.child_perm("child", 500);
     assert!(read_opt_json(&h.file("children.json")).is_none_or(|s| s["live"] == json!([])));
-    h.assert_child_request_stands("child");
-}
+    h.assert_child_request_stands("child without type or start", "child");
 
-#[test]
-fn a_permission_wait_preserves_an_uncounted_child_when_the_set_is_restarted() {
     let h = ClaudeEscHarness::at_permission();
     let file = h.file("children.json");
     fs::write(&file, b"{").unwrap();
     h.child_perm("child", 500);
     assert_eq!(read_json_file::<Value>(file)["live"], json!([]));
-    h.assert_child_request_stands("child");
-}
+    h.assert_child_request_stands("restarted child set", "child");
 
-#[test]
-fn a_permission_wait_checks_child_history_even_when_the_activity_id_is_unchanged() {
     // Lead and child permission requests can share one visible notify on disk.
     let h = ClaudeEscHarness::at_permission();
     let activity = h.file("activity.json");
     let shared = fs::read(&activity).unwrap();
     h.child_perm("child", 500);
     fs::write(activity, shared).unwrap();
-    h.assert_child_request_stands("child");
-}
+    h.assert_child_request_stands("unchanged activity id", "child");
 
-#[test]
-fn a_permission_wait_preserves_a_child_that_would_exceed_the_record_limit() {
     let h = ClaudeEscHarness::at_permission();
     let seed = json!({"agent_id":"seed","agent_type":"Explore"});
     h.hook("SubagentStart", seed, 450);
@@ -485,47 +529,36 @@ fn a_permission_wait_preserves_a_child_that_would_exceed_the_record_limit() {
     let full = super::child_presence::fill_child_set(&path);
     let id = "n".repeat(200);
     let patch = json!({"agent_id":id,"agent_type":"Explore","tool_name":"Bash"});
-    assert_eq!(
-        h.named("PermissionRequest", patch, 500).disposition,
-        "partial"
-    );
+    let res = h.named("PermissionRequest", patch, 500);
+    assert_eq!(res.disposition, "partial");
     assert!(fs::read(path).unwrap() == full);
-    h.assert_child_request_stands(&id);
+    h.assert_child_request_stands("child exceeding record limit", &id);
 }
 
-// The activity is published before the separate lifecycle replacement.
-fn failed_alert_history(name: &str, patch: Value) {
-    let h = ClaudeEscHarness::at_permission();
-    let (activity, history) = (h.file("activity.json"), h.file("lifecycle.json"));
-    let (prior, saved): (Value, Vec<u8>) = (read_json_file(&activity), fs::read(&history).unwrap());
-    h.hook(name, patch, 500);
-    assert_ne!(fs::read(&history).unwrap(), saved);
-    fs::write(history, saved).unwrap();
-    let newer: Value = read_json_file(activity);
-    assert_eq!(newer["type"], "notify");
-    h.assert_no_resume(name);
-    assert_ne!(prior["event_id"], newer["event_id"]);
-    assert_eq!(newer["observed_mono_ns"], mono_ns(500));
-    assert_eq!(h.ack(&prior["event_id"]), "ignored");
-}
-
+// The activity is published before the separate lifecycle replacement, so a
+// permission wait must preserve alerts even when history writes fail or recover.
 #[test]
-fn a_permission_wait_preserves_an_elicitation_when_history_fails() {
-    failed_alert_history("Notification", notice("elicitation_dialog"));
-}
+fn permission_wait_preserves_alerts_when_lifecycle_history_fails() {
+    for (name, patch) in [
+        ("Notification", notice("elicitation_dialog")),
+        ("StopFailure", json!({"error":"server_error"})),
+        ("PermissionRequest", json!({"tool_name":"Read"})),
+    ] {
+        let h = ClaudeEscHarness::at_permission();
+        let (activity, history) = (h.file("activity.json"), h.file("lifecycle.json"));
+        let (prior, saved): (Value, Vec<u8>) =
+            (read_json_file(&activity), fs::read(&history).unwrap());
+        h.hook(name, patch, 500);
+        assert_ne!(fs::read(&history).unwrap(), saved, "{name}");
+        fs::write(history, saved).unwrap();
+        let newer: Value = read_json_file(activity);
+        assert_eq!(newer["type"], "notify", "{name}");
+        h.assert_no_resume(name);
+        assert_ne!(prior["event_id"], newer["event_id"], "{name}");
+        assert_eq!(newer["observed_mono_ns"], mono_ns(500), "{name}");
+        assert_eq!(h.ack(&prior["event_id"]), "ignored", "{name}");
+    }
 
-#[test]
-fn a_permission_wait_preserves_a_failed_turn_when_history_fails() {
-    failed_alert_history("StopFailure", json!({"error":"server_error"}));
-}
-
-#[test]
-fn a_permission_wait_preserves_another_request_when_history_fails() {
-    failed_alert_history("PermissionRequest", json!({"tool_name":"Read"}));
-}
-
-#[test]
-fn a_permission_wait_cannot_reclaim_an_alert_when_old_history_becomes_readable_again() {
     let h = ClaudeEscHarness::at_permission();
     let (history, saved) = (h.file("lifecycle.json"), h.file("saved"));
     fs::rename(&history, &saved).unwrap();
@@ -539,7 +572,18 @@ fn a_permission_wait_cannot_reclaim_an_alert_when_old_history_becomes_readable_a
 }
 
 #[test]
-fn a_permission_wait_keeps_the_same_badge_for_a_repeat_notice() {
+fn permission_wait_resumes_past_notices_retries_later_tools_and_older_alerts() {
+    let call = json!({"tool_name":"Bash","tool_use_id":"call"});
+    for (name, patch) in [
+        ("Notification", notice("permission_prompt")),
+        ("PostToolUse", call),
+    ] {
+        let h = ClaudeEscHarness::at_permission();
+        h.hook(name, patch, 500);
+        assert_eq!(shown_in(&h.dir()).as_deref(), Some("notify"), "{name}");
+        h.assert_resumes(name);
+    }
+
     let h = ClaudeEscHarness::at_permission();
     let path = h.file("activity.json");
     let original = fs::read(&path).unwrap();
@@ -547,14 +591,15 @@ fn a_permission_wait_keeps_the_same_badge_for_a_repeat_notice() {
         h.hook("Notification", notice("permission_prompt"), stamp);
         assert_eq!(fs::read(&path).unwrap(), original);
     }
-    h.assert_resumes();
-}
+    h.assert_resumes("repeated permission_prompt notice");
 
-#[test]
-fn a_permission_wait_keeps_its_id_and_order_when_the_same_receipt_is_retried() {
     let h = ClaudeEscHarness::prompted();
-    let patch = json!({"tool_name":"Bash"});
-    let ask = event("claude", "PermissionRequest", SESSION, patch);
+    let ask = event(
+        "claude",
+        "PermissionRequest",
+        SESSION,
+        json!({"tool_name":"Bash"}),
+    );
     let first = apply_named(&h.setup, &ask, &mono_ns(400));
     assert_eq!(first.disposition, "applied");
     let before = records(&h.setup);
@@ -562,40 +607,54 @@ fn a_permission_wait_keeps_its_id_and_order_when_the_same_receipt_is_retried() {
     assert_eq!(retry.disposition, "skipped");
     assert_eq!(retry.event_id, first.event_id);
     assert!(records(&h.setup) == before);
-    h.assert_resumes();
-}
+    h.assert_resumes("retried identical permission request");
 
-#[test]
-fn a_permission_wait_can_follow_a_later_tool_in_the_same_prompt() {
     let h = ClaudeEscHarness::at_permission();
     h.pre_tool("Read", "next", 500);
     h.hook("PermissionRequest", json!({"tool_name":"Read"}), 600);
     h.assert_shown(Some("notify"));
-    h.follow(&perm_to_busy());
+    h.assert_resumes("later tool permission");
     let activity: Value = read_json_file(h.file("activity.json"));
-    assert_eq!(activity["type"], "thinking");
     assert_eq!(activity["observed_mono_ns"], mono_ns(601));
-}
 
-#[test]
-fn a_permission_wait_leaves_an_older_alert_behind_the_request() {
     let h = ClaudeEscHarness::at_permission();
     let activity = h.file("activity.json");
     let before = fs::read(&activity).unwrap();
     h.hook("Notification", notice("elicitation_dialog"), 350);
     assert_eq!(fs::read(&activity).unwrap(), before);
-    h.assert_resumes();
+    h.assert_resumes("older elicitation alert");
 }
 
 #[test]
-fn a_permission_wait_belongs_to_the_newer_prompt_even_if_its_record_failed() {
+fn permission_wait_respects_stale_missing_and_evicted_prompt_history() {
     let h = ClaudeEscHarness::stale_prompt();
     h.permission(400);
     h.assert_no_resume("newer lead prompt in history");
-}
 
-#[test]
-fn a_permission_wait_rechecks_a_late_prompt_in_history_under_the_locks() {
+    let h = ClaudeEscHarness::stale_prompt();
+    fs::remove_file(h.file("lifecycle.json")).unwrap();
+    h.permission(400);
+    assert!(observations_of_kind(&h.dir(), "prompt_submitted").is_empty());
+    h.assert_no_resume("missing lead history");
+
+    let h = ClaudeEscHarness::stale_prompt();
+    let count = wezterm_attention::protocol::manifest()
+        .unwrap()
+        .limits
+        .lifecycle_pool_max_count;
+    for i in 0..count {
+        h.pre_tool("Bash", &format!("call-{i}"), 320 + i as u128);
+    }
+    let snap: Value = read_json_file(h.file("lifecycle.json"));
+    assert_eq!(
+        snap["pools"]["general"]["retention_floor_mono_ns"],
+        mono_ns(310)
+    );
+    assert!(observations_of_kind(&h.dir(), "prompt_submitted").is_empty());
+    h.permission(400);
+    h.assert_no_resume("evicted lead prompt");
+
+    // Recheck a late prompt arriving in history under the locks.
     let h = ClaudeEscHarness::stale_prompt();
     h.permission(400);
     let history = h.file("lifecycle.json");
@@ -611,33 +670,6 @@ fn a_permission_wait_rechecks_a_late_prompt_in_history_under_the_locks() {
         None
     });
     assert!(records(&h.setup) == expected);
-}
-
-#[test]
-fn a_permission_wait_requires_prompt_evidence_after_history_is_lost() {
-    let h = ClaudeEscHarness::stale_prompt();
-    fs::remove_file(h.file("lifecycle.json")).unwrap();
-    h.permission(400);
-    assert!(observations_of_kind(&h.dir(), "prompt_submitted").is_empty());
-    h.assert_no_resume("missing lead history");
-}
-
-#[test]
-fn a_permission_wait_cannot_cross_a_gap_that_may_hide_a_newer_prompt() {
-    let h = ClaudeEscHarness::stale_prompt();
-    let count = wezterm_attention::protocol::manifest()
-        .unwrap()
-        .limits
-        .lifecycle_pool_max_count;
-    for i in 0..count {
-        h.pre_tool("Bash", &format!("call-{i}"), 320 + i as u128);
-    }
-    let snapshot: Value = read_json_file(h.file("lifecycle.json"));
-    let floor = &snapshot["pools"]["general"]["retention_floor_mono_ns"];
-    assert_eq!(*floor, mono_ns(310));
-    assert!(observations_of_kind(&h.dir(), "prompt_submitted").is_empty());
-    h.permission(400);
-    h.assert_no_resume("evicted lead prompt");
 }
 
 // Keep the second request and the lead prompt, evicting just the first request.
@@ -656,20 +688,22 @@ fn evict_first_request(between: Option<(&str, Value)>) -> ClaudeEscHarness {
     let items = before["pools"]["requests"]["observations"]
         .as_array()
         .unwrap();
-    assert_eq!(items[0]["kind"], "approval_requested");
-    assert_eq!(items[0]["observed_mono_ns"], mono_ns(400));
+    assert_eq!(
+        (&items[0]["kind"], &items[0]["observed_mono_ns"]),
+        (&json!("approval_requested"), &json!(mono_ns(400)))
+    );
     let last = items.last().unwrap();
-    assert_eq!(last["kind"], "approval_requested");
-    assert_eq!(last["observed_mono_ns"], second["observed_mono_ns"]);
+    assert_eq!(
+        (&last["kind"], &last["observed_mono_ns"]),
+        (&json!("approval_requested"), &second["observed_mono_ns"])
+    );
     let count = wezterm_attention::protocol::manifest()
         .unwrap()
         .limits
         .lifecycle_pool_max_count;
     for i in 0..count + 1 - items.len() {
-        let p = json!({
-            "notification_type": "permission_prompt",
-            "message": format!("pending {i}"),
-        });
+        let p =
+            json!({"notification_type": "permission_prompt", "message": format!("pending {i}")});
         h.hook("Notification", p, 600 + i as u128);
     }
     let after: Value = read_json_file(&history);
@@ -679,10 +713,9 @@ fn evict_first_request(between: Option<(&str, Value)>) -> ClaudeEscHarness {
     assert_eq!(kept.len(), count);
     assert_eq!(&kept[..items.len() - 1], &items[1..]);
     let prompts = observations_of_kind(&h.dir(), "prompt_submitted");
-    let latest = h.latest_prompt();
     assert_eq!(
         prompts.last().unwrap()["observation_id"],
-        latest["observation_id"]
+        h.latest_prompt()["observation_id"]
     );
     assert_eq!(read_json_file::<Value>(activity), second);
     h.assert_shown(Some("notify"));
@@ -690,52 +723,15 @@ fn evict_first_request(between: Option<(&str, Value)>) -> ClaudeEscHarness {
 }
 
 #[test]
-fn a_permission_wait_cannot_cross_a_gap_that_may_hide_another_request() {
+fn permission_wait_handles_evicted_request_pool_gaps() {
     evict_first_request(None).assert_no_resume("evicted overlapping request");
-}
-
-#[test]
-fn a_permission_wait_after_a_new_tool_or_prompt_can_outlive_older_requests() {
+    let check = |name, ev, patch| evict_first_request(Some((ev, patch))).assert_resumes(name);
     let read = json!({"tool_name":"Read","tool_use_id":"next"});
     let ask = json!({"tool_name":"AskUserQuestion","tool_use_id":"next"});
     let again = json!({"prompt":"again","prompt_id":"next"});
-    for between in [
-        ("PreToolUse", read),
-        ("PreToolUse", ask),
-        ("UserPromptSubmit", again),
-    ] {
-        evict_first_request(Some(between)).assert_resumes();
-    }
-}
-
-#[test]
-fn a_permission_wait_needs_the_leads_current_uncleared_request() {
-    let check = |name: &str, patch: Value| {
-        let h = ClaudeEscHarness::prompted();
-        h.hook(name, patch, 400);
-        h.assert_no_resume(name);
-    };
-    check("PreToolUse", json!({"tool_name":"Bash"}));
-    check("StopFailure", json!({"error":"server_error"}));
-    check("Notification", notice("permission_prompt"));
-    check("Notification", notice("auth_success"));
-    check("Notification", notice("elicitation_dialog"));
-    let child = json!({"agent_id":"child","agent_type":"Explore"});
-    check("PermissionRequest", child);
-
-    let h = ClaudeEscHarness::at_permission();
-    let ret = prompt_return(&h.setup.env, &mono_ns(500)).unwrap();
-    assert_eq!(ret.disposition, "applied");
-    h.assert_no_resume("cleared");
-
-    let h = ClaudeEscHarness::at_permission();
-    let resumed = h.named("SessionStart", json!({"source":"resume"}), 500);
-    assert_eq!(resumed.disposition, "confirmed");
-    h.assert_no_resume("session resumed");
-
-    let h = ClaudeEscHarness::at_permission();
-    fs::write(h.file("end.json"), b"{").unwrap();
-    h.assert_no_resume("unreadable binding end");
+    check("PreToolUse Read", "PreToolUse", read);
+    check("PreToolUse Ask", "PreToolUse", ask);
+    check("UserPromptSubmit", "UserPromptSubmit", again);
 }
 
 #[test]
@@ -866,9 +862,11 @@ fn a_permission_wait_rechecks_the_notify_prompt_and_host_before_writing() {
 }
 
 // As of Claude Code 2.1.300 an Esc end requires a working reading before a
-// strictly newer non-working status; dialogs and unknown states stay open.
+// strictly newer non-working status; dialogs, unknown states, gone/foreign
+// status files, ended/replaced turns, gone host/binding, and contended locks
+// all exit without writing.
 #[test]
-fn no_end_newer_than_a_working_reading_records_nothing() {
+fn follower_exits_without_writing_when_guards_or_status_preconditions_fail() {
     for (name, script) in [
         ("idle from start", [idle(200), idle(300)]),
         ("idle not newer", [busy(200), idle(200)]),
@@ -877,45 +875,24 @@ fn no_end_newer_than_a_working_reading_records_nothing() {
     ] {
         let h = ClaudeEscHarness::prompted();
         let got = h.assert_unchanged(&script, name);
-        assert!(matches!(got, HostGone), "{name}");
-        h.assert_shown(Some("thinking"));
+        assert!(matches!(got, HostGone), "{name}: {got:?}");
+        assert_eq!(shown_in(&h.dir()).as_deref(), Some("thinking"), "{name}");
     }
-}
 
-// A truncated read mid-rewrite of Claude Code 2.1.300's status file is skipped
-// rather than ending the follow.
-#[test]
-fn a_reading_during_a_rewrite_is_skipped() {
-    let h = ClaudeEscHarness::prompted();
-    let script = [
-        busy(100),
-        Status::Text(b"{\"pid\":4000,\"sessionId\":\"s\",\"sta"),
-        idle(200),
-    ];
-    assert_eq!(recorded(&h.follow(&script)), "applied");
-    assert_eq!(h.interrupts().len(), 1);
-}
-
-#[test]
-fn a_status_file_that_is_gone_or_another_s_ends_the_follow_with_no_write() {
     let mut other = status_fields("idle", 200);
     other["sessionId"] = json!("other");
-    let cases = [
+    for (name, last, expected) in [
         (
             "other session",
             Status::File(other),
             StatusForeign(OtherSession),
         ),
         ("gone", Status::Removed, StatusGone),
-    ];
-    for (name, last, expected) in cases {
+    ] {
         let got = ClaudeEscHarness::prompted().assert_unchanged(&[busy(100), last], name);
         assert_eq!(format!("{got:?}"), format!("{expected:?}"), "{name}");
     }
-}
 
-#[test]
-fn a_claude_turn_its_stop_ended_is_not_interrupted() {
     for (name, patch) in [
         ("Stop", json!({"stop_hook_active":false})),
         ("StopFailure", json!({"error":"server_error"})),
@@ -926,89 +903,62 @@ fn a_claude_turn_its_stop_ended_is_not_interrupted() {
         assert_eq!(recorded(&got), "skipped", "{name}");
         assert!(h.interrupts().is_empty(), "{name}");
     }
-}
 
-// As of Claude Code 2.1.300 a blocking Stop hook continues the same turn, so a
-// later Esc ends it at 601.
-#[test]
-fn an_esc_after_a_blocked_stop_is_recorded() {
-    let h = ClaudeEscHarness::prompted();
-    h.hook("Stop", json!({"stop_hook_active":false}), 500);
-    h.pre_tool("Bash", "call-1", 600);
-    h.assert_shown(Some("thinking"));
-    assert_eq!(recorded(&h.follow(&busy_to_idle())), "applied");
-    let ends = h.interrupts();
-    assert_eq!(ends.len(), 1, "{ends:?}");
-    assert_eq!(ends[0]["observed_mono_ns"], mono_ns(601));
-    h.assert_shown(None);
-}
-
-// Next prompt took its stamp (850) before the follower wrote and commits after it.
-#[test]
-fn next_prompt_after_esc_still_shows() {
-    let h = ClaudeEscHarness::prompted();
-    assert_eq!(recorded(&h.follow(&busy_to_idle())), "applied");
-    h.hook("UserPromptSubmit", json!({"prompt":"again"}), 850);
-    h.assert_shown(Some("thinking"));
-    assert!(h.interrupts()[0]["observed_mono_ns"].as_str().unwrap() < mono_ns(850).as_str());
-}
-
-#[test]
-fn a_newer_prompt_ends_the_follow_with_no_write() {
     let h = ClaudeEscHarness::prompted();
     h.hook("UserPromptSubmit", json!({"prompt":"again"}), 400);
     let got = h.assert_unchanged(&busy_to_idle(), "prompt replaced");
-    assert!(matches!(got, PromptReplaced));
-}
+    assert!(matches!(got, PromptReplaced), "{got:?}");
 
-#[test]
-fn two_followers_of_one_prompt_record_one_interrupt() {
     let h = ClaudeEscHarness::prompted();
     assert_eq!(recorded(&h.follow(&busy_to_idle())), "applied");
-    let got = h.assert_unchanged(&busy_to_idle(), "second");
-    assert_eq!(recorded(&got), "skipped");
+    let second = h.assert_unchanged(&busy_to_idle(), "second");
+    assert_eq!(recorded(&second), "skipped");
     assert_eq!(h.interrupts().len(), 1);
-}
 
-#[test]
-fn the_follower_writes_nothing_once_its_host_or_binding_is_gone() {
-    let check = |name: &str, arrange: fn(&Setup)| {
+    type SetupStep = fn(&Setup);
+    let gone_cases: [(&str, SetupStep); 3] = [
+        ("pid reused", reuse_host_pid),
+        ("binding ended", |s| end_binding(s, "claude", SESSION)),
+        ("launch replaced", replace_launch),
+    ];
+    for (name, arrange) in gone_cases {
         let h = ClaudeEscHarness::prompted();
         arrange(&h.setup);
         let got = h.assert_unchanged(&busy_to_idle(), name);
         assert!(matches!(got, HostGone | BindingChanged), "{name}: {got:?}");
-    };
-    check("pid reused", reuse_host_pid);
-    check("binding ended", |s| end_binding(s, "claude", SESSION));
-    check("launch replaced", replace_launch);
+    }
+
+    // A Claude end needs two status readings (working then idle), so lock
+    // contention exits after the first read without writing.
+    let h = ClaudeEscHarness::prompted();
+    let lock = follower_lock(&h.setup, "claude", SESSION);
+    let _other = hold_follower_lock(&lock, "another-prompt");
+    let got = h.assert_unchanged(&busy_to_idle(), "locked");
+    assert!(matches!(got, AlreadyFollowed), "{got:?}");
 }
 
 #[test]
-fn follow_request_binding_id_derives_from_provider() {
+fn admitted_claude_prompt_builds_follower_request_for_provider_and_config_dir() {
     let h = ClaudeEscHarness::prompted();
     let launch = h.setup.launch_id();
-    let claude = binding_id("claude", SESSION, launch);
-    assert_eq!(h.request.binding_id(), claude);
+    assert_eq!(
+        h.request.binding_id(),
+        binding_id("claude", SESSION, launch)
+    );
     assert_ne!(h.request.binding_id(), binding_id("codex", SESSION, launch));
-}
-
-#[test]
-fn an_admitted_claude_prompt_asks_for_one_follower_of_it() {
-    let h = ClaudeEscHarness::prompted();
     assert_eq!(h.setup.followers.started.lock().unwrap().len(), 1);
-    let request = last_request(&h.setup);
     // Request carries the stored prompt identity, not the hook's draft.
+    let request = last_request(&h.setup);
     assert_eq!(request, h.request);
     let FollowedTurn::Claude(turn) = &request.turn else {
         panic!("not Claude: {request:?}")
     };
     assert_eq!(turn.prompt_observed_mono_ns, mono_ns(300));
-    let expected = h.setup._scratch.0.join(".claude/sessions/4000.json");
-    assert_eq!(PathBuf::from(&turn.status_file), expected);
-}
+    assert_eq!(
+        PathBuf::from(&turn.status_file),
+        h.setup._scratch.0.join(".claude/sessions/4000.json")
+    );
 
-#[test]
-fn a_claude_prompt_follows_the_status_file_in_its_configuration_directory() {
     let setup = Setup::new();
     start_session(&setup, "claude", SESSION);
     let config = setup._scratch.0.join("claude-config");
@@ -1026,7 +976,31 @@ fn a_claude_prompt_follows_the_status_file_in_its_configuration_directory() {
 
 #[test]
 fn a_claude_prompt_with_nothing_to_follow_asks_for_no_follower() {
-    let check = |name: &str, arrange: fn(&Setup) -> (BTreeMap<String, String>, ProviderEvent)| {
+    type Prep = fn(&Setup) -> (BTreeMap<String, String>, ProviderEvent);
+    let cases: [(&str, Prep); 4] = [
+        ("no host", |s| {
+            (s.env.clone(), lead_prompt(&BTreeMap::new()))
+        }),
+        ("sub-agent", |s| {
+            let patch = json!({"prompt":"go","agent_id":"child-a","agent_type":"worker"});
+            (
+                s.naming(AGENT_PID),
+                event("claude", "UserPromptSubmit", SESSION, patch),
+            )
+        }),
+        ("relative config", |s| {
+            let mut env = s.naming(AGENT_PID);
+            env.insert("CLAUDE_CONFIG_DIR".to_owned(), "relative/claude".to_owned());
+            let prompt = lead_prompt(&env);
+            (env, prompt)
+        }),
+        ("no home", |s| {
+            let mut env = s.naming(AGENT_PID);
+            env.remove("HOME");
+            (env, lead_prompt(&BTreeMap::new()))
+        }),
+    ];
+    for (name, arrange) in cases {
         let setup = Setup::new();
         start_session(&setup, "claude", SESSION);
         let (env, prompt) = arrange(&setup);
@@ -1036,26 +1010,7 @@ fn a_claude_prompt_with_nothing_to_follow_asks_for_no_follower() {
             "{name}: {res:?}"
         );
         assert!(setup.followers.started.lock().unwrap().is_empty(), "{name}");
-    };
-    check("no host", |s| {
-        (s.env.clone(), lead_prompt(&BTreeMap::new()))
-    });
-    check("sub-agent", |s| {
-        let patch = json!({"prompt":"go","agent_id":"child-a","agent_type":"worker"});
-        let ev = event("claude", "UserPromptSubmit", SESSION, patch);
-        (s.naming(AGENT_PID), ev)
-    });
-    check("relative config", |s| {
-        let mut env = s.naming(AGENT_PID);
-        env.insert("CLAUDE_CONFIG_DIR".to_owned(), "relative/claude".to_owned());
-        let prompt = lead_prompt(&env);
-        (env, prompt)
-    });
-    check("no home", |s| {
-        let mut env = s.naming(AGENT_PID);
-        env.remove("HOME");
-        (env, lead_prompt(&BTreeMap::new()))
-    });
+    }
 }
 
 #[test]
@@ -1067,14 +1022,16 @@ fn a_claude_follower_that_cannot_start_leaves_the_prompt_recorded() {
     assert_eq!(res.disposition, "applied", "{res:?}");
     let code = res.diagnostic.as_ref().map(|d| d.code);
     assert_eq!(code, Some(ProbeUnavailable), "{res:?}");
-    let dir = setup.binding_dir("claude", SESSION);
-    assert_eq!(shown_in(&dir).as_deref(), Some("thinking"));
+    assert_eq!(
+        shown_in(&setup.binding_dir("claude", SESSION)).as_deref(),
+        Some("thinking")
+    );
 }
 
-// Swap in a newer prompt during the write's locked host check to verify
-// re-validation under the launch and claim locks.
+// Re-validation under the launch and claim locks catches both a newer prompt
+// swapped in and a host that exited before the write commits.
 #[test]
-fn the_write_checks_the_prompt_again_under_its_locks() {
+fn the_write_rechecks_prompt_and_host_under_its_locks() {
     let h = ClaudeEscHarness::prompted();
     let prompts = h.file("prompts.json");
     let mut record: Value = read_json_file(&prompts);
@@ -1088,10 +1045,7 @@ fn the_write_checks_the_prompt_again_under_its_locks() {
     assert_eq!(recorded(&followed), "skipped");
     assert!(h.interrupts().is_empty());
     h.assert_shown(Some("thinking"));
-}
 
-#[test]
-fn the_write_checks_the_host_again_under_its_locks() {
     let h = ClaudeEscHarness::prompted();
     let before = records(&h.setup);
     let followed = h.follow_then(&busy_to_idle(), || Some(Gone));
@@ -1102,35 +1056,6 @@ fn the_write_checks_the_host_again_under_its_locks() {
     let msg = res.diagnostic.as_ref().map(|d| d.message.as_str());
     assert_eq!(msg, Some("the turn's agent process is gone"));
     assert!(records(&h.setup) == before);
-}
-
-// Pool eviction drops the prompt observation, but prompts.json still anchors
-// the open turn (ordered at 465 after the last tool call).
-#[test]
-fn a_turn_whose_prompt_left_the_pool_is_still_interrupted() {
-    let h = ClaudeEscHarness::prompted();
-    for call in 0..65 {
-        h.pre_tool("Bash", &format!("call-{call}"), 400 + call);
-    }
-    let snapshot: Value = read_json_file(h.file("lifecycle.json"));
-    let obs = snapshot["pools"]["general"]["observations"]
-        .as_array()
-        .unwrap();
-    assert!(!obs.iter().any(|i| i["kind"] == "prompt_submitted"));
-    assert_eq!(recorded(&h.follow(&busy_to_idle())), "applied");
-    assert_eq!(h.interrupts()[0]["observed_mono_ns"], mono_ns(465));
-    h.assert_shown(None);
-}
-
-// A Claude end needs two status readings (working then idle), so lock
-// contention exits after the first read without writing.
-#[test]
-fn a_claude_follower_kept_out_of_the_lock_writes_nothing() {
-    let h = ClaudeEscHarness::prompted();
-    let lock = follower_lock(&h.setup, "claude", SESSION);
-    let _other = hold_follower_lock(&lock, "another-prompt");
-    let got = h.assert_unchanged(&busy_to_idle(), "locked");
-    assert!(matches!(got, AlreadyFollowed));
 }
 
 #[cfg(target_os = "macos")]

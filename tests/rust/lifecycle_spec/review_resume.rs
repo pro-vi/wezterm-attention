@@ -17,36 +17,40 @@ fn start(provider: &str, source: &str) -> ProviderEvent {
     }
 }
 
-fn user_review(root: &std::path::Path, address: &PaneAddress) -> PathBuf {
-    pane_dir(root, address).join("reviews").join(format!(
-        "{}.json",
-        wezterm_attention::protocol::sha256_hex(b"user")
-    ))
+fn review_for(root: &Path, address: &PaneAddress, owner: &str) -> PathBuf {
+    let hash = wezterm_attention::protocol::sha256_hex(owner.as_bytes());
+    pane_dir(root, address)
+        .join("reviews")
+        .join(format!("{hash}.json"))
+}
+
+fn user_review(root: &Path, address: &PaneAddress) -> PathBuf {
+    review_for(root, address, "user")
+}
+
+fn pane_review(root: &Path, setup: &Setup) -> PathBuf {
+    user_review(root, &pane_address(&setup.env).unwrap().0)
 }
 
 fn bound_source(provider: &str) -> (Setup, PaneAddress) {
-    let source = Setup::new();
-    source.claim();
-    source.apply(&start(provider, "startup"), "00000000000000000200");
+    let source = Setup::claimed();
+    source.apply(&start(provider, "startup"), &mono_ns(200));
     let address = pane_address(&source.env).unwrap().0;
-    set_user_review(
-        &state_root(&source.env).unwrap(),
-        &address,
-        &source.env["WEZTERM_ATTENTION_LAUNCH_ID"],
-    )
-    .unwrap();
+    let root = state_root(&source.env).unwrap();
+    let launch = &source.env["WEZTERM_ATTENTION_LAUNCH_ID"];
+    set_user_review(&root, &address, launch).unwrap();
     (source, address)
 }
 
 fn destination(source: &Setup) -> Setup {
-    let mut destination = Setup::new();
-    destination.env.insert(
+    let mut dst = Setup::new();
+    dst.env.insert(
         "WEZTERM_ATTENTION_DIR".into(),
         source.env["WEZTERM_ATTENTION_DIR"].clone(),
     );
-    destination.clock.unix = "00000000022345678900";
-    destination.claim();
-    destination
+    dst.clock.unix = "00000000022345678900";
+    dst.claim();
+    dst
 }
 
 fn end_server(source: &mut Setup) {
@@ -59,130 +63,115 @@ fn a_resumed_session_carries_only_the_user_review_after_server_loss() {
     for provider in ["claude", "codex", "pi"] {
         let (mut source, old_address) = bound_source(provider);
         apply_mark_review(&source.env, "another-owner").unwrap();
-        let destination = destination(&source);
+        let dst = destination(&source);
         let root = state_root(&source.env).unwrap();
         end_server(&mut source);
-        assert_eq!(
-            destination
-                .apply(&start(provider, "resume"), "00000000000000000300")
-                .disposition,
-            "applied"
-        );
-        let new_address = pane_address(&destination.env).unwrap().0;
-        assert!(!user_review(&root, &old_address).exists());
-        assert!(user_review(&root, &new_address).is_file());
+        let resumed = dst.apply(&start(provider, "resume"), &mono_ns(300));
+        assert_eq!(resumed.disposition, "applied", "{provider}");
+        let new_address = pane_address(&dst.env).unwrap().0;
+        assert!(!user_review(&root, &old_address).exists(), "{provider}");
+        assert!(user_review(&root, &new_address).is_file(), "{provider}");
         assert!(
-            pane_dir(&root, &old_address)
-                .join("reviews")
-                .join(format!(
-                    "{}.json",
-                    wezterm_attention::protocol::sha256_hex(b"another-owner")
-                ))
-                .is_file()
+            review_for(&root, &old_address, "another-owner").is_file(),
+            "{provider}"
         );
-        assert_eq!(
-            mark_clear::plugin_reader_answer(&destination, "user_review"),
-            "user_review=true"
-        );
+        let answer = mark_clear::plugin_reader_answer(&dst, "user_review");
+        assert_eq!(answer, "user_review=true", "{provider}");
         clear_user_review(&root, &new_address).unwrap();
-        destination.apply(&start(provider, "resume"), "00000000000000000400");
+        dst.apply(&start(provider, "resume"), &mono_ns(400));
         assert!(
             !user_review(&root, &new_address).exists(),
-            "clear must survive retry"
+            "{provider}: clear must survive retry"
         );
     }
 }
 
 #[test]
-fn a_resume_on_a_current_server_or_the_same_address_keeps_the_flag_in_place() {
-    let (source, old_address) = bound_source("claude");
-    let destination = destination(&source);
-    let root = state_root(&source.env).unwrap();
-    destination.apply(&start("claude", "resume"), "00000000000000000300");
-    assert!(user_review(&root, &old_address).is_file());
-    assert!(!user_review(&root, &pane_address(&destination.env).unwrap().0).exists());
-    let original = fs::read(user_review(&root, &old_address)).unwrap();
-    source.apply(&start("claude", "resume"), "00000000000000000400");
-    assert_eq!(
-        fs::read(user_review(&root, &old_address)).unwrap(),
-        original
-    );
-}
-
-#[test]
-fn non_resume_registration_and_missing_history_do_not_carry_review() {
-    for missing in [false, true] {
+fn resume_does_not_carry_user_review_when_preconditions_fail() {
+    use std::os::unix::fs::PermissionsExt;
+    type Prep = fn(&mut Setup, &PaneAddress, &Path);
+    let noop: Prep = |_, _, _| {};
+    let cases: [(&str, &str, bool, Prep); _] = [
+        ("live server", "resume", false, noop),
+        ("same address", "resume", false, noop),
+        ("startup not resume", "startup", true, noop),
+        ("missing history", "resume", true, |_, old, root| {
+            fs::remove_dir_all(pane_dir(root, old)).unwrap();
+        }),
+        ("changed selection", "resume", true, |s, _, _| {
+            let ev = event(
+                "claude",
+                "SessionStart",
+                "replacement-session",
+                json!({"source":"clear"}),
+            );
+            s.apply(&ev, &mono_ns(300));
+        }),
+        ("future schema", "resume", true, |_, old, root| {
+            patch_raw_json_file(&user_review(root, old), |v| v["schema"] = json!(999));
+        }),
+        ("live socket chmod", "resume", false, |s, _, _| {
+            let sock = &s.env["WEZTERM_UNIX_SOCKET"];
+            fs::set_permissions(sock, fs::Permissions::from_mode(0o600)).unwrap();
+        }),
+        ("newer unflagged", "resume", true, |s, _, _| {
+            let mut mid = destination(s);
+            mid.apply(&start("claude", "startup"), &mono_ns(300));
+            end_server(&mut mid);
+        }),
+        ("source cleared", "resume", true, |_, old, root| {
+            clear_user_review(root, old).unwrap();
+        }),
+    ];
+    for (name, resume_src, end_src, prep) in cases {
         let (mut source, old_address) = bound_source("claude");
-        let destination = destination(&source);
         let root = state_root(&source.env).unwrap();
-        if missing {
-            fs::remove_dir_all(pane_dir(&root, &old_address)).unwrap();
+        let src_path = user_review(&root, &old_address);
+        prep(&mut source, &old_address, &root);
+        let before = src_path.exists().then(|| fs::read(&src_path).unwrap());
+        let mut dst = (name != "same address").then(|| destination(&source));
+        if name == "newer unflagged" {
+            dst.as_mut().unwrap().clock.unix = "00000000032345678900";
         }
-        end_server(&mut source);
-        destination.apply(
-            &start("claude", if missing { "resume" } else { "startup" }),
-            "00000000000000000300",
-        );
-        assert!(!user_review(&root, &pane_address(&destination.env).unwrap().0).exists());
+        if end_src {
+            end_server(&mut source);
+        }
+        let ev = start("claude", resume_src);
+        if let Some(dst) = dst {
+            dst.apply(&ev, &mono_ns(400));
+            assert!(!pane_review(&root, &dst).exists(), "{name}");
+        } else {
+            source.apply(&ev, &mono_ns(400));
+        }
+        match before {
+            Some(bytes) => assert_eq!(fs::read(&src_path).unwrap(), bytes, "{name}"),
+            None => assert!(!src_path.exists(), "{name}"),
+        }
     }
 }
 
 #[test]
 fn competing_resumes_receive_one_user_flag() {
     let (mut source, old_address) = bound_source("claude");
-    let first = destination(&source);
-    let second = destination(&source);
+    let (first, second) = (destination(&source), destination(&source));
     let root = state_root(&source.env).unwrap();
     end_server(&mut source);
     let barrier = std::sync::Barrier::new(2);
+    let b = &barrier;
     std::thread::scope(|scope| {
-        let a = scope.spawn(|| {
-            barrier.wait();
-            first.apply(&start("claude", "resume"), "00000000000000000300");
-        });
-        let b = scope.spawn(|| {
-            barrier.wait();
-            second.apply(&start("claude", "resume"), "00000000000000000300");
-        });
-        a.join().unwrap();
-        b.join().unwrap();
+        for dst in [&first, &second] {
+            scope.spawn(move || {
+                b.wait();
+                dst.apply(&start("claude", "resume"), &mono_ns(300));
+            });
+        }
     });
     let count = [&first, &second]
         .iter()
-        .filter(|setup| user_review(&root, &pane_address(&setup.env).unwrap().0).exists())
+        .filter(|s| pane_review(&root, s).exists())
         .count();
     assert_eq!(count, 1);
     assert!(!user_review(&root, &old_address).exists());
-}
-
-#[test]
-fn a_changed_source_selection_and_future_review_are_preserved() {
-    for future in [false, true] {
-        let (mut source, old_address) = bound_source("claude");
-        let destination = destination(&source);
-        let root = state_root(&source.env).unwrap();
-        let path = user_review(&root, &old_address);
-        if future {
-            let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            value["schema"] = json!(999);
-            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        } else {
-            source.apply(
-                &event(
-                    "claude",
-                    "SessionStart",
-                    "replacement-session",
-                    json!({"source":"clear"}),
-                ),
-                "00000000000000000300",
-            );
-        }
-        let before = fs::read(&path).unwrap();
-        end_server(&mut source);
-        destination.apply(&start("claude", "resume"), "00000000000000000400");
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert!(!user_review(&root, &pane_address(&destination.env).unwrap().0).exists());
-    }
 }
 
 #[test]
@@ -191,60 +180,21 @@ fn replacing_a_server_at_the_same_socket_path_carries_review() {
     let old_listener = source._socket.take().unwrap();
     let socket = source.env["WEZTERM_UNIX_SOCKET"].clone();
     fs::remove_file(&socket).unwrap();
-    let mut destination = Setup::new();
-    destination._socket = Some(UnixListener::bind(&socket).unwrap());
-    destination.env.insert("WEZTERM_UNIX_SOCKET".into(), socket);
-    destination.env.insert(
+    let mut dst = Setup::new();
+    dst._socket = Some(UnixListener::bind(&socket).unwrap());
+    dst.env.insert("WEZTERM_UNIX_SOCKET".into(), socket);
+    dst.env.insert(
         "WEZTERM_ATTENTION_DIR".into(),
         source.env["WEZTERM_ATTENTION_DIR"].clone(),
     );
-    destination.clock.unix = "00000000022345678900";
-    destination.claim();
-    let new_address = pane_address(&destination.env).unwrap().0;
+    dst.clock.unix = "00000000022345678900";
+    dst.claim();
+    let new_address = pane_address(&dst.env).unwrap().0;
     assert_eq!(old_address.realm_id, new_address.realm_id);
     assert_ne!(old_address.incarnation_id, new_address.incarnation_id);
     drop(old_listener);
-    destination.apply(&start("claude", "resume"), "00000000000000000300");
+    dst.apply(&start("claude", "resume"), &mono_ns(300));
     let root = state_root(&source.env).unwrap();
     assert!(!user_review(&root, &old_address).exists());
     assert!(user_review(&root, &new_address).is_file());
-}
-
-#[test]
-fn changing_only_live_socket_metadata_does_not_carry_review() {
-    use std::os::unix::fs::PermissionsExt;
-    let (source, old_address) = bound_source("claude");
-    let destination = destination(&source);
-    let socket = &source.env["WEZTERM_UNIX_SOCKET"];
-    fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).unwrap();
-    destination.apply(&start("claude", "resume"), "00000000000000000300");
-    let root = state_root(&source.env).unwrap();
-    assert!(user_review(&root, &old_address).is_file());
-    assert!(!user_review(&root, &pane_address(&destination.env).unwrap().0).exists());
-}
-
-#[test]
-fn a_newer_unflagged_binding_prevents_fallback_to_an_older_review() {
-    let (mut source, old_address) = bound_source("claude");
-    let mut newer = destination(&source);
-    newer.apply(&start("claude", "startup"), "00000000000000000300");
-    let mut last = destination(&source);
-    last.clock.unix = "00000000032345678900";
-    end_server(&mut source);
-    end_server(&mut newer);
-    last.apply(&start("claude", "resume"), "00000000000000000400");
-    let root = state_root(&source.env).unwrap();
-    assert!(user_review(&root, &old_address).is_file());
-    assert!(!user_review(&root, &pane_address(&last.env).unwrap().0).exists());
-}
-
-#[test]
-fn clearing_source_before_resume_does_not_create_a_destination_flag() {
-    let (mut source, old_address) = bound_source("claude");
-    let destination = destination(&source);
-    let root = state_root(&source.env).unwrap();
-    clear_user_review(&root, &old_address).unwrap();
-    end_server(&mut source);
-    destination.apply(&start("claude", "resume"), "00000000000000000300");
-    assert!(!user_review(&root, &pane_address(&destination.env).unwrap().0).exists());
 }

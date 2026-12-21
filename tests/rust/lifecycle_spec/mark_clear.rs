@@ -3,7 +3,8 @@ use wezterm_attention::lifecycle::apply_mark_clear;
 use wezterm_attention::query::{PaneScope, RecordAvailability, read_pane_facts_with_ports};
 use wezterm_attention::records::FileRecords;
 
-fn mark(setup: &Setup, state: &str, source: &str, observation: &str) {
+fn mark(setup: &Setup, state: &str, source: &str, at: u128) {
+    let unix = "00000000012345678900";
     apply_mark_activity(
         &setup.env,
         state,
@@ -11,20 +12,14 @@ fn mark(setup: &Setup, state: &str, source: &str, observation: &str) {
         None,
         None,
         None,
-        observation,
-        "00000000012345678900",
+        &mono_ns(at),
+        unix,
     )
     .expect("mark applies");
 }
 
-fn review_path(setup: &Setup, source: &str) -> PathBuf {
-    let (address, _) = pane_address(&setup.env).unwrap();
-    pane_dir(&state_root(&setup.env).unwrap(), &address)
-        .join("reviews")
-        .join(format!(
-            "{}.json",
-            wezterm_attention::protocol::sha256_hex(source.as_bytes())
-        ))
+fn clear(setup: &Setup, source: &str, at: u128) -> wezterm_attention::lifecycle::LifecycleResult {
+    apply_mark_clear(&setup.env, source, &mono_ns(at)).unwrap()
 }
 
 fn bound() -> Setup {
@@ -36,17 +31,19 @@ fn bound() -> Setup {
 #[test]
 fn mark_clear_withdraws_the_sources_review_and_activity() {
     let setup = bound();
-    mark(&setup, "thinking", "build", "00000000000000000300");
+    mark(&setup, "thinking", "build", 300);
     apply_mark_review(&setup.env, "build").unwrap();
-    assert!(review_path(&setup, "build").exists());
-    let cleared = apply_mark_clear(&setup.env, "build", "00000000000000000400").unwrap();
-    assert_eq!(cleared.disposition, "applied");
-    assert!(!review_path(&setup, "build").exists());
-    let directory = setup.binding_dir("claude", "marks");
-    let clear: Value =
-        serde_json::from_slice(&fs::read(directory.join("activity-clear.json")).unwrap()).unwrap();
-    assert_eq!(clear["observed_mono_ns"], "00000000000000000400");
-    let again = apply_mark_clear(&setup.env, "build", "00000000000000000500").unwrap();
+    let review = setup.review_path("build");
+    assert!(review.exists());
+    assert_eq!(clear(&setup, "build", 400).disposition, "applied");
+    assert!(!review.exists());
+    let rec: Value = read_json_file(
+        setup
+            .binding_dir("claude", "marks")
+            .join("activity-clear.json"),
+    );
+    assert_eq!(rec["observed_mono_ns"], mono_ns(400));
+    let again = clear(&setup, "build", 500);
     assert_eq!(again.disposition, "skipped", "nothing of build's is left");
 }
 
@@ -55,14 +52,12 @@ fn mark_clear_withdraws_the_sources_review_and_activity() {
 #[test]
 fn mark_clear_leaves_another_writers_activity() {
     let setup = bound();
-    setup.apply(
-        &event("claude", "UserPromptSubmit", "marks", json!({})),
-        "00000000000000000300",
-    );
-    let result = apply_mark_clear(&setup.env, "build", "00000000000000000400").unwrap();
-    assert_eq!(result.disposition, "skipped");
-    let directory = setup.binding_dir("claude", "marks");
-    assert!(!directory.join("activity-clear.json").exists());
+    setup.apply_hook("claude", "UserPromptSubmit", "marks", json!({}), 300);
+    assert_eq!(clear(&setup, "build", 400).disposition, "skipped");
+    let clear_path = setup
+        .binding_dir("claude", "marks")
+        .join("activity-clear.json");
+    assert!(!clear_path.exists());
 }
 
 // Alt+B in the plugin writes the review owned by "user". The CLI cannot write
@@ -70,20 +65,13 @@ fn mark_clear_leaves_another_writers_activity() {
 #[test]
 fn the_user_source_is_reserved_for_the_plugin() {
     let setup = bound();
+    let obs = mono_ns(300);
+    let unix = "00000000012345678900";
     for error in [
-        apply_mark_activity(
-            &setup.env,
-            "notify",
-            "user",
-            None,
-            None,
-            None,
-            "00000000000000000300",
-            "00000000012345678900",
-        )
-        .unwrap_err(),
+        apply_mark_activity(&setup.env, "notify", "user", None, None, None, &obs, unix)
+            .unwrap_err(),
         apply_mark_review(&setup.env, "user").unwrap_err(),
-        apply_mark_clear(&setup.env, "user", "00000000000000000300").unwrap_err(),
+        apply_mark_clear(&setup.env, "user", &obs).unwrap_err(),
     ] {
         assert_eq!(error.diagnostic.code, DiagnosticCode::BadUsage);
     }
@@ -93,24 +81,17 @@ fn the_user_source_is_reserved_for_the_plugin() {
 #[test]
 fn cli_mark_clear_writes_the_activity_clear() {
     let setup = bound();
-    mark(&setup, "notify", "build", "00000000000000000300");
+    mark(&setup, "notify", "build", 300);
     let output = rust_command(&setup)
         .args(["mark", "clear", "--source", "build", "--json"])
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["result"]["disposition"], "applied");
-    assert!(
-        setup
-            .binding_dir("claude", "marks")
-            .join("activity-clear.json")
-            .exists()
-    );
+    assert_output_ok(&output);
+    assert_eq!(stdout_json(&output)["result"]["disposition"], "applied");
+    let clear_path = setup
+        .binding_dir("claude", "marks")
+        .join("activity-clear.json");
+    assert!(clear_path.exists());
 }
 
 /// What the Rust reader reports for the launch's selected activity: its
@@ -183,57 +164,42 @@ pub(super) fn launch_activity_path(setup: &Setup) -> PathBuf {
     launch_dir(&root, &address, &setup.env["WEZTERM_ATTENTION_LAUNCH_ID"]).join("activity.json")
 }
 
-// Before any provider session binds, `mark` writes the launch's own activity.
-// `mark clear` withdraws it from the same place, so neither reader shows it.
+// Before any provider session binds, `mark` writes the launch's own activity,
+// and `mark clear` withdraws only what its source wrote; once bound, the
+// activity lives with the binding and clears via its watermark. Both readers agree.
 #[test]
-fn mark_clear_withdraws_a_launch_activity_before_any_binding() {
+fn both_readers_agree_on_launch_and_bound_mark_clear() {
+    use RecordAvailability::{Absent, Cleared, Present};
+    let readers = |setup: &Setup, name, avail, state, src: Option<&str>| {
+        assert_eq!(
+            rust_activity(setup),
+            (avail, src.map(str::to_owned)),
+            "{name}"
+        );
+        let lua = format!("activity={state} source={}", src.unwrap_or("none"));
+        assert_eq!(lua_activity(setup), lua, "{name}");
+    };
     let setup = Setup::claimed();
-    mark(&setup, "thinking", "build", "00000000000000000300");
-    assert_eq!(
-        rust_activity(&setup),
-        (RecordAvailability::Present, Some("build".to_owned()))
-    );
-    assert_eq!(lua_activity(&setup), "activity=thinking source=build");
-    let cleared = apply_mark_clear(&setup.env, "build", "00000000000000000400").unwrap();
-    assert_eq!(cleared.disposition, "applied");
+    mark(&setup, "thinking", "build", 300);
+    readers(&setup, "launch set", Present, "thinking", Some("build"));
+    assert_eq!(clear(&setup, "build", 400).disposition, "applied");
     assert!(!launch_activity_path(&setup).exists());
-    assert_eq!(rust_activity(&setup), (RecordAvailability::Absent, None));
-    assert_eq!(lua_activity(&setup), "activity=none source=none");
-    let again = apply_mark_clear(&setup.env, "build", "00000000000000000500").unwrap();
-    assert_eq!(again.disposition, "skipped", "nothing of build's is left");
-}
+    readers(&setup, "launch cleared", Absent, "none", None);
+    assert_eq!(clear(&setup, "build", 500).disposition, "skipped");
 
-// The launch has one activity slot too. A source clears only what it wrote.
-#[test]
-fn mark_clear_leaves_another_sources_launch_activity() {
     let setup = Setup::claimed();
-    mark(&setup, "thinking", "build", "00000000000000000300");
-    mark(&setup, "notify", "deploy", "00000000000000000350");
-    let result = apply_mark_clear(&setup.env, "build", "00000000000000000400").unwrap();
-    assert_eq!(result.disposition, "skipped");
+    mark(&setup, "thinking", "build", 300);
+    mark(&setup, "notify", "deploy", 350);
+    assert_eq!(clear(&setup, "build", 400).disposition, "skipped");
     assert!(launch_activity_path(&setup).exists());
-    assert_eq!(
-        rust_activity(&setup),
-        (RecordAvailability::Present, Some("deploy".to_owned()))
-    );
-    assert_eq!(lua_activity(&setup), "activity=notify source=deploy");
-}
+    readers(&setup, "launch other", Present, "notify", Some("deploy"));
 
-// Once a session binds, the activity lives with the binding and `mark clear`
-// hides it with the binding's activity-clear watermark; both readers agree.
-#[test]
-fn both_readers_hide_a_bound_activity_its_source_cleared() {
     let setup = bound();
-    mark(&setup, "notify", "build", "00000000000000000300");
+    mark(&setup, "notify", "build", 300);
     assert_eq!(lua_activity(&setup), "activity=notify source=build");
-    apply_mark_clear(&setup.env, "build", "00000000000000000400").unwrap();
-    assert_eq!(rust_activity(&setup), (RecordAvailability::Cleared, None));
-    assert_eq!(lua_activity(&setup), "activity=none source=none");
-    mark(&setup, "thinking", "deploy", "00000000000000000500");
-    apply_mark_clear(&setup.env, "build", "00000000000000000600").unwrap();
-    assert_eq!(
-        rust_activity(&setup),
-        (RecordAvailability::Present, Some("deploy".to_owned()))
-    );
-    assert_eq!(lua_activity(&setup), "activity=thinking source=deploy");
+    clear(&setup, "build", 400);
+    readers(&setup, "bound cleared", Cleared, "none", None);
+    mark(&setup, "thinking", "deploy", 500);
+    clear(&setup, "build", 600);
+    readers(&setup, "bound other", Present, "thinking", Some("deploy"));
 }

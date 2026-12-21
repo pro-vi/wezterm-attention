@@ -132,6 +132,14 @@ impl Client {
             assert!(file.exists());
         }
     }
+    #[track_caller]
+    fn assert_lua(&self, case: &str, question: &str, want: &str) {
+        assert_eq!(
+            mark_clear::plugin_reader_answer(self, question),
+            want,
+            "{case}"
+        );
+    }
     fn user_review(&self) -> PathBuf {
         self.review_path("user")
     }
@@ -147,30 +155,95 @@ impl Client {
     }
 }
 
+// The plugin writes the user's review and mute flags, clears them, and the Lua
+// plugin reader sees the exact same files under the same names.
 #[test]
-fn the_plugin_sets_and_clears_the_users_review_on_the_pane_it_names() {
-    let c = Client::bound();
-    let res = c.assert_ok("set-review", "applied");
-    assert_fields(
-        &res,
-        json!({"command": "plugin set-review", "status": "ok"}),
-    );
-    assert_fields(
-        &json_record(&c.user_review()),
-        json!({"owner_id": "user", "event_id": res["result"]["event_id"]}),
-    );
-    c.assert_ok("clear-review", "applied");
-    assert!(!c.user_review().exists());
-    c.assert_ok("clear-review", "skipped");
+fn plugin_set_and_clear_round_trip_matches_lua_reader_for_review_and_mute() {
+    let cases = [
+        (
+            "user review",
+            "set-review",
+            "clear-review",
+            "user_review",
+            "user_review=false",
+            "user_review=true",
+        ),
+        (
+            "user mute",
+            "set-mute",
+            "clear-mute",
+            "muted",
+            "user_mute=false muted=false",
+            "user_mute=true muted=true",
+        ),
+    ];
+    for (name, set_act, clear_act, question, off, on) in cases {
+        let c = Client::bound();
+        c.assert_lua(name, question, off);
+        let res = c.assert_ok(set_act, "applied");
+        assert_fields(
+            &res,
+            json!({"command": format!("plugin {set_act}"), "status": "ok"}),
+        );
+        let path = if set_act == "set-review" {
+            let path = c.user_review();
+            let want = json!({"owner_id": "user", "event_id": res["result"]["event_id"]});
+            assert_fields(&json_record(&path), want);
+            path
+        } else {
+            let path = c.mute();
+            let (addr, _) = pane_address(&c.env).unwrap();
+            let mute = json_record(&path);
+            let want =
+                json!({"kind": "mute", "address": addr, "event_id": res["result"]["event_id"]});
+            assert_fields(&mute, want);
+            wezterm_attention::protocol::validate_record(&mute, Some("mute")).expect("valid mute");
+            path
+        };
+        c.assert_lua(name, question, on);
+        let cleared = c.assert_ok(clear_act, "applied");
+        assert_eq!(cleared["command"], format!("plugin {clear_act}"), "{name}");
+        assert!(!path.exists(), "{name}: removed on clear");
+        c.assert_ok(clear_act, "skipped");
+    }
 }
 
 // A reader shows nothing for a pane whose claim is not the launch the pane
-// published, so a flag written then would light nothing.
+// published, so setting a flag or acknowledgement under another launch is
+// refused. A withdrawal lights nothing, so any launch can take it back.
 #[test]
-fn the_users_review_is_refused_where_the_claim_names_another_launch() {
-    let c = Client::bound();
-    c.assert_err("set-review", OTHER_LAUNCH, &[], "claim_stale");
-    assert!(!c.user_review().exists());
+fn plugin_claim_launch_gates_writes_and_allows_withdrawals_under_any_launch() {
+    for (name, set_act, clear_act) in [
+        ("review", "set-review", Some("clear-review")),
+        ("mute", "set-mute", Some("clear-mute")),
+        ("acknowledge", "acknowledge", None),
+    ] {
+        let c = Client::bound();
+        let id = clear_act.is_none().then(|| c.stopped(300));
+        let extra = id
+            .as_deref()
+            .map_or(vec![], |id| vec!["--activity-event-id", id]);
+        let path = match name {
+            "review" => c.user_review(),
+            "mute" => c.mute(),
+            _ => c.file("ack.json"),
+        };
+        let (code, res) = c.run(set_act, OTHER_LAUNCH, &extra);
+        assert_eq!(code, 1, "{name}: {res}");
+        assert_eq!(
+            res["diagnostics"][0]["code"], "claim_stale",
+            "{name}: {res}"
+        );
+        assert!(!path.exists(), "{name}: stale launch must write nothing");
+        if let Some(clear_act) = clear_act {
+            c.assert_ok(set_act, "applied");
+            c.assert_ok_with(clear_act, OTHER_LAUNCH, &[], "applied");
+            assert!(
+                !path.exists(),
+                "{name}: withdrawal succeeds under any launch"
+            );
+        }
+    }
 }
 
 #[test]
@@ -196,122 +269,19 @@ fn the_plugin_leaves_no_trace_on_a_pane_with_no_records() {
     );
 }
 
-// The command writes the flag and the plugin's review key looks for it, in
-// two languages: each has to name the owner the other does.
-#[test]
-fn the_review_key_finds_the_flag_the_command_sets() {
-    let c = Client::bound();
-    assert_eq!(
-        mark_clear::plugin_reader_answer(&c, "user_review"),
-        "user_review=false"
-    );
-    c.assert_ok("set-review", "applied");
-    assert_eq!(
-        mark_clear::plugin_reader_answer(&c, "user_review"),
-        "user_review=true"
-    );
-}
-
-// A withdrawal lights nothing, so the claim does not gate it: a flag the
-// review key finds on disk is one the key can take back.
-#[test]
-fn the_users_review_is_withdrawn_whatever_launch_the_claim_names() {
-    let c = Client::bound();
-    c.assert_ok("set-review", "applied");
-    c.assert_ok_with("clear-review", OTHER_LAUNCH, &[], "applied");
-    assert!(!c.user_review().exists());
-}
-
 // The plugin is not a process in the pane: the launch it names is the one the
-// pane published, whichever kind of claim holds it.
+// pane published, whichever kind of claim holds it; and a review is withdrawn
+// only by its owner.
 #[test]
-fn a_claim_an_agent_holds_for_itself_takes_the_users_review() {
+fn user_review_accepts_self_owned_claim_and_leaves_other_owners_reviews() {
     let c = Client::bound();
+    apply_mark_review(&c.env, "build").expect("build's review");
     let claim = self_claim::self_owned_claim(&c, LAUNCH, AGENT_PID);
     self_claim::install(&c, &claim);
     c.assert_ok("set-review", "applied");
     assert!(c.user_review().exists());
-}
-
-// A review is withdrawn only by its owner.
-#[test]
-fn clearing_the_users_review_leaves_another_owners() {
-    let c = Client::bound();
-    apply_mark_review(&c.env, "build").expect("build's review");
-    c.run("set-review", LAUNCH, &[]);
     c.assert_ok("clear-review", "applied");
     assert!(!c.user_review().exists() && c.review_path("build").exists());
-}
-
-#[test]
-fn the_users_review_is_written_and_removed_only_under_the_review_locks() {
-    let c = Client::bound();
-    let pane = c.pane_dir();
-    let locks = [
-        pane.join(".claim.lock"),
-        pane.join("reviews")
-            .join(format!(".{}.lock", key_hex("user"))),
-    ];
-    c.assert_locked_pair(&locks, "set-review", "clear-review", &c.user_review());
-}
-
-#[test]
-fn the_plugin_sets_and_clears_the_users_mute_on_the_pane_it_names() {
-    let c = Client::bound();
-    let res = c.assert_ok("set-mute", "applied");
-    assert_eq!(res["command"], "plugin set-mute");
-    let (addr, _) = pane_address(&c.env).unwrap();
-    let mute = json_record(&c.mute());
-    assert_fields(
-        &mute,
-        json!({"kind": "mute", "address": addr, "event_id": res["result"]["event_id"]}),
-    );
-    wezterm_attention::protocol::validate_record(&mute, Some("mute")).expect("a valid mute");
-    assert_eq!(
-        c.assert_ok("clear-mute", "applied")["command"],
-        "plugin clear-mute"
-    );
-    assert!(!c.mute().exists());
-    c.assert_ok("clear-mute", "skipped");
-}
-
-// The mute follows the review's claim rule: setting it needs the launch the
-// pane published, and taking it back needs nothing, since it lights nothing.
-#[test]
-fn the_users_mute_is_set_only_under_the_published_launch_and_withdrawn_under_any() {
-    let c = Client::bound();
-    c.assert_err("set-mute", OTHER_LAUNCH, &[], "claim_stale");
-    assert!(!c.mute().exists());
-    c.run("set-mute", LAUNCH, &[]);
-    c.assert_ok_with("clear-mute", OTHER_LAUNCH, &[], "applied");
-    assert!(!c.mute().exists());
-}
-
-#[test]
-fn the_users_mute_is_written_and_removed_only_under_the_claim_lock() {
-    let c = Client::bound();
-    c.assert_locked_pair(
-        &[c.pane_dir().join(".claim.lock")],
-        "set-mute",
-        "clear-mute",
-        &c.mute(),
-    );
-}
-
-// The command writes the mute and the plugin reads it, in two languages:
-// each has to name the file the other does.
-#[test]
-fn the_mute_key_and_the_tab_find_the_mute_the_command_sets() {
-    let c = Client::bound();
-    assert_eq!(
-        mark_clear::plugin_reader_answer(&c, "muted"),
-        "user_mute=false muted=false"
-    );
-    c.assert_ok("set-mute", "applied");
-    assert_eq!(
-        mark_clear::plugin_reader_answer(&c, "muted"),
-        "user_mute=true muted=true"
-    );
 }
 
 // The finish sound is played by a consumer, which learns of the mute from the
@@ -381,52 +351,42 @@ fn an_acknowledgement_for_an_activity_that_moved_on_writes_nothing() {
     assert!(!c.has("ack.json"));
 }
 
+// Every plugin write enforces its locks and answers at once on a held lock:
+// the plugin waits on the GUI thread, so it cannot afford a hook's lock wait.
 #[test]
-fn an_acknowledgement_is_refused_where_the_claim_names_another_launch() {
+fn plugin_writes_enforce_their_locks_and_answer_at_once_when_held() {
     let c = Client::bound();
-    let id = c.stopped(300);
-    c.assert_err(
-        "acknowledge",
-        OTHER_LAUNCH,
-        &["--activity-event-id", &id],
-        "claim_stale",
+    let pane = c.pane_dir();
+    let claim = pane.join(".claim.lock");
+    let rev_lock = pane
+        .join("reviews")
+        .join(format!(".{}.lock", key_hex("user")));
+    let launch_lock = c.launch_dir().join(".lock");
+    let rev = c.user_review();
+    c.assert_locked_pair(
+        &[claim.clone(), rev_lock],
+        "set-review",
+        "clear-review",
+        &rev,
     );
-    assert!(!c.has("ack.json"));
-}
-
-#[test]
-fn an_acknowledgement_is_written_only_under_the_activity_locks() {
-    let c = Client::bound();
-    let id = c.stopped(300);
-    let args = ["--activity-event-id", id.as_str()];
-    for lock in [
-        c.launch_dir().join(".lock"),
-        c.pane_dir().join(".claim.lock"),
-    ] {
-        c.locked_unavailable(&lock, "acknowledge", &args);
-    }
-    assert!(!c.has("ack.json"));
-}
-
-// The plugin waits for the answer on the GUI's thread, so a held lock costs
-// it a short wait, not the one a hook's agent can afford.
-#[test]
-fn a_plugin_write_behind_a_held_lock_answers_at_once() {
-    let c = Client::bound();
+    c.assert_locked_pair(
+        std::slice::from_ref(&claim),
+        "set-mute",
+        "clear-mute",
+        &c.mute(),
+    );
     let id = c.stopped(300);
     let ack = ["--activity-event-id", id.as_str()];
-    let claim = c.pane_dir().join(".claim.lock");
-    let check = |lock: &Path, action, extra: &[&str]| {
+    for (name, lock, action, extra) in [
+        ("ack launch lock", &launch_lock, "acknowledge", &ack[..]),
+        ("ack claim lock", &claim, "acknowledge", &ack[..]),
+        ("review claim lock", &claim, "set-review", &[][..]),
+    ] {
         let waited = c.locked_unavailable(lock, action, extra);
-        assert!(
-            waited < wezterm_attention::records::LOCK_TIMEOUT / 2,
-            "plugin {action} waited {waited:?} behind {}",
-            lock.display()
-        );
-    };
-    check(&c.launch_dir().join(".lock"), "acknowledge", &ack);
-    check(&claim, "acknowledge", &ack);
-    check(&claim, "set-review", &[]);
+        let half = wezterm_attention::records::LOCK_TIMEOUT / 2;
+        assert!(waited < half, "{name}: {action} waited {waited:?}");
+    }
+    assert!(!c.has("ack.json"));
 }
 
 #[test]
@@ -455,18 +415,10 @@ fn the_plugin_never_writes_over_a_record_it_cannot_read() {
     };
     let rev = future_review(addr.clone(), "00000000-0000-4000-8000-000000000501");
     check(c.user_review(), rev, &["set-review", "clear-review"], &[]);
-    let mute = json!({
-        "kind": "mute",
-        "schema": 999,
-        "address": addr,
-        "event_id": "00000000-0000-4000-8000-000000000504",
-    });
+    let mute = json!({"kind":"mute","schema":999,"address":addr,"event_id":"00000000-0000-4000-8000-000000000504"});
     check(c.mute(), mute, &["set-mute", "clear-mute"], &[]);
     let ack_rec = json!({
-        "kind": "acknowledgement",
-        "schema": 999,
-        "address": addr,
-        "launch_id": LAUNCH,
+        "kind": "acknowledgement", "schema": 999, "address": addr, "launch_id": LAUNCH,
         "target": c.json("activity.json")["target"],
         "activity_event_id": "00000000-0000-4000-8000-000000000502",
         "event_id": "00000000-0000-4000-8000-000000000503",
@@ -482,48 +434,33 @@ fn the_plugin_sets_and_clears_review_without_launch_id_and_preserves_it_across_c
     let unclaimed = |action, realm| run_plugin(&setup, action, realm, None, &[]);
     let review = setup.review_path("user");
 
-    // Invalid address without --launch-id still fails as bad usage.
+    // Invalid address without --launch-id fails as bad usage; clearing unclaimed creates nothing.
     let (bad_code, bad_res) = unclaimed("set-review", Some("not-hex"));
     assert_eq!(bad_code, 2, "{bad_res}");
     assert!(!root.join("v2").exists());
-
-    // Clearing an unclaimed pane with no directory skips and creates nothing.
     check_ok(unclaimed("clear-review", None), "skipped");
     assert!(!root.join("v2").exists());
 
     // Setting without --launch-id writes the review and seeds session-index completeness.
     let res = check_ok(unclaimed("set-review", None), "applied");
-    assert_fields(
-        &json_record(&review),
-        json!({"owner_id": "user", "event_id": res["result"]["event_id"]}),
-    );
-    assert!(
-        wezterm_attention::records::session_index_path(&root).is_file(),
-        "starting a fresh v2 store must keep the session index marked complete"
-    );
+    let want = json!({"owner_id": "user", "event_id": res["result"]["event_id"]});
+    assert_fields(&json_record(&review), want);
+    assert!(wezterm_attention::records::session_index_path(&root).is_file());
 
-    // Clearing without --launch-id removes the flag.
+    // Clearing removes the flag; re-flagging before claim survives claim + bind; re-setting updates.
     check_ok(unclaimed("clear-review", None), "applied");
     assert!(!review.exists());
-
-    // Flagging before an agent claims preserves the flag once the pane is claimed and bound.
-    let kept = check_ok(unclaimed("set-review", None), "applied")["result"]["event_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let set = check_ok(unclaimed("set-review", None), "applied");
+    let kept = set["result"]["event_id"].as_str().unwrap().to_owned();
     setup.claim();
     setup.apply_hook("agy", "SessionStart", "agy-1", json!({}), 200);
     assert_eq!(json_record(&review)["event_id"], kept);
-
-    // Setting without --launch-id still works if a claim arrived after the plugin read unclaimed.
     let raced = check_ok(unclaimed("set-review", None), "applied");
     assert_ne!(raced["result"]["event_id"], kept);
 
     // Future-schema review is still never overwritten without --launch-id.
-    let future = write_json_bytes(
-        &review,
-        &future_review(addr, "00000000-0000-4000-8000-000000000599"),
-    );
+    let future_rec = future_review(addr, "00000000-0000-4000-8000-000000000599");
+    let future = write_json_bytes(&review, &future_rec);
     check_err(unclaimed("set-review", None), "future_schema");
     assert_eq!(fs::read(&review).unwrap(), future);
 }

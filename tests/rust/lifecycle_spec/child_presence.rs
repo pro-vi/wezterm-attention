@@ -217,23 +217,18 @@ impl Case {
     fn stop_beside_future_set(&self, stop: ProviderEvent) -> HookOutcome {
         let path = self.set_field("schema", json!(999));
         let before = fs::read(&path).unwrap();
-        let outcome =
-            apply_provider_event_with_outcome(&stop, &self.env, &mono_ns(400), &self.ports());
+        let out = apply_provider_event_with_outcome(&stop, &self.env, &mono_ns(400), &self.ports());
         let p = &self.provider;
-        assert_eq!(
-            outcome.persistence.native_state,
-            Persistence::Rejected,
-            "{p}"
-        );
-        assert_eq!(outcome.persistence.activity, Persistence::Confirmed, "{p}");
+        assert_eq!(out.persistence.native_state, Persistence::Rejected, "{p}");
+        assert_eq!(out.persistence.activity, Persistence::Confirmed, "{p}");
         assert_diag(
-            outcome.result.as_ref().expect("the stop applies"),
+            out.result.as_ref().expect("the stop applies"),
             "partial",
             "future_schema",
         );
         assert_eq!(self.shown(), "stop", "{p}");
         assert_eq!(fs::read(&path).unwrap(), before, "{p}");
-        outcome
+        out
     }
 }
 
@@ -278,57 +273,40 @@ fn a_quiet_running_child_stays_counted() {
 }
 
 #[test]
-fn a_child_shows_from_its_start_and_leaves_at_its_stop() {
+fn basic_child_start_stop_resume_order_and_wait_transitions() {
+    // Start and stop.
     let c = Case::claude();
     assert_eq!(c.start("child-a", 300).disposition, "applied");
     assert_eq!(c.live(), [running("child-a")]);
     c.stop_child("child-a", 400);
-    assert!(c.live().is_empty());
-    assert_eq!(c.facts().children.count, 0);
-}
+    assert!(c.live().is_empty() && c.facts().children.count == 0);
 
-// Claude Code 2.1.283 starts a resumed sub-agent as a new run under the same
-// id.
-#[test]
-fn a_resumed_child_is_counted_again() {
+    // Claude Code 2.1.283 starts a resumed sub-agent as a new run under the same id.
     let c = Case::claude();
     c.start("child-a", 300);
     c.stop_child("child-a", 400);
     c.start("child-a", 500);
     assert_eq!(c.live(), [running("child-a")]);
-}
 
-#[test]
-fn an_older_child_event_does_not_overwrite_a_newer_one() {
+    // Older event does not overwrite newer.
     let c = Case::claude();
     c.ask("child-a", 500);
     assert_eq!(c.pre("child-a", 400).disposition, "ignored");
     assert_eq!(c.live(), [waiting("child-a")]);
-}
 
-// The provider runs agents of its own. In Claude Code 2.1.283 the stop of one
-// carried an empty agent type and no start came before it, and one sent a tool
-// event with an agent id and no type at all. Neither is a sub-agent anyone
-// asked for.
-#[test]
-fn an_agent_the_provider_runs_for_itself_is_not_counted() {
+    // The provider runs agents of its own. In Claude Code 2.1.283 the stop of one
+    // carried an empty agent type and no start came before it, and one sent a tool
+    // event with an agent id and no type at all. Neither is a sub-agent anyone asked for.
     let c = Case::claude();
     let stop = c.child_as("SubagentStop", "internal", Some(""), 300);
     assert_eq!(stop.disposition, "skipped");
-    assert!(stop.diagnostic.is_none(), "{:?}", stop.diagnostic);
-    assert!(!c.has("children.json"));
-    assert_diag(
-        &c.child_as("PreToolUse", "internal", None, 400),
-        "skipped",
-        "record_invalid",
-    );
+    assert!(stop.diagnostic.is_none() && !c.has("children.json"));
+    let pre = c.child_as("PreToolUse", "internal", None, 400);
+    assert_diag(&pre, "skipped", "record_invalid");
     assert!(c.live().is_empty());
-}
 
-// Whether a child waits for the user comes only from its permission request,
-// never from the name of its agent type.
-#[test]
-fn a_child_whose_type_is_named_permission_is_not_waiting() {
+    // Whether a child waits for the user comes only from its permission request,
+    // never from the name of its agent type.
     let c = Case::claude();
     c.ask("child-b", 300);
     assert_eq!(c.shown(), "notify");
@@ -337,10 +315,8 @@ fn a_child_whose_type_is_named_permission_is_not_waiting() {
     assert_eq!(c.live(), [running("child-b"), running("child-a")]);
     c.lead("PreToolUse", 600);
     assert_eq!(c.shown(), "thinking");
-}
 
-#[test]
-fn a_finished_tool_does_not_end_a_childs_wait() {
+    // Finished tool or duplicate start does not end wait.
     let c = Case::claude();
     c.ask("child-a", 400);
     c.child("PostToolUse", "child-a", 450);
@@ -354,7 +330,7 @@ fn a_finished_tool_does_not_end_a_childs_wait() {
 // `985cf47a4` does not enforce (see docs/accepted-limitations.md); a covered
 // child that works again afterwards is counted and reported.
 #[test]
-fn a_codex_parent_stop_ends_the_children_it_covers() {
+fn codex_parent_stop_clears_covered_children_and_reports_later_activity() {
     let c = Case::codex();
     c.pre("child-a", 300);
     assert_eq!(c.lead("Stop", 400).disposition, "applied");
@@ -367,43 +343,68 @@ fn a_codex_parent_stop_ends_the_children_it_covers() {
         "child_active_after_parent_clear",
     );
     assert_eq!(c.live(), [running("child-b"), running("child-a")]);
+
+    // A Codex child that works again after its parent's stop removed it is
+    // reported whichever event brings it back.
+    for ev_name in ["PreToolUse", "PermissionRequest"] {
+        let c = Case::codex();
+        c.pre("child-a", 300);
+        c.lead("Stop", 400);
+        assert_diag(
+            &c.child(ev_name, "child-a", 500),
+            "applied",
+            "child_active_after_parent_clear",
+        );
+        assert_eq!(
+            c.json("children.json")["parent_clear"]["removed"],
+            json!([]),
+            "{ev_name}"
+        );
+    }
+
+    // A child the latest Codex parent stop removed, stopping after that stop,
+    // shows the parent stopped first; a stop stamped before it arrived late.
+    let c = Case::codex();
+    c.pre("child-a", 300);
+    c.pre("child-b", 320);
+    c.lead("Stop", 400);
+    for (agent, at, reported) in [
+        ("child-b", 350, None),
+        ("child-a", 500, Some("child_active_after_parent_clear")),
+    ] {
+        let stop = c.stop_child(agent, at);
+        assert_eq!(stop.disposition, "skipped", "{agent}");
+        assert_eq!(diagnostic_code(&stop), reported, "{agent}");
+    }
 }
 
 // The API can end a sub-agent without a `SubagentStop`. Claude Code then
 // stops listing it, and the lead's next `Stop` is where that shows, including
 // when that `Stop` repeats the lead's earlier one and publishes nothing new.
+// Whatever the list names is running, whether Claude Code calls it a
+// sub-agent or anything else; an unreadable list proves nothing so keeps them.
 #[test]
-fn a_claude_stop_ends_a_child_the_provider_no_longer_lists() {
-    let c = Case::claude_gp();
-    c.start("child-a", 300);
+fn claude_stop_reconciles_live_children_against_background_tasks() {
+    let seeded = || {
+        let c = Case::claude_gp();
+        c.start("child-a", 300);
+        c
+    };
+    let c = seeded();
     c.pre("child-a", 350);
     c.stop_listing(json!([task("child-a", "subagent")]), 400);
     assert_eq!(c.live(), [running("child-a")]);
     c.stop_listing(json!([]), 500);
     assert!(c.live().is_empty());
     c.assert_children(0, ChildCoverage::Known);
-}
 
-// Whatever the list names is running, whether Claude Code calls it a
-// sub-agent or anything else; the tasks that are no child do no harm.
-#[test]
-fn a_claude_stop_keeps_every_child_the_provider_lists() {
-    let c = Case::claude_gp();
-    c.start("child-a", 300);
+    let c = seeded();
     c.start("child-b", 310);
-    c.stop_listing(
-        json!([task("child-a", "teammate"), task("bcsf3njem", "shell")]),
-        400,
-    );
+    let listed = json!([task("child-a", "teammate"), task("bcsf3njem", "shell")]);
+    c.stop_listing(listed, 400);
     assert_eq!(c.live(), [running("child-a")]);
-}
 
-// A list that cannot be read proves nothing about which children ran, so the
-// set keeps them: a count too high is the chosen error.
-#[test]
-fn a_claude_stop_without_a_usable_list_ends_nothing() {
-    let c = Case::claude_gp();
-    c.start("child-a", 300);
+    let c = seeded();
     c.lead("Stop", 400);
     for (at, tasks) in [
         (500, json!("none")),
@@ -411,7 +412,7 @@ fn a_claude_stop_without_a_usable_list_ends_nothing() {
         (700, json!([{"id": 7, "type": "subagent"}])),
     ] {
         c.stop_listing(tasks, at);
-        assert_eq!(c.live(), [running("child-a")], "{at}");
+        assert_eq!(c.live(), [running("child-a")], "unusable list at {at}");
     }
 }
 
@@ -428,62 +429,66 @@ fn a_claude_stop_keeps_a_child_that_worked_after_it() {
     assert!(c.live().is_empty());
 }
 
-// The binding's end record marks where a lifetime ends. A resumed session
-// refreshes the binding; children of the ended lifetime are not counted, even
-// before any child write has applied that end to the set.
+// The binding's end record marks where a lifetime ends. Children of an ended
+// lifetime (even from a write stamped after end that won the lock first) are
+// never counted, and post-end child events are ignored.
 #[test]
-fn children_of_an_ended_lifetime_are_never_counted() {
-    let c = Case::claude();
-    c.start("child-a", 300);
-    c.end(400);
-    c.assert_children(0, ChildCoverage::Ended);
-    c.apply_at(&start_from("claude", SESSION, "resume"), 500);
-    c.assert_children(0, ChildCoverage::Known);
-    c.start("child-c", 600);
-    assert_eq!(c.live(), [running("child-c")]);
-    assert_eq!(c.facts().children.count, 1);
+fn ended_lifetime_excludes_old_and_post_end_children_across_resume() {
+    for (name, raced_before_end) in [
+        ("post-end child ignored", false),
+        ("raced before end", true),
+    ] {
+        let c = Case::claude();
+        c.start("child-a", 300);
+        if raced_before_end {
+            // A child hook stamped after the lead's end can take the lock before it.
+            c.pre("child-b", 450);
+            c.end(400);
+            c.apply_at(&start_from("claude", SESSION, "resume"), 500);
+            assert_eq!(c.facts().children.count, 0, "{name}");
+            // A write that changes nothing else applies the end, keeping count 0.
+            c.stop_child("child-z", 550);
+            assert!(
+                c.live().is_empty() && c.facts().children.count == 0,
+                "{name}"
+            );
+        } else {
+            c.end(400);
+            c.assert_children(0, ChildCoverage::Ended);
+            assert_eq!(c.pre("child-b", 450).disposition, "ignored", "{name}");
+            assert!(c.live().is_empty(), "{name}");
+            c.apply_at(&start_from("claude", SESSION, "resume"), 500);
+            c.assert_children(0, ChildCoverage::Known);
+        }
+        c.start("child-c", 600);
+        assert_eq!(c.live(), [running("child-c")], "{name}");
+        assert_eq!(c.facts().children.count, 1, "{name}");
+    }
 }
 
 #[test]
-fn a_child_event_after_the_binding_ended_is_ignored() {
-    let c = Case::claude();
-    c.start("child-a", 300);
-    c.end(400);
-    assert_eq!(c.pre("child-b", 450).disposition, "ignored");
-    assert!(c.live().is_empty());
-}
-
-#[test]
-fn an_invalid_child_set_is_moved_aside_and_started_again() {
+fn invalid_and_foreign_child_sets_are_quarantined_and_restarted() {
+    // Invalid set moved aside on start.
     let c = Case::claude();
     let path = c.invalid_set();
     assert_eq!(c.facts().children.coverage, ChildCoverage::Invalid);
     assert_eq!(c.start("child-a", 300).disposition, "applied");
     assert_eq!(c.live(), [running("child-a")]);
     assert_quarantined(&path, Some(b"{not json"));
-}
 
-// A stop for a child the set does not hold changes nothing, yet it still
-// replaces an invalid set, so the set is moved aside once and the next event
-// reads the new one.
-#[test]
-fn an_event_that_changes_nothing_still_replaces_an_invalid_child_set() {
+    // A no-op stop still replaces an invalid set once.
     let c = Case::claude();
     let path = c.invalid_set();
     for (at, reported) in [(300, Some("record_invalid")), (400, None)] {
         let stop = c.stop_child("child-a", at);
-        assert_eq!(stop.disposition, "skipped", "at {at}");
-        assert_eq!(diagnostic_code(&stop), reported, "at {at}");
+        assert_eq!(stop.disposition, "skipped", "noop stop at {at}");
+        assert_eq!(diagnostic_code(&stop), reported, "noop stop at {at}");
     }
     assert!(c.live().is_empty());
     assert_quarantined(&path, None);
     assert_eq!(c.facts().children.coverage, ChildCoverage::Known);
-}
 
-// Whatever the child set's transition says, a hook that started the set again
-// reports the restart instead, and keeps what it replaced.
-#[test]
-fn a_restarted_child_set_is_reported_instead_of_the_events_own_diagnostic() {
+    // Restart diagnostic replaces the event's own diagnostic and keeps it in context.
     let c = Case::claude();
     c.end(300);
     let path = c.invalid_set();
@@ -493,6 +498,33 @@ fn a_restarted_child_set_is_reported_instead_of_the_events_own_diagnostic() {
         late.diagnostic.unwrap().context["replaced"]["code"],
         "binding_conflict"
     );
+    assert_quarantined(&path, None);
+
+    // Both readers hold a foreign-provider set invalid, so the writer restarts it.
+    let c = Case::claude();
+    c.start("foreign-a", 300);
+    let path = c.set_field("provider", json!("codex"));
+    assert_eq!(
+        diagnostic_code(&c.start("child-b", 400)),
+        Some("record_invalid")
+    );
+    assert_eq!(c.live(), [running("child-b")]);
+    assert_quarantined(&path, None);
+
+    // A waiting child in a foreign-provider set holds no notify.
+    let c = Case::claude();
+    c.ask("child-a", 400);
+    assert_eq!(c.shown(), "notify");
+    c.set_field("provider", json!("codex"));
+    c.lead("PreToolUse", 500);
+    assert_eq!(c.shown(), "thinking");
+
+    // A permission request whose notify an activity clear covers still reports restart.
+    let c = Case::claude();
+    c.lead("PreToolUse", 300);
+    prompt_return(&c.env, &mono_ns(400)).expect("prompt return");
+    let path = c.invalid_set();
+    assert_diag(&c.ask("child-a", 350), "ignored", "record_invalid");
     assert_quarantined(&path, None);
 }
 
@@ -539,107 +571,6 @@ fn a_child_that_would_grow_the_set_past_what_readers_accept_is_refused() {
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
 
-// A Codex child that works again after its parent's stop removed it is
-// reported whichever event brings it back.
-#[test]
-fn a_child_back_after_a_codex_parent_stop_is_reported_whichever_event_brings_it() {
-    for name in ["PreToolUse", "PermissionRequest"] {
-        let c = Case::codex();
-        c.pre("child-a", 300);
-        c.lead("Stop", 400);
-        assert_diag(
-            &c.child(name, "child-a", 500),
-            "applied",
-            "child_active_after_parent_clear",
-        );
-        assert_eq!(
-            c.json("children.json")["parent_clear"]["removed"],
-            json!([]),
-            "{name}"
-        );
-    }
-}
-
-// A child hook stamped after the lead's end can take the lock before it. The
-// set it wrote has not applied that end, and neither readers nor the next
-// write count what it holds.
-#[test]
-fn a_set_written_before_the_end_counts_nothing_after_a_resume() {
-    let c = Case::claude();
-    c.start("child-a", 300);
-    c.pre("child-b", 450);
-    c.end(400);
-    c.apply_at(&start_from("claude", SESSION, "resume"), 500);
-    assert_eq!(c.facts().children.count, 0);
-    // A write that changes nothing else applies the end, and the count the
-    // readers showed stays what it was.
-    c.stop_child("child-z", 550);
-    assert!(c.live().is_empty());
-    assert_eq!(c.facts().children.count, 0);
-    c.start("child-c", 600);
-    assert_eq!(c.live(), [running("child-c")]);
-    assert_eq!(c.facts().children.count, 1);
-}
-
-// Both readers hold a set naming another provider than its binding invalid,
-// so the writer does too: it moves the set aside and starts again rather than
-// relabelling the set and keeping what it held.
-#[test]
-fn a_child_set_naming_another_provider_is_moved_aside_and_started_again() {
-    let c = Case::claude();
-    c.start("foreign-a", 300);
-    let path = c.set_field("provider", json!("codex"));
-    assert_eq!(
-        diagnostic_code(&c.start("child-b", 400)),
-        Some("record_invalid")
-    );
-    assert_eq!(c.live(), [running("child-b")]);
-    assert_quarantined(&path, None);
-}
-
-// A waiting child in a set naming another provider holds no notify, since no
-// reader counts that set.
-#[test]
-fn a_set_naming_another_provider_holds_no_notify() {
-    let c = Case::claude();
-    c.ask("child-a", 400);
-    assert_eq!(c.shown(), "notify");
-    c.set_field("provider", json!("codex"));
-    c.lead("PreToolUse", 500);
-    assert_eq!(c.shown(), "thinking");
-}
-
-// A child the latest Codex parent stop removed, stopping after that stop,
-// shows the parent stopped first. A stop stamped before the parent's stop
-// only arrived late, and says nothing.
-#[test]
-fn a_removed_child_that_stops_after_its_parent_is_reported() {
-    let c = Case::codex();
-    c.pre("child-a", 300);
-    c.pre("child-b", 320);
-    c.lead("Stop", 400);
-    for (agent, at, reported) in [
-        ("child-b", 350, None),
-        ("child-a", 500, Some("child_active_after_parent_clear")),
-    ] {
-        let stop = c.stop_child(agent, at);
-        assert_eq!(stop.disposition, "skipped", "{agent}");
-        assert_eq!(diagnostic_code(&stop), reported, "{agent}");
-    }
-}
-
-// A permission request whose notify an activity clear covers still reports
-// that it moved an invalid set aside and started again.
-#[test]
-fn a_restart_is_reported_when_the_requests_notify_is_ignored() {
-    let c = Case::claude();
-    c.lead("PreToolUse", 300);
-    prompt_return(&c.env, &mono_ns(400)).expect("prompt return");
-    let path = c.invalid_set();
-    assert_diag(&c.ask("child-a", 350), "ignored", "record_invalid");
-    assert_quarantined(&path, None);
-}
-
 // A set that cannot be moved aside is left as it was: a child's own event is
 // refused, and a permission request still shows its notify, with native state
 // rejected so no consumer is given it.
@@ -675,11 +606,11 @@ fn an_invalid_child_set_that_cannot_be_moved_aside_is_left_as_it_was() {
     assert!(moved_aside(&path).is_empty());
 }
 
-// A hook reports one diagnostic. When the event's lifecycle observation also
-// fails, that failure is what makes the hook partial, so it is what the hook
-// reports, over what the child set says, on this path as on a child's own.
+// A hook reports one diagnostic: a failed lifecycle observation beats both a
+// child-set transition diagnostic and a restart, and a restart keeps the
+// transition and activity diagnostics in order beneath it.
 #[test]
-fn a_failed_lifecycle_observation_is_reported_over_the_child_sets_diagnostic() {
+fn diagnostic_precedence_chains_lifecycle_restart_transition_and_activity() {
     let c = Case::codex();
     c.pre("child-a", 300);
     c.lead("Stop", 400);
@@ -689,27 +620,14 @@ fn a_failed_lifecycle_observation_is_reported_over_the_child_sets_diagnostic() {
         "child_active_after_parent_clear"
     );
     assert_eq!(c.live(), [waiting("child-a")]);
-}
 
-// The same order holds for a child's own event: a failed lifecycle
-// observation is reported, and the restart it replaced is kept.
-#[test]
-fn a_childs_own_event_reports_a_failed_lifecycle_observation_over_a_restart() {
     let c = Case::claude();
     let path = c.invalid_set();
     let d = c.rejected_tool_name("PreToolUse", 300);
-    assert_eq!(
-        d.context["replaced"]["message"],
-        "an invalid child presence set was moved aside and started again"
-    );
+    let restart_msg = "an invalid child presence set was moved aside and started again";
+    assert_eq!(d.context["replaced"]["message"], restart_msg);
     assert_quarantined(&path, None);
-}
 
-// Three reasons in one hook: the activity's own, the child transition's, and
-// the restart of an invalid set. The restart is reported, and the other two
-// stay in order in the chain under it.
-#[test]
-fn a_restart_keeps_the_transitions_and_the_activitys_diagnostics_in_order() {
     let c = Case::claude();
     c.lead("PreToolUse", 300);
     c.invalid_set();
@@ -726,15 +644,17 @@ fn a_restart_keeps_the_transitions_and_the_activitys_diagnostics_in_order() {
     assert_eq!(
         msgs,
         [
-            Some("an invalid child presence set was moved aside and started again"),
+            Some(restart_msg),
             Some("child event has no agent type and follows no start"),
             Some("equal activity order has different content"),
         ]
     );
 }
 
+// A newer-schema child set is never overwritten; a lead stop beside it still
+// applies as lead activity while rejecting native state so consumers skip it.
 #[test]
-fn a_child_set_from_a_newer_writer_is_never_overwritten() {
+fn future_schema_child_set_is_preserved_across_child_and_lead_stops() {
     let c = Case::claude();
     c.start("child-a", 300);
     let path = c.set_field("schema", json!(999));
@@ -745,35 +665,23 @@ fn a_child_set_from_a_newer_writer_is_never_overwritten() {
     );
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(c.facts().children.coverage, ChildCoverage::Unsupported);
-}
 
-// The parent's stop is the lead's own activity. A child set it cannot change
-// is reported beside it, and the stop still shows. Not every native effect the
-// stop selected was written, so its consumer is not told they were.
-#[test]
-fn a_codex_parent_stop_applies_beside_a_child_set_it_cannot_change() {
     let c = Case::codex();
     c.pre("child-a", 300);
     let outcome = c.stop_beside_future_set(lead("codex", "Stop"));
     use wezterm_attention::hook_content::HookContent::NotRequested;
+    let deliv = wezterm_attention::consumer::delivery_bytes(&outcome, NotRequested, NotRequested);
     assert!(matches!(
-        wezterm_attention::consumer::delivery_bytes(&outcome, NotRequested, NotRequested),
+        deliv,
         Err(wezterm_attention::consumer::NotDispatchedReason::NativeStateRejected)
     ));
-}
 
-// A Claude lead's stop is the lead's own activity, as a Codex parent's is. A
-// child set it cannot change is reported beside it and the stop still shows;
-// its consumer is not told the stop's native effects were written.
-#[test]
-fn a_claude_stop_applies_beside_a_child_set_it_cannot_change() {
     let c = Case::claude_gp();
     c.start("child-a", 300);
     c.stop_beside_future_set(lead_stop_listing(json!([])));
 }
 
-// The real binary, registered as docs/setup.md shows, from a child's start to
-// its stop.
+// The real binary, registered as docs/setup.md shows, from a child's start to its stop.
 #[test]
 fn the_hook_binary_records_a_child_from_start_to_stop() {
     for (provider, agent_type) in CHILD_TYPES {
@@ -781,15 +689,13 @@ fn the_hook_binary_records_a_child_from_start_to_stop() {
         let patch =
             json!({"agent_id": "child-a", "agent_type": agent_type, "stop_hook_active": false});
         for name in ["SubagentStart", "SubagentStop"] {
-            let out = c.run_strict(name, patch.clone());
-            assert!(
-                out.status.success(),
-                "{provider} {name}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            assert_output_ok(&c.run_strict(name, patch.clone()));
             let expected = usize::from(name == "SubagentStart");
-            assert_eq!(c.live().len(), expected, "{provider} {name}");
-            assert_eq!(c.facts().children.count, expected);
+            assert_eq!(
+                (c.live().len(), c.facts().children.count),
+                (expected, expected),
+                "{provider} {name}"
+            );
         }
     }
 }

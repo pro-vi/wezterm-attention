@@ -37,139 +37,51 @@ fn activity(setup: &Setup) -> Value {
         .expect("activity json")
 }
 
-#[test]
-fn a_thinking_mark_with_a_time_limit_renews_before_it_expires() {
-    let setup = Setup::claimed();
-    let first = mark(
-        &setup,
-        "thinking",
-        Some(30_000),
-        "00000000000000000200",
-        FIRST_WRITTEN,
-    );
-    assert_eq!(first.disposition, "applied");
-    let second = mark(
-        &setup,
-        "thinking",
-        Some(30_000),
-        "00000000000000000300",
-        TEN_SECONDS_LATER,
-    );
-    assert_eq!(second.disposition, "renewed");
-    assert_eq!(second.event_id, first.event_id);
-    let stored = activity(&setup);
-    assert_eq!(stored["event_id"], first.event_id.as_deref().unwrap());
-    assert_eq!(stored["observed_mono_ns"], "00000000000000000200");
-    assert_eq!(stored["written_at_unix_ns"], TEN_SECONDS_LATER);
-}
+const FIRST_OBS: &str = "00000000000000000200";
+const SECOND_OBS: &str = "00000000000000000300";
 
 #[test]
-fn a_thinking_mark_sent_after_its_time_limit_is_a_new_event() {
-    let setup = Setup::claimed();
-    let first = mark(
-        &setup,
-        "thinking",
-        Some(30_000),
-        "00000000000000000200",
-        FIRST_WRITTEN,
-    );
-    let second = mark(
-        &setup,
-        "thinking",
-        Some(30_000),
-        "00000000000000000300",
-        THIRTY_ONE_SECONDS_LATER,
-    );
-    assert_eq!(second.disposition, "applied");
-    assert_ne!(second.event_id, first.event_id);
-    let stored = activity(&setup);
-    assert_eq!(stored["event_id"], second.event_id.as_deref().unwrap());
-    assert_eq!(stored["observed_mono_ns"], "00000000000000000300");
-    assert_eq!(stored["written_at_unix_ns"], THIRTY_ONE_SECONDS_LATER);
-}
-
-#[test]
-fn a_thinking_mark_without_a_time_limit_stays_skipped() {
-    let setup = Setup::claimed();
-    mark(
-        &setup,
-        "thinking",
-        None,
-        "00000000000000000200",
-        FIRST_WRITTEN,
-    );
-    let before = activity(&setup);
-    let second = mark(
-        &setup,
-        "thinking",
-        None,
-        "00000000000000000300",
-        TEN_SECONDS_LATER,
-    );
-    assert_eq!(second.disposition, "skipped");
-    assert_eq!(activity(&setup), before);
-}
-
-#[test]
-fn a_stop_with_a_time_limit_renews_before_it_expires() {
-    let setup = Setup::claimed();
-    let first = mark(
-        &setup,
-        "stop",
-        Some(30_000),
-        "00000000000000000200",
-        FIRST_WRITTEN,
-    );
-    let second = mark(
-        &setup,
-        "stop",
-        Some(30_000),
-        "00000000000000000300",
-        TEN_SECONDS_LATER,
-    );
-    assert_eq!(second.disposition, "renewed");
-    assert_eq!(second.event_id, first.event_id);
-    assert_eq!(activity(&setup)["written_at_unix_ns"], TEN_SECONDS_LATER);
-}
-
-#[test]
-fn a_stop_sent_after_its_time_limit_is_a_new_event() {
-    let setup = Setup::claimed();
-    let first = mark(
-        &setup,
-        "stop",
-        Some(30_000),
-        "00000000000000000200",
-        FIRST_WRITTEN,
-    );
-    let second = mark(
-        &setup,
-        "stop",
-        Some(30_000),
-        "00000000000000000300",
-        THIRTY_ONE_SECONDS_LATER,
-    );
-    assert_eq!(second.disposition, "applied");
-    assert_ne!(second.event_id, first.event_id);
+fn marks_with_and_without_a_time_limit_renew_replace_or_skip() {
+    let (ttl, ten_s, after_ttl) = (Some(30_000), TEN_SECONDS_LATER, THIRTY_ONE_SECONDS_LATER);
+    // (name, state, ttl_ms, second_written_at, expected_disposition)
+    let cases = [
+        ("thinking renews", "thinking", ttl, ten_s, "renewed"),
+        ("thinking expires", "thinking", ttl, after_ttl, "applied"),
+        ("thinking no ttl", "thinking", None, ten_s, "skipped"),
+        ("stop renews", "stop", ttl, ten_s, "renewed"),
+        ("stop expires", "stop", ttl, after_ttl, "applied"),
+    ];
+    for (name, state, ttl_ms, written_at, expected) in cases {
+        let setup = Setup::claimed();
+        let first = mark(&setup, state, ttl_ms, FIRST_OBS, FIRST_WRITTEN);
+        assert_eq!(first.disposition, "applied", "{name}");
+        let before = activity(&setup);
+        let second = mark(&setup, state, ttl_ms, SECOND_OBS, written_at);
+        assert_eq!(second.disposition, expected, "{name}");
+        let stored = activity(&setup);
+        if expected == "skipped" {
+            assert_eq!(stored, before, "{name}");
+            continue;
+        }
+        let renewed = expected == "renewed";
+        assert_eq!(second.event_id == first.event_id, renewed, "{name}");
+        let want_id = if renewed { &first } else { &second }
+            .event_id
+            .as_deref()
+            .unwrap();
+        let want_obs = if renewed { FIRST_OBS } else { SECOND_OBS };
+        assert_eq!(stored["event_id"], want_id, "{name}");
+        assert_eq!(stored["observed_mono_ns"], want_obs, "{name}");
+        assert_eq!(stored["written_at_unix_ns"], written_at, "{name}");
+    }
 }
 
 #[test]
 fn a_renewed_mark_is_still_present_after_the_first_limit() {
     let mut setup = Setup::claimed();
-    mark(
-        &setup,
-        "thinking",
-        Some(30_000),
-        "00000000000000000200",
-        FIRST_WRITTEN,
-    );
-    let renewed = mark(
-        &setup,
-        "thinking",
-        Some(30_000),
-        "00000000000000000300",
-        TWENTY_SECONDS_LATER,
-    );
+    let ttl = Some(30_000);
+    mark(&setup, "thinking", ttl, FIRST_OBS, FIRST_WRITTEN);
+    let renewed = mark(&setup, "thinking", ttl, SECOND_OBS, TWENTY_SECONDS_LATER);
     assert_eq!(renewed.disposition, "renewed");
     setup.clock = FixedClock {
         monotonic: "00000000000000000400",
