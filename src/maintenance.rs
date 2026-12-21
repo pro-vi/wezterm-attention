@@ -22,10 +22,10 @@ use crate::query::{
     BindingFilter, BindingRow, FileStamp, read_bindings_timed, read_tab_publications,
 };
 use crate::records::{
-    AGENTS, BINDING_FILE, BindingState, CommitPlan, FileRecords, RecordIdentity, RecordRead,
-    Replacement, atomic_replace_if_different, binding_record_kind, binding_session_entry,
-    claim_lock, collect_binding_files, collect_state_files, commit, directory_confined,
-    ends_binding, incarnation_dir, is_state_lock, is_turn_follower_lock, launch_lock, name_address,
+    BINDING_FILE, BindingState, CommitPlan, FileRecords, RecordIdentity, RecordRead, Replacement,
+    atomic_replace_if_different, binding_record_kind, binding_session_entry, claim_lock,
+    collect_binding_files, collect_state_files, commit, directory_confined, ends_binding,
+    incarnation_dir, is_state_lock, is_turn_follower_lock, launch_lock, name_address,
     naming_record, pane_dir, read_bounded, read_record, record_address, removal_confined,
     remove_file_durable, session_index_marker, session_index_path, state_relative,
 };
@@ -674,10 +674,8 @@ fn walk_prunable(
         if kind.is_symlink() {
             let msg = if pane_root.is_some() {
                 "symlinked pane state is preserved"
-            } else if allow_dir(directory, AGENTS) {
-                "symlinked binding state is preserved"
             } else {
-                unknown
+                "symlinked binding state is preserved"
             };
             return report(diagnostics, msg, &path);
         }
@@ -743,29 +741,19 @@ fn binding_prunable(
     walk_prunable(
         binding_dir,
         None,
-        &|dir, name| dir == binding_dir && name == AGENTS,
-        &|dir, path, name| {
-            if dir == binding_dir {
-                if is_turn_follower_lock(binding_dir, name) {
-                    return Ok(());
-                }
-                let kind = path
-                    .file_name()
-                    .and_then(|v| v.to_str())
-                    .and_then(binding_record_kind)
-                    .ok_or("unknown binding state is preserved")?;
-                record_present(path, kind, &binding_id)
-                    .then_some(())
-                    .ok_or("binding child identity mismatch")
-            } else if path.extension().and_then(|v| v.to_str()) != Some("json") {
-                Err("unknown binding state is preserved")
-            } else {
-                let key = path.file_stem().and_then(|v| v.to_str()).unwrap_or("");
-                let agent = RecordIdentity::agent(&address, launch, id, key);
-                record_present(path, "subagent_presence", &agent)
-                    .then_some(())
-                    .ok_or("subagent path identity mismatch")
+        &|_, _| false,
+        &|_, path, name| {
+            if is_turn_follower_lock(binding_dir, name) {
+                return Ok(());
             }
+            let kind = path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .and_then(binding_record_kind)
+                .ok_or("unknown binding state is preserved")?;
+            record_present(path, kind, &binding_id)
+                .then_some(())
+                .ok_or("binding child identity mismatch")
         },
         diagnostics,
     )

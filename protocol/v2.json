@@ -228,7 +228,6 @@
     "writer_version_max_bytes": 64,
     "ttl_ms_max": 2147483647,
     "frame_max": 1000000,
-    "subagent_ttl_ms": 600000,
     "max_json_bytes": 1048576,
     "lifecycle_max_json_bytes": 262144,
     "lifecycle_max_depth": 9,
@@ -271,8 +270,7 @@
     "pane_presence": ["present", "verified_absent", "unavailable"],
     "providers": ["claude", "codex", "pi", "agy"],
     "reader_confidence": ["confirmed", "unconfirmed"],
-    "subagent_providers": ["claude", "codex", "agy"],
-    "subagent_statuses": ["active", "stopped"]
+    "subagent_providers": ["claude", "codex", "agy"]
   },
   "lifecycle_sources": {
     "claude": {
@@ -1229,39 +1227,6 @@
         "observed_mono_ns": "monotonic_ns20"
       }
     },
-    "subagent_presence": {
-      "required": ["kind", "schema", "address", "launch_id", "binding_id", "provider", "agent_id", "agent_key", "source", "status", "event_id", "observed_mono_ns", "written_at_unix_ns", "ttl_ms"],
-      "optional": [],
-      "types": {
-        "kind": "record_kind",
-        "schema": "record_schema",
-        "address": "pane_address",
-        "launch_id": "uuid",
-        "binding_id": "hex64",
-        "provider": "subagent_provider",
-        "agent_id": "safe_label",
-        "agent_key": "hex64",
-        "source": "safe_label",
-        "status": "subagent_status",
-        "event_id": "uuid",
-        "observed_mono_ns": "monotonic_ns20",
-        "written_at_unix_ns": "unix_ns20",
-        "ttl_ms": "subagent_ttl_ms"
-      }
-    },
-    "subagent_clear": {
-      "required": ["kind", "schema", "address", "launch_id", "binding_id", "event_id", "observed_mono_ns"],
-      "optional": [],
-      "types": {
-        "kind": "record_kind",
-        "schema": "record_schema",
-        "address": "pane_address",
-        "launch_id": "uuid",
-        "binding_id": "hex64",
-        "event_id": "uuid",
-        "observed_mono_ns": "monotonic_ns20"
-      }
-    },
     "child_presence_set": {
       "required": ["kind", "schema", "address", "launch_id", "binding_id", "provider", "revision", "written_at_unix_ns", "live"],
       "optional": ["parent_clear", "lifetime_end"],
@@ -1277,19 +1242,6 @@
         "live": "child_presence_entries",
         "parent_clear": "child_parent_clear",
         "lifetime_end": "child_lifetime_end"
-      }
-    },
-    "subagent_retention_floor": {
-      "required": ["kind", "schema", "address", "launch_id", "binding_id", "floor_mono_ns", "operation_id"],
-      "optional": [],
-      "types": {
-        "kind": "record_kind",
-        "schema": "record_schema",
-        "address": "pane_address",
-        "launch_id": "uuid",
-        "binding_id": "hex64",
-        "floor_mono_ns": "monotonic_ns20",
-        "operation_id": "uuid"
       }
     },
     "session_binding": {

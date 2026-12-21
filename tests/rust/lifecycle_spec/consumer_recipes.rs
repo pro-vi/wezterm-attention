@@ -2,7 +2,7 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn public_checkpoint_inspector_restore_and_reply_sink_recipes_execute() {
+fn public_inspector_and_reply_sink_recipes_execute() {
     let mut setup = Setup::claimed();
     setup.apply(
         &event(
@@ -14,13 +14,9 @@ fn public_checkpoint_inspector_restore_and_reply_sink_recipes_execute() {
         "00000000000000000200",
     );
     let fake = setup._scratch.0.join("wezterm");
-    let wezterm_log = setup._scratch.0.join("wezterm.log");
     fs::write(
         &fake,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' '[{{\"pane_id\":\"42\",\"tab_id\":7,\"window_id\":3,\"left_col\":0,\"top_row\":0,\"size\":{{\"cols\":80,\"rows\":24}},\"cwd\":\"file:///tmp/\"}}]'\n",
-            wezterm_log.display()
-        ),
+        "#!/bin/sh\nprintf '%s\\n' '[{\"pane_id\":\"42\",\"tab_id\":7,\"window_id\":3,\"left_col\":0,\"top_row\":0,\"size\":{\"cols\":80,\"rows\":24},\"cwd\":\"file:///tmp/\"}]'\n",
     )
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
@@ -63,20 +59,10 @@ fn public_checkpoint_inspector_restore_and_reply_sink_recipes_execute() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     let inspect: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let realm = rust_command(&setup)
-        .args([
-            "bindings",
-            "--realm",
-            bindings["result"]["scope"]["realm_id"].as_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(realm.status.success());
-    let realm: Value = serde_json::from_slice(&realm.stdout).unwrap();
     let input = setup._scratch.0.join("public-envelopes.json");
     fs::write(
         &input,
-        json!({"bindings":bindings,"inspect":inspect,"realm":realm}).to_string(),
+        json!({"bindings":bindings,"inspect":inspect}).to_string(),
     )
     .unwrap();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -93,70 +79,6 @@ fn public_checkpoint_inspector_restore_and_reply_sink_recipes_execute() {
         String::from_utf8_lossy(&output.stderr)
     );
     println!("{}", String::from_utf8_lossy(&output.stdout));
-    let output = Command::new(&node)
-        .env_clear()
-        .envs(&setup.env)
-        .arg(root.join("tests/javascript/restore_recipe.mjs"))
-        .arg(&input)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    println!("{}", String::from_utf8_lossy(&output.stdout));
-    let checkpoint = setup._scratch.0.join("checkpoint.json");
-    let output = Command::new(&node)
-        .env_clear()
-        .envs(&setup.env)
-        .arg(root.join("examples/checkpoint.mjs"))
-        .arg(env!("CARGO_BIN_EXE_attention"))
-        .arg(&setup.env["WEZTERM_UNIX_SOCKET"])
-        .arg(&fake)
-        .arg(&checkpoint)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    println!(
-        "Real CLI checkpoint recipe: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    // The restore recipe's dry run, end to end: a checkpoint of an earlier
-    // server, the real CLI for the target, and a WezTerm that records every
-    // subcommand it is asked for.
-    let mut saved: Value = serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
-    saved["scope"]["incarnation_id"] = json!("a".repeat(64));
-    let earlier = setup._scratch.0.join("earlier-checkpoint.json");
-    fs::write(&earlier, saved.to_string()).unwrap();
-    fs::write(&wezterm_log, "").unwrap();
-    let output = Command::new(&node)
-        .env_clear()
-        .envs(&setup.env)
-        .arg(root.join("examples/restore.mjs"))
-        .arg(&earlier)
-        .arg(env!("CARGO_BIN_EXE_attention"))
-        .arg(&setup.env["WEZTERM_UNIX_SOCKET"])
-        .arg(&fake)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(plan["tabs"][0]["panes"][0]["outcome"], "already_running");
-    let asked = fs::read_to_string(&wezterm_log).unwrap();
-    assert!(!asked.is_empty());
-    assert!(
-        asked.lines().all(|line| line.contains(" list ")),
-        "the dry run asked WezTerm for more than a list: {asked}"
-    );
     let output = Command::new(&node)
         .env_clear()
         .envs(&setup.env)

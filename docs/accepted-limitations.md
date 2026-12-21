@@ -126,20 +126,18 @@ one not dispatched for an event skipped on purpose -- and
 that a native outcome of ignored, conflict or partial raises just the same. One
 consumer cannot be marked as allowed to fail while another is not.
 
-## The three validators disagree on how a version may be spelled
+## The two validators disagree on how a version may be spelled
 
 `schema` on an ordinary record and `wire` on a published identity carry the same
-number in all three implementations, but not the same rule about its encoding.
+number in both implementations, but not the same rule about its encoding.
 `src/protocol.rs` requires an unsigned integer: `value.as_u64() == Some(...)`.
-`plugin/protocol.lua` compares the decoded number, and the Python checker in
-`tests/fixtures/v2/check.py` does the same. So `"schema": 3.0` is rejected by
-Rust and accepted by the other two, and the disagreement is lexical -- it exists
+`plugin/protocol.lua` compares the decoded number. So `"schema": 3.0` is rejected by
+Rust and accepted by Lua, and the disagreement is lexical -- it exists
 only in the JSON text, and disappears once the value is decoded.
 
 The project already draws this distinction where it decided it mattered: the Lua
-side scans lifecycle snapshots for canonical integers before decoding, and the
-Python checker asserts the lifecycle schema's integer type. Ordinary records and
-wire identity did not get the same treatment.
+side scans lifecycle snapshots for canonical integers before decoding. Ordinary
+records and wire identity did not get the same treatment.
 
 The Rust writer serialises through serde, which writes an integer, so it never
 emits the disputed spelling.
@@ -148,10 +146,10 @@ The plugin writes no records. The one file it writes, a tab order, spells its
 integers with `string.format("%d")` and its schema as a literal, and encodes the
 `source` object with `wezterm.json_encode`, so it never emits `3.0`.
 
-That leaves the divergence real but harmless: two readers accept a spelling the
-third rejects, and nothing this project ships produces it.
+That leaves the divergence real but harmless: the Lua reader accepts a spelling
+Rust rejects, and nothing this project ships produces it.
 
-Tightening the Lua and Python readers to match Rust is a reasonable change
+Tightening the Lua reader to match Rust is a reasonable change
 rather than a risky one, and it is deferred for sequencing rather than danger:
 it wants the canonical rule stated and raw-JSON fixtures for the integral-float
 and exponent spellings, since a decoded fixture cannot express the difference.
@@ -163,7 +161,7 @@ trees under the retention rules in the
 [record contract](record-contract.md#trust-boundary), with their session index
 entries; and exited GUIs' tab-order files the record contract lists as collected.
 Those rules keep sweep from removing state it cannot prove abandoned, and they
-mean six kinds of leftover stay on disk:
+mean five kinds of leftover stay on disk:
 
 - **An exited GUI's tab-order files that name mux panes, or no pane.** A file
   is removed only when it names no tab, or when it names at least one pane and
@@ -191,11 +189,6 @@ mean six kinds of leftover stay on disk:
   does not touch its tree, so the remainder stays. Sweep finds a binding by its
   `binding.json`, so a directory left without one also stays after the pane
   closes: no command lists it, and `sweep --apply` reports a complete run.
-- **Per-child sub-agent files an earlier build wrote.** Builds before
-  `children.json` wrote `agents/`, `agents-clear.json` and `agents-floor.json`
-  into each binding. Nothing reads them now. Sweep removes them only with their
-  binding, under the same retention rules, so a binding that is still current
-  keeps them.
 - **Panes with no binding, and server folders.** Sweep finds its work through
   bindings. A pane folder holding only a claim or a mark, with no binding, is
   never visited, and nothing removes a realm or incarnation folder, empty or

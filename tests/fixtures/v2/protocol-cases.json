@@ -172,53 +172,7 @@
       "operation_id": "00000000-0000-4000-8000-000000000008",
       "observed_mono_ns": "00000000005000000000"
     },
-    "subagent_presence": {
-      "kind": "subagent_presence",
-      "schema": 3,
-      "address": {
-        "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "pane_id": "42"
-      },
-      "launch_id": "00000000-0000-4000-8000-000000000001",
-      "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-      "provider": "claude",
-      "agent_id": "child-alpha",
-      "agent_key": "219264af6a9830685abfb94da44705f051594227429253be94bfc39402af3458",
-      "source": "tool",
-      "status": "active",
-      "event_id": "00000000-0000-4000-8000-000000000009",
-      "observed_mono_ns": "00000000300000000000",
-      "written_at_unix_ns": "00000000010000000000",
-      "ttl_ms": 600000
-    },
     "child_presence_set": {"kind": "child_presence_set", "schema": 3, "address": {"realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "pane_id": "42"}, "launch_id": "00000000-0000-4000-8000-000000000001", "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "provider": "claude", "revision": "00000000-0000-4000-8000-000000000020", "written_at_unix_ns": "00000000010000000000", "live": [{"agent_id": "child-a", "agent_type": "Explore", "last_event": "tool", "status": "running", "last_mono_ns": "00000000300000000000"}, {"agent_id": "child-b", "last_event": "permission", "status": "waiting", "last_mono_ns": "00000000310000000000"}], "parent_clear": {"observed_mono_ns": "00000000200000000000", "event_id": "00000000-0000-4000-8000-000000000021", "removed": ["child-z"]}, "lifetime_end": {"event_id": "00000000-0000-4000-8000-000000000022", "observed_mono_ns": "00000000100000000000"}},
-    "subagent_clear": {
-      "kind": "subagent_clear",
-      "schema": 3,
-      "address": {
-        "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "pane_id": "42"
-      },
-      "launch_id": "00000000-0000-4000-8000-000000000001",
-      "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-      "event_id": "00000000-0000-4000-8000-000000000010",
-      "observed_mono_ns": "00000000200000000000"
-    },
-    "subagent_retention_floor": {
-      "kind": "subagent_retention_floor",
-      "schema": 3,
-      "address": {
-        "realm_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "incarnation_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "pane_id": "42"
-      },
-      "launch_id": "00000000-0000-4000-8000-000000000001",
-      "binding_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-      "floor_mono_ns": "00000000150000000000",
-      "operation_id": "00000000-0000-4000-8000-000000000011"
-    },
     "session_binding": {
       "kind": "session_binding",
       "schema": 3,
@@ -319,7 +273,6 @@
     { "id": "acknowledgement_names_its_write_time", "parser": "record", "sample": "acknowledgement", "patch": { "written_at_unix_ns": "00000000020000000000" }, "expected": "valid" },
     { "id": "acknowledgement_write_time_must_be_unix_ns20", "parser": "record", "sample": "acknowledgement", "patch": { "written_at_unix_ns": "2026-12-11" }, "expected": "record_invalid" },
     { "id": "absence_probe_valid", "parser": "record", "sample": "absence_probe", "expected": "valid" },
-    { "id": "subagent_presence_valid", "parser": "record", "sample": "subagent_presence", "expected": "valid" },
     {"id": "child_presence_set_valid", "parser": "record", "sample": "child_presence_set", "expected": "valid"},
     {"id": "child_presence_set_agy_valid", "parser": "record", "sample": "child_presence_set", "patch": {"provider": "agy"}, "expected": "valid"},
     {"id": "child_presence_set_empty_is_valid", "parser": "record", "sample": "child_presence_set", "patch": {"live": []}, "expected": "valid"},
@@ -336,8 +289,6 @@
     {"id": "child_presence_set_rejects_an_empty_removed_child", "parser": "record", "sample": "child_presence_set", "patch": {"parent_clear.removed": [""]}, "expected": "record_invalid"},
     {"id": "child_presence_set_rejects_a_parent_clear_without_removed", "parser": "record", "sample": "child_presence_set", "remove": ["parent_clear.removed"], "expected": "record_invalid"},
     {"id": "child_presence_set_rejects_a_lifetime_end_without_its_order", "parser": "record", "sample": "child_presence_set", "remove": ["lifetime_end.observed_mono_ns"], "expected": "record_invalid"},
-    { "id": "subagent_clear_valid", "parser": "record", "sample": "subagent_clear", "expected": "valid" },
-    { "id": "subagent_retention_floor_valid", "parser": "record", "sample": "subagent_retention_floor", "expected": "valid" },
     { "id": "session_binding_valid", "parser": "record", "sample": "session_binding", "expected": "valid" },
     { "id": "session_index_valid", "parser": "record", "sample": "session_index", "expected": "valid" },
     { "id": "record_future", "parser": "record", "sample": "activity", "patch": { "schema": 4 }, "expected": "future_schema" },
@@ -355,8 +306,6 @@
     { "id": "record_socket_inode_too_wide", "parser": "record", "sample": "incarnation", "patch": { "socket_inode": "123456789012345678901" }, "expected": "record_invalid" },
     { "id": "record_review_rejects_old_monotonic_field", "parser": "record", "sample": "review", "patch": { "observed_mono_ns": "00000000001000000000" }, "expected": "record_invalid" },
     { "id": "record_review_owner_key_matches_owner_id", "parser": "record", "sample": "review", "patch": { "owner_key": "9999999999999999999999999999999999999999999999999999999999999999" }, "expected": "record_invalid" },
-    { "id": "record_subagent_key_matches_agent_id", "parser": "record", "sample": "subagent_presence", "patch": { "agent_key": "9999999999999999999999999999999999999999999999999999999999999999" }, "expected": "record_invalid" },
-    { "id": "record_subagent_ttl_is_fixed", "parser": "record", "sample": "subagent_presence", "patch": { "ttl_ms": 599999 }, "expected": "record_invalid" },
     {
       "id": "hold_note_on_claude_stop",
       "parser": "record",

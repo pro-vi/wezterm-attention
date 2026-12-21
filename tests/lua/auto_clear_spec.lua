@@ -3999,7 +3999,7 @@ end)
 
 test("raw subagent and review ids never become fixture paths", function()
   for _, entry in ipairs(protocol_fixture.state_case.files) do
-    assert(not entry.path:find(SAMPLES.subagent_presence.agent_id, 1, true),
+    assert(not entry.path:find(SAMPLES.child_presence_set.live[1].agent_id, 1, true),
       "raw agent_id leaked into a state path")
     assert(not entry.path:find(SAMPLES.review.owner_id, 1, true),
       "raw review owner leaked into a state path")
@@ -4210,9 +4210,9 @@ end)
 test("files a former writer kept per child are not read for children", function()
   write_subagents(4255, 1)
   local root = seeded_records_root(4255)
-  local presence = seeded_record(4255, "subagent_presence")
-  write_json_path(root .. "/agents/" .. presence.agent_key .. ".json", presence)
-  write_json_path(root .. "/agents-clear.json", seeded_record(4255, "subagent_clear"))
+  mkdir_p(root .. "/agents")
+  write_file(root .. "/agents/child.json", "not a record")
+  write_file(root .. "/agents-clear.json", "not a record")
   write_file(root .. "/agents-floor.json", "not a record")
   poll({ 4255 })
   local view = cached_view(4255)

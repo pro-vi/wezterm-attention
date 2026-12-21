@@ -444,14 +444,6 @@ fn sweep_actions<'a>(details: &'a [Value], kind: &str) -> Vec<&'a Value> {
         .collect()
 }
 
-fn sweep_action<'a>(result: &'a SweepResult, kind: &str, binding_id: &str) -> Option<&'a Value> {
-    result
-        .details
-        .iter()
-        .find(|d| d["kind"] == kind && d["binding_id"] == binding_id)
-        .map(|d| &d["action"])
-}
-
 #[track_caller]
 fn assert_sweep_actions(details: &[Value], kind: &str, expected: &[&str]) {
     assert_actions_for("check", details, kind, expected);
@@ -938,57 +930,6 @@ impl Setup {
         .expect("absence probe");
     }
 
-    /// Writes into session-a's binding the files a binding held while each
-    /// sub-agent had its own record: one stopped child's record under
-    /// `agents/`, written at unix time 1 so every age sweep measures has run
-    /// out, a parent clear and a retention floor. Returns their paths.
-    fn seed_per_child_records(&self) -> [PathBuf; 3] {
-        let address = self.address();
-        let launch = self.launch_id();
-        let bid = binding_id("claude", "session-a", launch);
-        let key = wezterm_attention::protocol::sha256_hex(b"child-a");
-        let dir = self.binding_dir();
-        let rec = |kind, extra| binding_record(kind, &address, launch, &bid, extra);
-        let id = || Uuid::new_v4().to_string();
-        [
-            (
-                dir.join("agents").join(format!("{key}.json")),
-                rec(
-                    "subagent_presence",
-                    json!({
-                        "provider": "claude",
-                        "agent_id": "child-a",
-                        "agent_key": key,
-                        "source": "worker",
-                        "status": "stopped",
-                        "event_id": id(),
-                        "observed_mono_ns": mono_ns(250),
-                        "written_at_unix_ns": mono_ns(1),
-                        "ttl_ms": 600000,
-                    }),
-                ),
-            ),
-            (
-                dir.join("agents-clear.json"),
-                rec(
-                    "subagent_clear",
-                    json!({"event_id": id(), "observed_mono_ns": mono_ns(240)}),
-                ),
-            ),
-            (
-                dir.join("agents-floor.json"),
-                rec(
-                    "subagent_retention_floor",
-                    json!({"floor_mono_ns": mono_ns(230), "operation_id": id()}),
-                ),
-            ),
-        ]
-        .map(|(path, record)| {
-            atomic_replace(&path, &record).expect("write per-child record");
-            path
-        })
-    }
-
     /// Doctor as run inside this fixture's pane, whatever pane runs the tests.
     fn doctor(&self) -> (Value, Vec<Diagnostic>) {
         self.doctor_with(&self.env, &self.processes, &SystemProcessInspector)
@@ -1295,25 +1236,20 @@ fn missing_or_malformed_claim_is_contained_to_binding_selection() {
 fn doctor_rejects_a_valid_record_at_the_wrong_depth() {
     let setup = Setup::bound();
     let launch = setup.launch_id();
-    let key = wezterm_attention::protocol::sha256_hex(b"misplaced");
     let record = binding_record(
-        "subagent_presence",
+        "child_presence_set",
         &setup.address(),
         launch,
         &binding_id("claude", "session-a", launch),
         json!({
-            "provider": "claude", "agent_id": "misplaced", "agent_key": key,
-            "source": "worker", "status": "stopped",
-            "event_id": "00000000-0000-4000-8000-000000000726",
-            "observed_mono_ns": mono_ns(300), "written_at_unix_ns": mono_ns(1_000_000_000),
-            "ttl_ms": 600000
+            "provider": "claude",
+            "revision": "00000000-0000-4000-8000-000000000726",
+            "written_at_unix_ns": mono_ns(1_000_000_000),
+            "live": [],
         }),
     );
-    atomic_replace(
-        &setup.pane_dir().join("agents").join(format!("{key}.json")),
-        &record,
-    )
-    .expect("write misplaced record");
+    atomic_replace(&setup.pane_dir().join("children.json"), &record)
+        .expect("write misplaced record");
     assert_diagnostic(&setup.doctor().1, DiagnosticCode::RecordInvalid);
 }
 
@@ -1341,50 +1277,11 @@ fn retention_preserves_unknown_files_inside_an_old_binding() {
     let setup = Setup::bound();
     let old_dir = setup.binding_dir();
     setup.age_session_a_behind_b();
-    let unknown = old_dir.join("agents/unknown.state");
+    let unknown = old_dir.join("unknown.state");
     write_bytes(&unknown, b"preserve");
     let (_, diagnostics) = setup.run_sweep_apply();
     assert!(old_dir.exists() && unknown.exists());
     assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
-}
-
-/// Nothing writes per-child records any more, but bindings from before still
-/// hold them. Doctor and sweep recognise every one of them, so such a binding,
-/// once ended for longer than the retention age, is pruned whole rather than
-/// kept for holding files sweep does not know.
-#[test]
-fn an_old_binding_holding_per_child_records_is_pruned_whole() {
-    let setup = Setup::bound();
-    let old_dir = setup.binding_dir();
-    let per_child = setup.seed_per_child_records();
-    setup.age_session_a_behind_b();
-    let root = setup.root();
-    let (_, doctor) = setup.doctor();
-    for path in &per_child {
-        assert_no_path_diagnostic(&doctor, &root, path);
-    }
-    let (result, diagnostics) = setup.run_sweep_apply();
-    assert!(!old_dir.exists(), "{diagnostics:?}");
-    let old_id = old_dir.file_name().unwrap().to_str().unwrap();
-    assert_eq!(
-        sweep_action(&result, "binding_retention", old_id),
-        Some(&json!("prune")),
-        "{:?}",
-        result.details
-    );
-}
-
-// A record sweep cannot read, here one a later writer wrote, may be one a
-// newer version still needs, so the binding holding it is kept however old.
-#[test]
-fn an_old_binding_holding_a_newer_per_child_record_is_kept() {
-    let setup = Setup::bound();
-    let old_dir = setup.binding_dir();
-    let [presence, ..] = setup.seed_per_child_records();
-    patch_json(&presence, |record| record["schema"] = json!(999));
-    setup.age_session_a_behind_b();
-    let (_, diagnostics) = setup.run_sweep_apply();
-    assert!(old_dir.exists() && presence.exists(), "{diagnostics:?}");
 }
 
 /// Binds session-a, records one of its sub-agents in its child set, and ends
@@ -1505,29 +1402,6 @@ fn doctor_reports_a_lead_observation_among_the_childrens_evidence() {
                 && item.context.get("path") == Some(&relative)),
         "{diagnostics:?}"
     );
-}
-
-/// Sweep deletes nothing inside the binding a pane is on, per-child records
-/// included, however old they are: they go only with their binding.
-#[test]
-fn a_current_binding_keeps_its_per_child_records() {
-    let setup = Setup::bound();
-    let per_child = setup.seed_per_child_records();
-    let before: Vec<Vec<u8>> = per_child.iter().map(|p| fs::read(p).unwrap()).collect();
-    setup.clock.set_unix(RETENTION_AGE + 2);
-    let (result, _) = setup.run_sweep_apply();
-    for (path, bytes) in per_child.iter().zip(&before) {
-        assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
-    }
-    let binding_dir = setup.binding_dir();
-    let current_id = binding_dir.file_name().unwrap().to_str().unwrap();
-    let kinds: Vec<&Value> = result
-        .details
-        .iter()
-        .filter(|d| d["binding_id"] == current_id)
-        .map(|d| &d["kind"])
-        .collect();
-    assert_eq!(kinds, [&json!("absence")], "{:?}", result.details);
 }
 
 #[test]

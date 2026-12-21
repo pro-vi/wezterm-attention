@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-09
+- **Amended:** 2026-12-20 — the Node checkpoint and restore recipes were retired from the core repository; the core principle stands.
 - **Deciders:** maintainer
 
 ## Context
@@ -10,26 +11,25 @@ When a mux server stops, every agent in its panes stops with it. Attention's rec
 
 ## Decision
 
-Restore is an application recipe, `examples/restore.mjs`, beside the checkpoint recipe `examples/checkpoint.mjs`. It reads a checkpoint and Attention's records, prints a plan, and acts only with `--apply`. Then it opens new windows, tabs and splits, and types each resume line into a pane it opened in the same run, without pressing Enter. Attention's command and plugin keep to recording and drawing: neither spawns a pane or sends input to one.
+Restore belongs outside Attention as an application recipe built on Attention's public records (`attention bindings`, `attention inspect`) and WezTerm's `cli`. Attention's command and plugin keep to recording and drawing: neither spawns a pane or sends input to one.
+
+*(Amended 2026-12-20: the bundled Node checkpoint and restore example recipes under `examples/` were retired from the core repository; see [tombstones](../tombstones.md). External applications own checkpointing and restore directly.)*
 
 ## Rationale
 
-An `attention restore` command was the alternative. It would make the record writer an actor on panes, so a fault in it could type into a pane, and every consumer would have to trust it with that. As a recipe, the acting code runs only when someone runs it, is read in one file, and can be copied and changed by an application with its own policy, such as account launchers or permission flags (`planRestore` takes a `resumeLine`). The repository already ships its application recipes this way, tested against the real command's output (`tests/rust/lifecycle_spec/consumer_recipes.rs`).
+An `attention restore` command was the alternative. It would make the record writer an actor on panes, so a fault in it could type into a pane, and every consumer would have to trust it with that. Keeping restore outside the command ensures acting code is owned by the application that invokes it, with its own policy (account launchers, permission flags, checkpoint retention), rather than coupling the record writer to pane control.
 
 ## Consequences
 
-- A restore is opt-in and visible: the dry run shows every pane, outcome and line, and the person presses Enter in each restored pane.
-- Restore depends only on stock WezTerm's `cli` (ADR 0007) and on Node.
-- The recipe is example code: changes to it are not changes to Attention's public contract, and the checkpoint file's format is the recipe's own.
-- Attention's command gains nothing to keep restore working; a consumer that wants a different restore writes its own from the same records.
+- Attention's command and plugin never spawn panes or send input to them.
+- Attention's command gains nothing to keep restore working; a consumer that wants restore builds it on the public `attention bindings` and `attention inspect` contracts and stock WezTerm's `cli` (ADR 0007).
+- Any checkpoint format and acting policy belong to the application, not to Attention's public contract.
 
 ## Revisit Triggers
 
-- Restore is needed where Node is not available.
 - Several applications reimplement the same acting logic and drift apart, so a shared, versioned contract would cost less than copies.
 
 ## References
 
-- `examples/restore.mjs` (`planRestore`, `applyRestore`), `examples/checkpoint.mjs`.
-- `tests/javascript/restore_recipe.mjs`: only panes the run created are typed into; nothing typed carries Enter.
-- [Restore panes after a restart](../setup.md#restore-panes-after-a-restart).
+- [Consumer guide: executable application recipes](../consumer-guide.md#executable-application-recipes).
+- [Tombstones](../tombstones.md) for the last tracked revision of the retired checkpoint and restore recipes.

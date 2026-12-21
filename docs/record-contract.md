@@ -24,8 +24,8 @@ skips it with a warning or, with a configured writer, refuses it, so the failure
 every side.
 
 A text field is safe only when it contains no control character: nothing in U+0000–U+001F, U+007F
-or U+0080–U+009F (Rust's `char::is_control`). The Rust writer, `plugin/protocol.lua` and the
-fixture checker apply the same rule to every record text field, so a record holding a C1 character
+or U+0080–U+009F (Rust's `char::is_control`). The Rust writer and `plugin/protocol.lua` apply the
+same rule to every record text field, so a record holding a C1 character
 is refused on write and invalid on read.
 
 ```text
@@ -103,7 +103,7 @@ A claim with some but not all owner fields is invalid, never a shell claim. The 
 3: the fields are optional and additive, every earlier claim reads as before, and a reader that
 does not know them refuses a self-owned claim as invalid rather than misreading it. Every reader
 refuses a claim that names some but not all owner fields as `record_invalid`: the writer and the
-queries through the Rust record layer, the plugin reader, and `tests/fixtures/v2/check.py`.
+queries through the Rust record layer and the plugin reader.
 
 Where `WEZTERM_UNIX_SOCKET` or `WEZTERM_PANE` is not set, the process is outside a WezTerm pane, and
 `hooks claim`, `hooks publish` without `--socket`, `hooks event` and `mark` refuse it with
@@ -503,15 +503,6 @@ its binding's is invalid. The [consumer guide](consumer-guide.md#scoped-headless
 what `inspect` reports when the set is absent or cannot be read. A poll reads one `children.json`
 per pane and reuses it while its bytes are unchanged, and a child's hook replaces it at most once;
 neither lists a directory.
-
-Builds of the command before `children.json` kept one record per child under
-`agents/<agent-key>.json` (`subagent_presence`), a parent clear in `agents-clear.json`
-(`subagent_clear`) and a retention floor in `agents-floor.json` (`subagent_retention_floor`), and
-readers hid a child ten minutes after its last event. Nothing writes those files now, and neither
-reader reads them. Their kinds, `limits.subagent_ttl_ms` and `enums.subagent_statuses` stay in
-`protocol/v2.json` so that `doctor` and `sweep` still recognise the files: sweep removes them with
-their binding under the retention rules in [Trust boundary](#trust-boundary), and removes nothing
-from a binding that is still current.
 
 ## Precedence and the plugin's writes
 

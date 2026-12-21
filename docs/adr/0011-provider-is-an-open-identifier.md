@@ -21,8 +21,8 @@ fields they read changed.
 - **Reclassify `provider` as an open identifier under CLI envelope schema 1**,
   alongside `diagnostic_codes` and `observation.kind`. Adding a provider raises
   the minor product version and keeps every schema and wire version unchanged.
-- **Keep record-layer validation manifest-driven.** Matching writers, plugin
-  readers, and fixture validators still check records against the build's declared
+- **Keep record-layer validation manifest-driven.** Matching writers and plugin
+  readers still check records against the build's declared
   `enums.providers` set.
 - **Keep lockstep upgrade order.** Update the `attention` writer, Lua plugin, and
   any strict provider-enumerating consumers before enabling live hooks for a new
@@ -52,5 +52,4 @@ provider-specific controllers still upgrade before enabling live hooks.
 
 - `docs/consumer-guide.md` (`### Compatibility`)
 - `protocol/v2.json` (`enums.providers`), `Provider` in `src/protocol.rs`,
-  `parse_v2_record` in `plugin/protocol.lua`, `parse_record` in
-  `tests/fixtures/v2/check.py`
+  `parse_v2_record` in `plugin/protocol.lua`

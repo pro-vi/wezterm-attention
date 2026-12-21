@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-09-27
 - **Amended:** 2026-09-29 — a Claude lead `Stop` also ends the sub-agents it no longer lists
+- **Amended:** 2026-12-20 — the retired pre-1.0 per-child kinds (`subagent_presence`, `subagent_clear`, `subagent_retention_floor`) and their manifest, validator and sweep recognition have been removed
 
 ## Context
 
@@ -60,8 +61,8 @@ after their sub-agents: none of 11 Codex CLI 0.157.1 sessions with sub-agents
 showed sub-agent work after the parent's `Stop`. A sub-agent that works or stops after the latest parent `Stop`
 removed it is reported as `child_active_after_parent_clear`; one that stays quiet
 past its parent's next `Stop` is not, since the set keeps only the latest
-parent stop's removals. Old per-sub-agent files are no longer read;
-their kinds stay declared so that sweep still recognises and removes them. The
+parent stop's removals. Old per-sub-agent files are no longer read or
+recognised (their kinds were retired on 2026-12-20). The
 `children` facet of `attention inspect` changed shape.
 
 Revisit if a provider delivers hooks asynchronously by default, if
@@ -85,5 +86,5 @@ Enforced by `a_quiet_running_child_stays_counted`,
 `a_claude_stop_applies_beside_a_child_set_it_cannot_change` and
 `setup_guide_hook_blocks_register_exactly_the_described_rows` in the Rust
 integration suites, and the shared children coverage cases in
-`tests/fixtures/v2/protocol-cases.json`, which the Rust reader, the Lua reader
-and `tests/fixtures/v2/check.py` all run.
+`tests/fixtures/v2/protocol-cases.json`, which the Rust reader and the Lua
+reader both run.

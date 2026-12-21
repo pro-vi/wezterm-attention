@@ -190,26 +190,3 @@ Other extensions may emit `thinking`, `stop`, `notify`, `review`, or `clear` on 
 Pi writes through the `attention` command that `WEZTERM_ATTENTION_ROOT` names. Where it is unset in a WezTerm pane (the command is not built, or the pane was opened before it was), Pi records nothing and shows one warning. Outside WezTerm, where `WEZTERM_PANE` is unset, it records nothing and says nothing. Its records need a launch claim. On macOS, Pi's session start claims the pane for the Pi process itself, so `pi` needs no claim step; the extension tells the writer its own pid for that. On Linux, or with self-claim switched off, a pane where `pi` was started without a claim refuses every event, Pi shows one warning, and the tab shows nothing for Pi; start Pi from a shell that claims for it, see [Mux setup](mux-setup.md).
 
 For cached lifecycle observations, question-publication evidence and consumer-owned presentation, see the [consumer guide](consumer-guide.md).
-
-## Restore panes after a restart
-
-When a mux server stops, or a WezTerm that runs without one quits, its panes and the agents in them stop too. Two recipes in `examples/` bring the panes back from a checkpoint. They need Node. Attention's command and plugin never spawn a pane or send input to one; `examples/restore.mjs` does, and only with `--apply`.
-
-Save a checkpoint of the server every minute, for example from cron:
-
-```crontab
-* * * * * WEZTERM_ATTENTION_DIR=/absolute/path/to/state /absolute/path/to/node /absolute/path/to/wezterm-attention/examples/checkpoint.mjs /absolute/path/to/attention /absolute/path/to/mux.sock /absolute/path/to/wezterm /absolute/path/to/checkpoint.json
-```
-
-The job does not run in a pane, so set `WEZTERM_ATTENTION_DIR` on the line to the state directory your panes use (the plugin's `dir`); without it Attention reads its default state directory, and the run fails with `state_root_missing` (see [Troubleshooting](troubleshooting.md)) or, when that directory exists, saves every pane as unknown. Attention probes the panes with the `wezterm` it finds as [Mux setup](mux-setup.md#how-attention-finds-the-wezterm-command) describes; unless `wezterm` is in `/Applications/WezTerm.app`, set `PATH` on the line to include its folder. A run that fails keeps the previous checkpoint and prints why on stderr. Check once that the checkpoint file's time advances and that, while agents run, `binding_unknown` is less than `panes` in the run's output.
-
-After the server restarts, attach a GUI window to it, then read the plan and apply it:
-
-```sh
-node examples/restore.mjs /absolute/path/to/checkpoint.json /absolute/path/to/attention /absolute/path/to/mux.sock /absolute/path/to/wezterm
-node examples/restore.mjs /absolute/path/to/checkpoint.json /absolute/path/to/attention /absolute/path/to/mux.sock /absolute/path/to/wezterm --apply
-```
-
-Each restored agent pane has its resume command typed and waiting (checked in zsh 5.9 and bash 3.2.57). Press Enter in the panes you want to resume. Run `--apply` once: a second run opens every pane again and types the same lines. If a run stops (a `stopped` line), close the panes its `opened` names with `WEZTERM_UNIX_SOCKET=/absolute/path/to/mux.sock wezterm cli kill-pane --pane-id <id>` (WezTerm 20260905-195314-b99b1ca2) before you run `--apply` again; after a stop for `uncertain`, the step it names may have opened one more pane, which you close too. The first checkpoint after the restart keeps the old server's file as `checkpoint.json.<incarnation id>.json`; when restore refuses with "checkpoint is of the running server", it names the earlier servers' checkpoints, newest first; pass the first instead.
-
-With no GUI attached, a new window was 80 columns by 24 rows (WezTerm 20260905-195314-b99b1ca2); in so small a window a split can be refused for lack of space, and that WezTerm then keeps a pane you cannot see (see [Executable application recipes](consumer-guide.md#executable-application-recipes)). This works with a mux server, whose socket path stays the same across restarts ([Mux setup](mux-setup.md)). Without one, the socket is named for the GUI's process (`gui-sock-<pid>`, see [what sweep leaves behind](accepted-limitations.md#what-sweep-leaves-behind)), but on macOS WezTerm also keeps a link to the newest GUI's socket, `~/.local/share/wezterm/default-org.wezfurlong.wezterm`: give that link, written out in full, as the socket in the cron line and in both restore commands. As of WezTerm 4fbd6b8e9, a GUI started with `connect`, `--config-file`, `--config`, `--skip-config`, `--always-new-process` or `--position` does not update the link, one started with `--class` keeps a `default-<class>` link instead, and the link still points at a GUI that has quit. So while WezTerm is closed each checkpoint fails and keeps the last file, and a restarted WezTerm counts as a new server: its first checkpoint keeps the old file as above.

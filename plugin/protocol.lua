@@ -482,7 +482,6 @@ return function(context)
   local enum_fields = {
     provider = "providers",
     subagent_provider = "subagent_providers",
-    subagent_status = "subagent_statuses",
     activity_type = "activity_types",
     end_reason = "end_reasons",
     child_presence_event = "child_presence_events",
@@ -573,7 +572,6 @@ return function(context)
     boolean = function(v) return type(v) == "boolean" end,
     nonnegative_integer = function(v, limits) return is_integer(v) and v >= 0 and v <= limits.frame_max end,
     positive_integer = function(v, limits) return is_integer(v) and v > 0 and v <= limits.ttl_ms_max end,
-    subagent_ttl_ms = function(v, limits) return v == limits.subagent_ttl_ms end,
   }
 
   local function validate_field(field_type, value, expected_kind)
@@ -849,9 +847,6 @@ return function(context)
       if parsed.target.kind ~= "binding" or (parsed.type ~= "thinking" and not quiet) then
         return nil, invalid("an unseen stop is kept only under a quiet activity or a thinking")
       end
-    end
-    if kind == "subagent_presence" and sha256(parsed.agent_id) ~= parsed.agent_key then
-      return nil, invalid("subagent_presence agent_key does not match agent_id")
     end
     if kind == "review" and sha256(parsed.owner_id) ~= parsed.owner_key then
       return nil, invalid("review owner_key does not match owner_id")

@@ -377,7 +377,6 @@ pub struct Limits {
     pub writer_version_max_bytes: usize,
     pub ttl_ms_max: u64,
     pub frame_max: u64,
-    pub subagent_ttl_ms: u64,
     pub max_json_bytes: usize,
     pub lifecycle_max_json_bytes: usize,
     pub lifecycle_max_depth: usize,
@@ -402,7 +401,6 @@ pub struct Enums {
     pub providers: BTreeSet<String>,
     pub reader_confidence: BTreeSet<String>,
     pub subagent_providers: BTreeSet<String>,
-    pub subagent_statuses: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -459,10 +457,8 @@ pub enum FieldType {
     Boolean,
     NonnegativeInteger,
     PositiveInteger,
-    SubagentTtlMs,
     Provider,
     SubagentProvider,
-    SubagentStatus,
     ActivityType,
     EndReason,
     ChildPresenceEntries,
@@ -629,7 +625,7 @@ pub fn manifest() -> Result<&'static Manifest> {
 /// (U+0080-U+009F). C1 matters as much as C0 because a terminal reads U+009B
 /// as CSI and U+009D as OSC, so a stored C1 byte printed raw can retitle a
 /// window, clear the screen or write the clipboard. Every text check in the
-/// writer, the plugin and the independent checker uses this one rule.
+/// writer and the plugin uses this one rule.
 pub fn free_of_control(text: &str) -> bool {
     !text.chars().any(char::is_control)
 }
@@ -870,16 +866,12 @@ fn validate_field(
         FieldType::PositiveInteger => value
             .as_u64()
             .is_some_and(|number| number > 0 && number <= limits.ttl_ms_max),
-        FieldType::SubagentTtlMs => value.as_u64() == Some(limits.subagent_ttl_ms),
         FieldType::Provider => value
             .as_str()
             .is_some_and(|item| protocol.enums.providers.contains(item)),
         FieldType::SubagentProvider => value
             .as_str()
             .is_some_and(|item| protocol.enums.subagent_providers.contains(item)),
-        FieldType::SubagentStatus => value
-            .as_str()
-            .is_some_and(|item| protocol.enums.subagent_statuses.contains(item)),
         FieldType::ActivityType => value
             .as_str()
             .is_some_and(|item| protocol.enums.activity_types.contains(item)),
@@ -1002,11 +994,6 @@ pub fn parse_record_value(value: &Value, protocol: &Manifest) -> Verdict {
         }
         "child_presence_set" => crate::children::ChildPresenceSet::deserialize(value)
             .is_ok_and(|set| set.validate_semantics().is_ok()),
-        "subagent_presence" => value
-            .get("agent_id")
-            .and_then(Value::as_str)
-            .zip(value.get("agent_key").and_then(Value::as_str))
-            .is_some_and(|(id, key)| sha256_hex(id.as_bytes()) == key),
         "review" => value
             .get("owner_id")
             .and_then(Value::as_str)

@@ -78,15 +78,6 @@ impl RecordIdentity {
         Self::pane(address).keyed(REVIEW_KEY, owner_key)
     }
 
-    pub fn agent(
-        address: &PaneAddress,
-        launch_id: &str,
-        binding_id: &str,
-        agent_key: &str,
-    ) -> Self {
-        Self::binding(address, launch_id, binding_id).keyed(AGENT_KEY, agent_key)
-    }
-
     pub fn from_record(value: &Value) -> Self {
         let address = value
             .get("address")
@@ -114,12 +105,10 @@ impl RecordIdentity {
                     .and_then(Value::as_str)
             })
             .map(str::to_owned);
-        let key = [REVIEW_KEY, AGENT_KEY].into_iter().find_map(|field| {
-            value
-                .get(field)
-                .and_then(Value::as_str)
-                .map(|value| (field.to_owned(), value.to_owned()))
-        });
+        let key = value
+            .get(REVIEW_KEY)
+            .and_then(Value::as_str)
+            .map(|value| (REVIEW_KEY.to_owned(), value.to_owned()));
         Self {
             address,
             realm_id,
@@ -359,14 +348,12 @@ enum Depth {
 
 pub(crate) const BINDING_FILE: &str = "binding.json";
 const REVIEWS: &str = "reviews";
-pub(crate) const AGENTS: &str = "agents";
 const REVIEW_KEY: &str = "owner_key";
-const AGENT_KEY: &str = "agent_key";
 
 /// The records kept one to a directory: each kind, the file that holds it,
 /// and the depths whose directory may hold one. Activity and its
 /// acknowledgement belong to a binding, or to the launch while it has none.
-const FIXED_RECORDS: [(&str, &str, &[Depth]); 18] = [
+const FIXED_RECORDS: [(&str, &str, &[Depth]); 16] = [
     ("realm", "realm.json", &[Depth::Realm]),
     ("incarnation", "incarnation.json", &[Depth::Incarnation]),
     ("claim", "claim.json", &[Depth::Pane]),
@@ -395,21 +382,13 @@ const FIXED_RECORDS: [(&str, &str, &[Depth]); 18] = [
     ("activity_clear", "activity-clear.json", &[Depth::Binding]),
     ("binding_end", "end.json", &[Depth::Binding]),
     ("child_presence_set", "children.json", &[Depth::Binding]),
-    ("subagent_clear", "agents-clear.json", &[Depth::Binding]),
-    (
-        "subagent_retention_floor",
-        "agents-floor.json",
-        &[Depth::Binding],
-    ),
 ];
 
 /// The records kept one per owner: each kind, the directory that holds them,
 /// the depth of that directory's parent, and the field whose value names
 /// each file `<value>.json`.
-const KEYED_RECORDS: [(&str, &str, Depth, &str); 2] = [
-    ("review", REVIEWS, Depth::Pane, REVIEW_KEY),
-    ("subagent_presence", AGENTS, Depth::Binding, AGENT_KEY),
-];
+const KEYED_RECORDS: [(&str, &str, Depth, &str); 1] =
+    [("review", REVIEWS, Depth::Pane, REVIEW_KEY)];
 
 fn fixed_record(kind: &str) -> Option<(&'static str, &'static str, &'static [Depth])> {
     FIXED_RECORDS
@@ -504,11 +483,7 @@ fn place<'a>(directories: &[Option<&'a str>]) -> Option<(Depth, RecordIdentity, 
         });
     };
     let binding = RecordIdentity::binding(&address, launch, binding);
-    match rest {
-        [] => Some((Depth::Binding, binding, None)),
-        [Some(AGENTS)] => Some((Depth::Binding, binding, Some(AGENTS))),
-        _ => None,
-    }
+    rest.is_empty().then_some((Depth::Binding, binding, None))
 }
 
 #[derive(Clone, Debug)]
@@ -1852,12 +1827,6 @@ mod tests {
             ("activity_clear", format!("{binding}/activity-clear.json")),
             ("binding_end", format!("{binding}/end.json")),
             ("child_presence_set", format!("{binding}/children.json")),
-            ("subagent_clear", format!("{binding}/agents-clear.json")),
-            (
-                "subagent_retention_floor",
-                format!("{binding}/agents-floor.json"),
-            ),
-            ("subagent_presence", format!("{binding}/agents/{key}.json")),
         ];
         let misplaced = vec![
             ("realm", format!("{incarnation}/realm.json")),
@@ -1873,20 +1842,17 @@ mod tests {
             ("current_binding", format!("{pane}/current-binding.json")),
             ("current_binding", format!("{binding}/current-binding.json")),
             ("activity", format!("{pane}/activity.json")),
-            ("activity", format!("{binding}/agents/activity.json")),
+            ("activity", format!("{binding}/extra/activity.json")),
             ("acknowledgement", format!("{pane}/ack.json")),
             ("binding", format!("{launch}/binding.json")),
             ("binding", format!("{binding}/end.json")),
-            ("binding", format!("{binding}/agents/binding.json")),
+            ("binding", format!("{binding}/extra/binding.json")),
             ("binding_end", format!("{launch}/end.json")),
             ("child_presence_set", format!("{launch}/children.json")),
             (
                 "child_presence_set",
-                format!("{binding}/agents/children.json"),
+                format!("{binding}/extra/children.json"),
             ),
-            ("subagent_clear", format!("{launch}/agents-clear.json")),
-            ("subagent_presence", format!("{binding}/{key}.json")),
-            ("subagent_presence", format!("{launch}/agents/{key}.json")),
             ("claim", "v2/sessions/claim.json".to_owned()),
             ("session_index", format!("{pane}/complete.json")),
             ("no_such_kind", format!("{pane}/claim.json")),

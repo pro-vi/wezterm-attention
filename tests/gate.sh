@@ -34,8 +34,7 @@ export CARGO_TARGET_DIR="$root/target"
 # install) and one file from GitHub.
 
 # `sh -n` parses only its first file; the rest become positional arguments.
-for script in bin/attention scripts/*.sh tests/gate.sh \
-  tests/shell/*.sh tests/fixtures/consumer-migration/*.sh; do
+for script in bin/attention scripts/*.sh tests/gate.sh tests/shell/*.sh; do
   sh -n "$script"
 done
 bash -n shell/wezterm-attention.bash
@@ -101,13 +100,10 @@ if [ -n "${ATTENTION_CLAUDE_ESC_PROBE:-}" ]; then
 else
   printf 'gate: Claude Esc probe SKIPPED (set ATTENTION_CLAUDE_ESC_PROBE to run Claude Code for six turns in a new WezTerm tab)\n'
 fi
-python3 -m py_compile tests/fixtures/v2/check.py \
-  tests/fixtures/consumer-migration/check.py tests/python/provider_contact_hook.py \
+python3 -m py_compile tests/python/provider_contact_hook.py \
   tests/python/claude_contact_check.py tests/python/claude_esc_probe.py \
   tests/python/measure.py tests/python/measure_spec.py tests/python/interactive_shell.py
 python3 -m unittest tests/python/measure_spec.py
-python3 tests/fixtures/v2/check.py
-python3 tests/fixtures/consumer-migration/check.py
 luajit tests/lua/auto_clear_spec.lua
 # And again without the built writer. libexec/attention-rs is a build artifact
 # this repository does not track, so a machine that has built it can pass a
