@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **Reverted Codex threads now report model-error turn ends.** As of Codex 0.179.0, `thread/revert` writes a new rollout named `rollout-<timestamp>-<session_id>_<rollout_id>.jsonl` while keeping the same session ID, which `Rollout::open` previously refused so errors such as `usage_limit_exceeded` left the tab `thinking` instead of `notify`. The rollout reader now accepts that filename shape, a confirming `SessionStart` updates the binding’s `transcript_path` and other present facts, and a running Codex follower exits when the binding moves to a different rollout file so the next hook’s follower can take over. See [accepted limitations](docs/accepted-limitations.md#a-codex-turn-that-ends-on-a-model-error-is-recorded-only-from-its-rollout).
 - **The tab can show `thinking` again when a Claude permission wait ends.** On macOS, when the prompt hook proves its host, the follower can replace the lead’s `notify` on the first poll that sees work resume. Previously the tab could keep showing the prompt until the next tool call or turn end. This changes only the display. See [which waits the follower can observe](docs/accepted-limitations.md#a-claude-permission-wait-can-fall-between-polls).
 
 ## 1.21.0 — 2026-12-19
