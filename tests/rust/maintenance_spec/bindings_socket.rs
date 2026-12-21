@@ -163,8 +163,6 @@ fn typed_reads_distinguish_missing_io_invalid_and_future_without_changing_wrappe
     assert!(matches!(read(), RecordRead::Unavailable(_)));
     // A directory in a record's place is never opened as bytes, so the failure is
     // that the record could not be inspected, not that its contents were bad.
-    // This assertion used to read `record_invalid`, which contradicted the
-    // `Unavailable` variant asserted two lines above it.
     assert_eq!(
         read_record(&file, Some("claim"), &identity)
             .unwrap_err()
@@ -256,9 +254,7 @@ fn socket_selector_conflicts_are_usage_errors_and_resolution_is_incomplete() {
 #[test]
 fn publish_socket_writes_identity_to_selected_tty() {
     // This is the only test that drives the real CLI all the way to a real pty
-    // and checks that bytes arrived. It used to be the body of an
-    // alias-equivalence test; when the alias went, the equivalence assertion
-    // went with it correctly and this proof went with it by accident.
+    // and checks that bytes arrived.
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
     let setup = Setup::new();
@@ -531,7 +527,8 @@ fn the_envelope_says_where_the_time_went() {
 #[test]
 fn the_process_probe_is_timed_only_when_it_runs() {
     let setup = Setup::bound();
-    let (root, socket) = (setup.root(), setup.socket());
+    let root = setup.root();
+    let socket = setup.socket();
     let slow = StubProcessProbe::listed_after("", Duration::from_millis(50));
     let (_, _, _, timing) =
         read_bindings_for_socket_timed(&root, socket, None, Some(&setup.panes), Some(&slow), None)

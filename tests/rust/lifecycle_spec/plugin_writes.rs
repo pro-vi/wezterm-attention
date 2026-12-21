@@ -63,7 +63,14 @@ fn check_err((code, res): (i32, Value), diag: &str) {
 }
 
 fn future_review(address: Value, event_id: &str) -> Value {
-    json!({"kind": "review", "schema": 999, "address": address, "owner_id": "user", "owner_key": key_hex("user"), "event_id": event_id})
+    json!({
+        "kind": "review",
+        "schema": 999,
+        "address": address,
+        "owner_id": "user",
+        "owner_key": key_hex("user"),
+        "event_id": event_id,
+    })
 }
 
 struct Client(Fixture);
@@ -83,15 +90,21 @@ impl Client {
         run_plugin(self, action, None, Some(launch), extra)
     }
     #[track_caller]
-    fn ok(&self, action: &str, disposition: &str) -> Value {
+    fn assert_ok(&self, action: &str, disposition: &str) -> Value {
         check_ok(self.run(action, LAUNCH, &[]), disposition)
     }
     #[track_caller]
-    fn ok_with(&self, action: &str, launch: &str, extra: &[&str], disposition: &str) -> Value {
+    fn assert_ok_with(
+        &self,
+        action: &str,
+        launch: &str,
+        extra: &[&str],
+        disposition: &str,
+    ) -> Value {
         check_ok(self.run(action, launch, extra), disposition)
     }
     #[track_caller]
-    fn err(&self, action: &str, launch: &str, extra: &[&str], diag: &str) {
+    fn assert_err(&self, action: &str, launch: &str, extra: &[&str], diag: &str) {
         check_err(self.run(action, launch, extra), diag);
     }
     #[track_caller]
@@ -137,7 +150,7 @@ impl Client {
 #[test]
 fn the_plugin_sets_and_clears_the_users_review_on_the_pane_it_names() {
     let c = Client::bound();
-    let res = c.ok("set-review", "applied");
+    let res = c.assert_ok("set-review", "applied");
     assert_fields(
         &res,
         json!({"command": "plugin set-review", "status": "ok"}),
@@ -146,9 +159,9 @@ fn the_plugin_sets_and_clears_the_users_review_on_the_pane_it_names() {
         &json_record(&c.user_review()),
         json!({"owner_id": "user", "event_id": res["result"]["event_id"]}),
     );
-    c.ok("clear-review", "applied");
+    c.assert_ok("clear-review", "applied");
     assert!(!c.user_review().exists());
-    c.ok("clear-review", "skipped");
+    c.assert_ok("clear-review", "skipped");
 }
 
 // A reader shows nothing for a pane whose claim is not the launch the pane
@@ -156,7 +169,7 @@ fn the_plugin_sets_and_clears_the_users_review_on_the_pane_it_names() {
 #[test]
 fn the_users_review_is_refused_where_the_claim_names_another_launch() {
     let c = Client::bound();
-    c.err("set-review", OTHER_LAUNCH, &[], "claim_stale");
+    c.assert_err("set-review", OTHER_LAUNCH, &[], "claim_stale");
     assert!(!c.user_review().exists());
 }
 
@@ -192,7 +205,7 @@ fn the_review_key_finds_the_flag_the_command_sets() {
         mark_clear::plugin_reader_answer(&c, "user_review"),
         "user_review=false"
     );
-    c.ok("set-review", "applied");
+    c.assert_ok("set-review", "applied");
     assert_eq!(
         mark_clear::plugin_reader_answer(&c, "user_review"),
         "user_review=true"
@@ -204,8 +217,8 @@ fn the_review_key_finds_the_flag_the_command_sets() {
 #[test]
 fn the_users_review_is_withdrawn_whatever_launch_the_claim_names() {
     let c = Client::bound();
-    c.ok("set-review", "applied");
-    c.ok_with("clear-review", OTHER_LAUNCH, &[], "applied");
+    c.assert_ok("set-review", "applied");
+    c.assert_ok_with("clear-review", OTHER_LAUNCH, &[], "applied");
     assert!(!c.user_review().exists());
 }
 
@@ -216,7 +229,7 @@ fn a_claim_an_agent_holds_for_itself_takes_the_users_review() {
     let c = Client::bound();
     let claim = self_claim::self_owned_claim(&c, LAUNCH, AGENT_PID);
     self_claim::install(&c, &claim);
-    c.ok("set-review", "applied");
+    c.assert_ok("set-review", "applied");
     assert!(c.user_review().exists());
 }
 
@@ -226,7 +239,7 @@ fn clearing_the_users_review_leaves_another_owners() {
     let c = Client::bound();
     apply_mark_review(&c.env, "build").expect("build's review");
     c.run("set-review", LAUNCH, &[]);
-    c.ok("clear-review", "applied");
+    c.assert_ok("clear-review", "applied");
     assert!(!c.user_review().exists() && c.review_path("build").exists());
 }
 
@@ -245,7 +258,7 @@ fn the_users_review_is_written_and_removed_only_under_the_review_locks() {
 #[test]
 fn the_plugin_sets_and_clears_the_users_mute_on_the_pane_it_names() {
     let c = Client::bound();
-    let res = c.ok("set-mute", "applied");
+    let res = c.assert_ok("set-mute", "applied");
     assert_eq!(res["command"], "plugin set-mute");
     let (addr, _) = pane_address(&c.env).unwrap();
     let mute = json_record(&c.mute());
@@ -255,11 +268,11 @@ fn the_plugin_sets_and_clears_the_users_mute_on_the_pane_it_names() {
     );
     wezterm_attention::protocol::validate_record(&mute, Some("mute")).expect("a valid mute");
     assert_eq!(
-        c.ok("clear-mute", "applied")["command"],
+        c.assert_ok("clear-mute", "applied")["command"],
         "plugin clear-mute"
     );
     assert!(!c.mute().exists());
-    c.ok("clear-mute", "skipped");
+    c.assert_ok("clear-mute", "skipped");
 }
 
 // The mute follows the review's claim rule: setting it needs the launch the
@@ -267,10 +280,10 @@ fn the_plugin_sets_and_clears_the_users_mute_on_the_pane_it_names() {
 #[test]
 fn the_users_mute_is_set_only_under_the_published_launch_and_withdrawn_under_any() {
     let c = Client::bound();
-    c.err("set-mute", OTHER_LAUNCH, &[], "claim_stale");
+    c.assert_err("set-mute", OTHER_LAUNCH, &[], "claim_stale");
     assert!(!c.mute().exists());
     c.run("set-mute", LAUNCH, &[]);
-    c.ok_with("clear-mute", OTHER_LAUNCH, &[], "applied");
+    c.assert_ok_with("clear-mute", OTHER_LAUNCH, &[], "applied");
     assert!(!c.mute().exists());
 }
 
@@ -294,7 +307,7 @@ fn the_mute_key_and_the_tab_find_the_mute_the_command_sets() {
         mark_clear::plugin_reader_answer(&c, "muted"),
         "user_mute=false muted=false"
     );
-    c.ok("set-mute", "applied");
+    c.assert_ok("set-mute", "applied");
     assert_eq!(
         mark_clear::plugin_reader_answer(&c, "muted"),
         "user_mute=true muted=true"
@@ -312,7 +325,7 @@ fn a_delivery_says_whether_the_user_has_muted_the_pane() {
         super::self_claim::delivered(&out).expect("the turn end is delivered")
     };
     assert_eq!(stop(300)["muted"], false);
-    c.ok("set-mute", "applied");
+    c.assert_ok("set-mute", "applied");
     assert_eq!(stop(310)["muted"], true);
     c.run("clear-mute", LAUNCH, &[]);
     assert_eq!(stop(320)["muted"], false);
@@ -330,14 +343,15 @@ fn the_plugin_acknowledges_the_activity_the_user_saw() {
     };
     let args = ["--activity-event-id", id.as_str()];
     let before = wall();
-    let res = c.ok_with("acknowledge", LAUNCH, &args, "applied");
+    let res = c.assert_ok_with("acknowledge", LAUNCH, &args, "applied");
     let after = wall();
     assert_eq!(res["command"], "plugin acknowledge");
     let ack = c.json("ack.json");
     assert_fields(
         &ack,
         json!({
-            "activity_event_id": id, "target": c.json("activity.json")["target"],
+            "activity_event_id": id,
+            "target": c.json("activity.json")["target"],
             "event_id": res["result"]["event_id"],
         }),
     );
@@ -347,7 +361,7 @@ fn the_plugin_acknowledges_the_activity_the_user_saw() {
         before.as_str() <= written && written <= after.as_str(),
         "{before} <= {written} <= {after}"
     );
-    c.ok_with("acknowledge", LAUNCH, &args, "skipped");
+    c.assert_ok_with("acknowledge", LAUNCH, &args, "skipped");
 }
 
 // The user saw one activity; a newer one is still unseen, and acknowledging
@@ -358,7 +372,7 @@ fn an_acknowledgement_for_an_activity_that_moved_on_writes_nothing() {
     let seen = c.stopped(300);
     c.plain("UserPromptSubmit", 400);
     assert_ne!(seen, c.stopped(500));
-    c.ok_with(
+    c.assert_ok_with(
         "acknowledge",
         LAUNCH,
         &["--activity-event-id", &seen],
@@ -371,7 +385,7 @@ fn an_acknowledgement_for_an_activity_that_moved_on_writes_nothing() {
 fn an_acknowledgement_is_refused_where_the_claim_names_another_launch() {
     let c = Client::bound();
     let id = c.stopped(300);
-    c.err(
+    c.assert_err(
         "acknowledge",
         OTHER_LAUNCH,
         &["--activity-event-id", &id],
@@ -435,16 +449,24 @@ fn the_plugin_never_writes_over_a_record_it_cannot_read() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let bytes = write_json_bytes(&path, &record);
         for action in actions {
-            c.err(action, LAUNCH, extra, "future_schema");
+            c.assert_err(action, LAUNCH, extra, "future_schema");
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
     };
     let rev = future_review(addr.clone(), "00000000-0000-4000-8000-000000000501");
     check(c.user_review(), rev, &["set-review", "clear-review"], &[]);
-    let mute = json!({"kind": "mute", "schema": 999, "address": addr, "event_id": "00000000-0000-4000-8000-000000000504"});
+    let mute = json!({
+        "kind": "mute",
+        "schema": 999,
+        "address": addr,
+        "event_id": "00000000-0000-4000-8000-000000000504",
+    });
     check(c.mute(), mute, &["set-mute", "clear-mute"], &[]);
     let ack_rec = json!({
-        "kind": "acknowledgement", "schema": 999, "address": addr, "launch_id": LAUNCH,
+        "kind": "acknowledgement",
+        "schema": 999,
+        "address": addr,
+        "launch_id": LAUNCH,
         "target": c.json("activity.json")["target"],
         "activity_event_id": "00000000-0000-4000-8000-000000000502",
         "event_id": "00000000-0000-4000-8000-000000000503",

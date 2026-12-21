@@ -111,7 +111,8 @@ fn codex_daemon(home: &Path) -> String {
 fn doctor_names_a_codex_shared_server_whose_hooks_call_attention() {
     let setup = Setup::new();
     let homes = setup._scratch.0.join("codex");
-    let (calling, other) = (homes.join("calling"), homes.join("other"));
+    let calling = homes.join("calling");
+    let other = homes.join("other");
     write_bytes(
         &calling.join("hooks.json"),
         r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"WEZTERM_ATTENTION_HOST_PID=$PPID exec attention hooks event codex Stop"}]}]}}"#,
@@ -161,10 +162,12 @@ fn doctor_reports_a_codex_server_it_cannot_rule_out() {
     );
 }
 
-/// The pid, start and boot of the Claude Code host process.
+/// The pid, start and boot of the Claude Code process [`one_host`] runs.
 const HOST_PID: i32 = 4321;
 const HOST_STARTED_USEC: u32 = 7;
 const BOOT: &str = "0f9a7c3e-51b2-4d6e-8a1b-2c3d4e5f6a7b";
+/// The terminal device numbers of panes 42 (`/dev/ttys888`) and 43
+/// (`/dev/ttys889`) in [`one_host`].
 const PANE_DEVICE: u64 = 0x1000_0378;
 const OTHER_PANE_DEVICE: u64 = 0x1000_0379;
 
@@ -185,6 +188,8 @@ fn host_facts() -> ProcessFacts {
     }
 }
 
+/// A process table where only the host at `HOST_PID` can run, with `facts`
+/// while it does.
 fn one_host(facts: Option<ProcessFacts>) -> StubProcesses {
     StubProcesses::host(
         HOST_PID,
@@ -211,7 +216,7 @@ fn record_host(setup: &Setup, provider: &str, session: &str, pid: i32) {
             "owner_started_usec": HOST_STARTED_USEC.to_string(),
             "owner_boot_session_id": BOOT, "tty_path": "/dev/ttys888",
             "tty_fingerprint": "f".repeat(64), "source_event": "UserPromptSubmit",
-            "written_at_unix_ns": mono(1_000_000_000)
+            "written_at_unix_ns": mono_ns(1_000_000_000)
         }),
     );
     atomic_replace(
@@ -471,6 +476,8 @@ fn doctor_reports_a_codex_session_writing_a_rollout_replaced_at_its_path() {
         .unwrap();
     let holder = Holder(child);
     let pid = i32::try_from(holder.0.id()).expect("pid");
+    // Only `pid` exists in the simulated table; `files_of` picks whose kernel
+    // open-file list it exposes (`None` simulates an unreadable fd table).
     let check = |running: bool, files_of: Option<i32>, expected: &str| {
         let host = StubProcesses::host(
             pid,

@@ -11,7 +11,7 @@ pub(super) const SESSION: &str = "parent";
 const CHILD_TYPES: [(&str, &str); 2] = [("claude", "Explore"), ("codex", "worker")];
 
 pub(super) fn mono(value: u64) -> String {
-    ns20(value)
+    mono_ns(u128::from(value))
 }
 
 pub(super) fn claim_and_start(setup: &Setup, provider: &str, session: &str) -> LifecycleResult {
@@ -218,7 +218,7 @@ impl Case {
         let path = self.set_field("schema", json!(999));
         let before = fs::read(&path).unwrap();
         let outcome =
-            apply_provider_event_with_outcome(&stop, &self.env, &mono(400), &self.ports());
+            apply_provider_event_with_outcome(&stop, &self.env, &mono_ns(400), &self.ports());
         let p = &self.provider;
         assert_eq!(
             outcome.persistence.native_state,
@@ -634,7 +634,7 @@ fn a_removed_child_that_stops_after_its_parent_is_reported() {
 fn a_restart_is_reported_when_the_requests_notify_is_ignored() {
     let c = Case::claude();
     c.lead("PreToolUse", 300);
-    prompt_return(&c.env, &mono(400)).expect("prompt return");
+    prompt_return(&c.env, &mono_ns(400)).expect("prompt return");
     let path = c.invalid_set();
     assert_diag(&c.ask("child-a", 350), "ignored", "record_invalid");
     assert_quarantined(&path, None);
@@ -656,7 +656,7 @@ fn an_invalid_child_set_that_cannot_be_moved_aside_is_left_as_it_was() {
         let asking = apply_provider_event_with_outcome(
             &c.child_ev("PermissionRequest", "child-a", Some("Explore")),
             &c.env,
-            &mono(400),
+            &mono_ns(400),
             &c.ports(),
         );
         (started, asking)

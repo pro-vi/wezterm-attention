@@ -25,10 +25,6 @@ type Arrangement = fn(&Setup);
 type EnvArrangement = fn(&Setup, &mut BTreeMap<String, String>);
 type ClaimedEnv = fn(&Setup) -> BTreeMap<String, String>;
 
-fn ns(value: u64) -> String {
-    format!("{value:020}")
-}
-
 fn env_with(base: &BTreeMap<String, String>, key: &str, value: &str) -> BTreeMap<String, String> {
     let mut env = base.clone();
     env.insert(key.into(), value.into());
@@ -83,9 +79,14 @@ pub(super) fn self_owned_claim(setup: &Setup, launch_id: &str, owner: i32) -> Va
         .expect("manifest")
         .record_schema;
     json!({
-        "kind": "claim", "schema": schema, "address": address, "launch_id": launch_id,
-        "tty_path": setup.tty.path, "tty_fingerprint": setup.tty.fingerprint,
-        "observed_mono_ns": "00000000000000000050", "owner_pid": owner.to_string(),
+        "kind": "claim",
+        "schema": schema,
+        "address": address,
+        "launch_id": launch_id,
+        "tty_path": setup.tty.path,
+        "tty_fingerprint": setup.tty.fingerprint,
+        "observed_mono_ns": "00000000000000000050",
+        "owner_pid": owner.to_string(),
         "owner_started_sec": start.seconds.to_string(),
         "owner_started_usec": start.microseconds.to_string(),
         "owner_boot_session_id": BOOT_SESSION,
@@ -106,8 +107,8 @@ pub(super) fn seeded_agent_claim() -> Setup {
 /// The shell has claimed the pane and both sessions "s" have started.
 pub(super) fn shell_claim_with_sessions() -> Setup {
     let setup = Setup::claimed();
-    setup.apply(&start("codex", "s"), &ns(200));
-    setup.apply(&start("pi", "s"), &ns(210));
+    setup.apply(&start("codex", "s"), &mono_ns(200));
+    setup.apply(&start("pi", "s"), &mono_ns(210));
     setup
 }
 
@@ -147,7 +148,11 @@ pub(super) fn records(setup: &Setup) -> BTreeMap<PathBuf, String> {
 pub(super) fn every_action() -> Vec<ProviderEvent> {
     let tool = json!({"tool_name":"shell","tool_use_id":"call-1"});
     let child_tool = json!({"tool_name":"shell","agent_id":"child-a","agent_type":"worker"});
-    let child_stop = json!({"agent_id":"child-a","agent_type":"worker","stop_hook_active":false});
+    let child_stop = json!({
+        "agent_id": "child-a",
+        "agent_type": "worker",
+        "stop_hook_active": false,
+    });
     let events: Vec<_> = [
         ("codex", "SessionStart", json!({"source":"startup"})),
         ("codex", "PostToolUse", tool),
@@ -193,7 +198,7 @@ pub(super) fn refused(
     env: &BTreeMap<String, String>,
     ev: &ProviderEvent,
 ) -> Diagnostic {
-    let res = apply_provider_event(ev, env, &ns(900), &setup.ports()).expect("refusal result");
+    let res = apply_provider_event(ev, env, &mono_ns(900), &setup.ports()).expect("refusal result");
     assert_eq!(res.disposition, "ignored", "{}: {res:?}", ev.source_event);
     res.diagnostic.expect("a refusal says why")
 }
@@ -361,18 +366,18 @@ impl SelfClaimHarness {
         (next, first)
     }
 
-    fn apply(&self, ev: &ProviderEvent, at: u64) -> LifecycleResult {
-        apply_as(&self.setup, &self.env, ev, &ns(at))
+    fn apply(&self, ev: &ProviderEvent, at: u128) -> LifecycleResult {
+        apply_as(&self.setup, &self.env, ev, &mono_ns(at))
     }
 
     #[track_caller]
-    fn apply_ok(&self, ev: &ProviderEvent, at: u64) {
+    fn apply_ok(&self, ev: &ProviderEvent, at: u128) {
         assert_eq!(self.apply(ev, at).disposition, "applied");
     }
 
-    fn hook_outcome(&self, p: &str, name: &str, s: &str, patch: Value, at: u64) -> HookOutcome {
+    fn hook_outcome(&self, p: &str, name: &str, s: &str, patch: Value, at: u128) -> HookOutcome {
         let ev = event(p, name, s, patch);
-        apply_provider_event_with_outcome(&ev, &self.env, &ns(at), &self.setup.ports())
+        apply_provider_event_with_outcome(&ev, &self.env, &mono_ns(at), &self.setup.ports())
     }
 
     #[track_caller]
@@ -417,8 +422,8 @@ fn plant_outside_pane(setup: &Setup, relative: &Path) -> PathBuf {
 /// An agent that claimed the pane for itself and is thinking in session "s".
 fn thinking_agent(setup: &Setup) -> PathBuf {
     let env = setup.agent_env();
-    apply_as(setup, &env, &start("claude", "s"), &ns(200));
-    apply_as(setup, &env, &prompt_go("s"), &ns(300));
+    apply_as(setup, &env, &start("claude", "s"), &mono_ns(200));
+    apply_as(setup, &env, &prompt_go("s"), &mono_ns(300));
     let launch = launch_of(&stored_claim(setup).expect("agent claim"));
     let binding = binding_dir(setup, "claude", "s", &launch);
     let act: Value = read_json_file(binding.join("activity.json"));
@@ -433,7 +438,7 @@ fn prompt_env(setup: &Setup) -> BTreeMap<String, String> {
 }
 
 fn return_to_prompt(setup: &Setup) -> Option<LifecycleResult> {
-    prompt_return_after_agent_exit(&prompt_env(setup), &ns(400), &setup.ports())
+    prompt_return_after_agent_exit(&prompt_env(setup), &mono_ns(400), &setup.ports())
         .expect("prompt return")
 }
 
@@ -444,11 +449,11 @@ fn an_inherited_launch_id_needs_no_host_assertion_or_process_probe() {
     *setup.processes.boot.lock().unwrap() = None;
     setup.processes.table.lock().unwrap().clear();
     let env = env_with(&setup.env, ENV_SELF, "0");
-    let started = apply_as(&setup, &env, &start("codex", "s"), &ns(200));
+    let started = apply_as(&setup, &env, &start("codex", "s"), &mono_ns(200));
     assert_eq!(started.disposition, "applied");
     let patch = json!({"tool_name":"shell","tool_use_id":"call-1"});
     let tool = event("codex", "PreToolUse", "s", patch);
-    let outcome = apply_provider_event_with_outcome(&tool, &env, &ns(300), &setup.ports());
+    let outcome = apply_provider_event_with_outcome(&tool, &env, &mono_ns(300), &setup.ports());
     assert_eq!(outcome.result.expect("tool applies").disposition, "applied");
     assert!(outcome.admission.is_some(), "rich admission stays with it");
     let dir = setup.binding_dir("codex", "s");
@@ -519,6 +524,8 @@ fn a_session_its_agent_switched_away_from_keeps_no_lifecycle_fact_and_reaches_no
     assert!(delivered(&cur).is_some());
     let before = h.records();
     let c1 = json!({"tool_name":"Bash","tool_use_id":"call-1"});
+    // PreToolUse/Stop fail at the activity check; PostToolUse writes no activity,
+    // so only lifecycle's own binding check guards it.
     for (at, name, patch) in [
         (500, "PreToolUse", c1.clone()),
         (600, "PostToolUse", c1),
@@ -545,9 +552,9 @@ fn switched_off_or_unsupported_self_claim_never_takes_a_weaker_path() {
     assert_eq!(h.records(), before);
     *h.setup.processes.supported.lock().unwrap() = true;
     let env = env_with(&h.env, ENV_SELF, "1");
-    apply_as(&h.setup, &env, &start("codex", "s"), &ns(200));
+    apply_as(&h.setup, &env, &start("codex", "s"), &mono_ns(200));
     let tool = event("codex", "PreToolUse", "s", json!({"tool_name":"shell"}));
-    let res = apply_as(&h.setup, &env, &tool, &ns(300));
+    let res = apply_as(&h.setup, &env, &tool, &mono_ns(300));
     assert_eq!(res.disposition, "applied");
 }
 
@@ -735,6 +742,7 @@ fn a_claim_the_terminal_refused_is_kept_and_published_at_the_next_session_start(
     let launch = launch_of(&claim);
     assert!(h.setup.tty.writes.lock().unwrap().is_empty());
 
+    // Dropped-field diagnostic takes precedence over the pending TTY publication diagnostic.
     let patch = json!({"source":"clear","model":"m".repeat(300)});
     let dropped = event("claude", "SessionStart", "t", patch);
     assert!(dropped.diagnostic.is_some());
@@ -861,6 +869,8 @@ fn an_agent_that_is_not_the_foreground_job_does_not_claim_but_keeps_its_claim_wh
     assert_eq!(h.claim().as_ref(), Some(&claim));
 }
 
+// A launcher such as npm's `codex` leads the foreground process group and runs
+// the native agent inside it.
 #[test]
 fn an_agent_in_the_foreground_job_claims_without_leading_it() {
     let h = SelfClaimHarness::fresh();
@@ -893,7 +903,7 @@ fn sequential_agents_in_one_pane_get_distinct_launch_ids() {
     h.setup.processes.set(AGENT_PID, Gone);
     h.setup.processes.set(HOOK_PID, Gone);
     let second_env = start_agent(&h.setup, 4100, 5100);
-    let res = apply_as(&h.setup, &second_env, &start("codex", "b"), &ns(400));
+    let res = apply_as(&h.setup, &second_env, &start("codex", "b"), &mono_ns(400));
     assert_eq!(res.disposition, "applied");
     let claim = h.claim().expect("second claim");
     assert_ne!(first, launch_of(&claim));
@@ -929,6 +939,7 @@ fn a_running_or_unreadable_owner_keeps_the_pane() {
     check("unreadable", ProbeUnavailable, |s| {
         s.processes.set(AGENT_PID, ProcUnknown)
     });
+    // An unreadable boot id proves neither the prior owner gone nor the new agent's identity.
     let (h, claim) = SelfClaimHarness::successor();
     h.setup.processes.set(AGENT_PID, Gone);
     *h.setup.processes.boot.lock().unwrap() = None;
@@ -956,6 +967,7 @@ fn any_session_start_takes_the_pane_from_an_exited_agent_and_no_other_event_does
 #[test]
 fn two_racing_first_hooks_of_one_agent_end_with_one_claim_both_resolve_to() {
     let h = SelfClaimHarness::fresh();
+    // Barrier aligns both threads after proving the agent and before taking the claim lock.
     let gate = Arc::new(std::sync::Barrier::new(2));
     *h.setup.panes.on_list.lock().unwrap() = Some(Arc::new(move || {
         gate.wait();
@@ -997,6 +1009,7 @@ fn run_registered(setup: &Setup, shell: &[&str], command: &str) -> String {
         .to_owned()
 }
 
+// Self-claim is macOS-only; reaching terminal/mux errors proves $PPID matched.
 #[cfg(target_os = "macos")]
 #[test]
 fn the_registered_hook_command_hands_the_agent_s_own_pid_to_the_writer() {
@@ -1020,6 +1033,7 @@ fn the_registered_hook_command_hands_the_agent_s_own_pid_to_the_writer() {
         let code = run_registered(&setup, shell, &registered);
         assert!(past_parent.contains(&code.as_str()), "{shell:?}: {code}");
     }
+    // A lingering shell, relay subshell, or missing assignment fails parent verification.
     for command in [
         format!("{ENV_HOST}=$PPID {invoke}; true"),
         format!("export {ENV_HOST}=$PPID; /bin/sh -c 'exec {invoke}'; true"),
@@ -1036,7 +1050,7 @@ fn a_claim_removes_a_stale_absence_probe_only_inside_the_state_root() {
     let claims: [(&str, Arrangement); 2] = [
         ("shell claim", |s| s.claim()),
         ("agent claim", |s| {
-            apply_as(s, &s.agent_env(), &start("claude", "s"), &ns(200));
+            apply_as(s, &s.agent_env(), &start("claude", "s"), &mono_ns(200));
         }),
     ];
     for (label, claim) in claims {
@@ -1060,6 +1074,8 @@ fn a_claim_removes_a_stale_absence_probe_only_inside_the_state_root() {
     }
 }
 
+// Reasserting an existing claim proves the pane is live, so any prior absence
+// probe must not remain to pair with a later sweep.
 #[test]
 fn a_claim_kept_as_it_stands_still_removes_a_stale_absence_probe() {
     fn check(label: &str, setup: &Setup, reassert: impl FnOnce(&Setup, &Value)) {
@@ -1078,7 +1094,7 @@ fn a_claim_kept_as_it_stands_still_removes_a_stale_absence_probe() {
     let h = SelfClaimHarness::fresh();
     h.apply(&start("claude", "s"), 200);
     check("agent", &h.setup, |s, _| {
-        let res = apply_as(s, &s.agent_env(), &start("claude", "s"), &ns(300));
+        let res = apply_as(s, &s.agent_env(), &start("claude", "s"), &mono_ns(300));
         assert_ne!(res.disposition, "ignored");
     });
 }
@@ -1100,17 +1116,17 @@ fn a_pi_clear_removes_its_review_only_inside_the_state_root() {
         let setup = Setup::new();
         let env = env_for(&setup);
         let review = setup.pane_dir().join(&review_path);
-        apply_as(&setup, &env, &start("pi", "s"), &ns(200));
-        apply_as(&setup, &env, &marked, &ns(300));
+        apply_as(&setup, &env, &start("pi", "s"), &mono_ns(200));
+        apply_as(&setup, &env, &marked, &mono_ns(300));
         assert!(review.exists(), "{label}");
-        apply_as(&setup, &env, &clear, &ns(400));
+        apply_as(&setup, &env, &clear, &mono_ns(400));
         assert!(!review.exists(), "{label}");
 
         let setup = Setup::new();
         let kept = plant_outside_pane(&setup, &review_path);
         let env = env_for(&setup);
-        apply_as(&setup, &env, &start("pi", "s"), &ns(200));
-        let cleared = apply_as(&setup, &env, &clear, &ns(300));
+        apply_as(&setup, &env, &start("pi", "s"), &mono_ns(200));
+        let cleared = apply_as(&setup, &env, &clear, &mono_ns(300));
         assert_ne!(cleared.disposition, "ignored", "{label}");
         assert_eq!(
             fs::read_to_string(kept).ok().as_deref(),
@@ -1130,7 +1146,7 @@ fn the_prompt_clears_the_activity_of_an_agent_proven_gone() {
         let result = return_to_prompt(&setup).expect("prompt return ran");
         assert_eq!(result.disposition, "applied", "{label}: {result:?}");
         let clear: Value = read_json_file(binding.join("activity-clear.json"));
-        assert_eq!(clear["observed_mono_ns"], ns(400));
+        assert_eq!(clear["observed_mono_ns"], mono_ns(400));
         assert_eq!(stored_claim(&setup), claim, "{label}");
     }
 }
@@ -1155,9 +1171,10 @@ fn the_prompt_leaves_activity_whose_agent_is_not_proven_gone() {
         *s.processes.boot.lock().unwrap() = None;
     });
 
+    // A shell claim clears via its inherited launch id, never via the no-launch-id path.
     let setup = Setup::claimed();
-    setup.apply(&start("claude", "s"), &ns(200));
-    setup.apply(&prompt_go("s"), &ns(300));
+    setup.apply(&start("claude", "s"), &mono_ns(200));
+    setup.apply(&prompt_go("s"), &mono_ns(300));
     setup.processes.set(AGENT_PID, Gone);
     let before = records(&setup);
     assert!(return_to_prompt(&setup).is_none());
@@ -1168,6 +1185,7 @@ fn the_prompt_leaves_activity_whose_agent_is_not_proven_gone() {
     assert!(records(&setup).is_empty());
 }
 
+// Successor replaces claim.json after the old claim was read and before locks are acquired.
 #[test]
 fn a_claim_replaced_before_the_prompt_return_writes_keeps_its_activity() {
     let setup = Setup::new();
@@ -1189,13 +1207,15 @@ fn a_claim_replaced_before_the_prompt_return_writes_keeps_its_activity() {
     assert_eq!(stored_claim(&setup), Some(successor));
 }
 
+// Agent claim is stamped newer (500) than the shell's clock (100), so shell claims
+// keep it; no caller may inherit an agent-owned launch id.
 #[test]
 fn a_launch_id_an_agent_s_own_claim_made_is_never_inherited() {
     let setup = Setup::new();
     let binding = thinking_agent(&setup);
     let mut claim = stored_claim(&setup).expect("agent claim");
     let agent_launch = launch_of(&claim);
-    claim["observed_mono_ns"] = json!(ns(500));
+    claim["observed_mono_ns"] = json!(mono_ns(500));
     install(&setup, &claim);
     let before = records(&setup);
     let with_launch = env_with(&prompt_env(&setup), ENV_LAUNCH, &agent_launch);
@@ -1206,16 +1226,17 @@ fn a_launch_id_an_agent_s_own_claim_made_is_never_inherited() {
     assert_eq!(records(&setup), before);
 
     check_all_refused(&setup, &with_launch, ClaimStale, "");
-    let ret = prompt_return(&with_launch, &ns(600)).expect("prompt return");
+    let ret = prompt_return(&with_launch, &mono_ns(600)).expect("prompt return");
     assert_eq!(ret.disposition, "ignored");
     for (label, write) in MARK_WRITERS {
-        let err = write(&with_launch, &ns(600)).expect_err(label);
+        let err = write(&with_launch, &mono_ns(600)).expect_err(label);
         assert_eq!(err.diagnostic.code, ClaimStale, "{label}");
     }
     assert!(!binding.join("activity-clear.json").exists());
     assert_eq!(records(&setup), before);
 }
 
+// Seeded agent claim carries a synthetic boot session, so the real process reader proves it gone.
 #[cfg(target_os = "macos")]
 #[test]
 fn hooks_publish_clears_the_activity_of_an_exited_agent_that_claimed_the_pane() {

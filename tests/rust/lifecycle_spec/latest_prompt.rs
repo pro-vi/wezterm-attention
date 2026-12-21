@@ -103,7 +103,7 @@ fn the_latest_prompt_outlives_its_eviction_from_the_general_pool() {
     assert!(view["retention_floors"]["lead_general"].is_string());
     assert_fields(
         &view["latest_prompt"],
-        json!({"observation_id": prompt[0], "observed_mono_ns": ns20(300)}),
+        json!({"observation_id": prompt[0], "observed_mono_ns": mono_ns(300)}),
     );
     let record = c.record();
     assert_eq!(record["latest"], view["latest_prompt"]);
@@ -117,8 +117,8 @@ fn a_prompt_delivered_late_leaves_the_newer_latest_prompt() {
     c.prompt(400);
     let view = c.lifecycle();
     assert_eq!(prompt_ids(&view).len(), 2);
-    assert_eq!(c.record()["latest"]["observed_mono_ns"], ns20(500));
-    assert_eq!(view["latest_prompt"]["observed_mono_ns"], ns20(500));
+    assert_eq!(c.record()["latest"]["observed_mono_ns"], mono_ns(500));
+    assert_eq!(view["latest_prompt"]["observed_mono_ns"], mono_ns(500));
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn an_invalid_prompt_record_is_moved_aside_and_started_again() {
         d.message,
         "an invalid prompt record was moved aside and started again"
     );
-    assert_eq!(c.record()["latest"]["observed_mono_ns"], ns20(300));
+    assert_eq!(c.record()["latest"]["observed_mono_ns"], mono_ns(300));
     assert_quarantined(&path, None);
 }
 
@@ -149,7 +149,10 @@ fn a_prompt_record_that_cannot_be_read_is_reported_and_the_prompt_still_recorded
     assert_eq!(prompt_ids(&view).len(), 1);
     assert_fields(
         &view,
-        json!({"availability": "available", "latest_prompt": {"observed_mono_ns": ns20(300)}}),
+        json!({
+            "availability": "available",
+            "latest_prompt": {"observed_mono_ns": mono_ns(300)},
+        }),
     );
 }
 
@@ -169,7 +172,10 @@ fn inspect_reports_an_unusable_prompt_record_and_keeps_the_pooled_prompt() {
         let view = c.lifecycle();
         assert_fields(
             &view,
-            json!({"availability": "available", "latest_prompt": {"observed_mono_ns": ns20(300)}}),
+            json!({
+                "availability": "available",
+                "latest_prompt": {"observed_mono_ns": mono_ns(300)},
+            }),
         );
         let codes: Vec<_> = view["diagnostics"]
             .as_array()
@@ -195,7 +201,12 @@ fn a_codex_answer_names_its_question_whatever_turn_it_arrives_in() {
     assert_eq!(c.answers("call_question_b"), json!([]));
     assert_eq!(
         c.record()["answers"],
-        json!([{"tool_call_id": "call_question_a", "question_index": 0, "observation_id": answer, "observed_mono_ns": ns20(400)}])
+        json!([{
+            "tool_call_id": "call_question_a",
+            "question_index": 0,
+            "observation_id": answer,
+            "observed_mono_ns": mono_ns(400),
+        }])
     );
 }
 
@@ -213,7 +224,7 @@ fn a_prompt_typed_while_the_turn_runs_is_the_latest_prompt() {
         std::slice::from_ref(&opening),
         "the pool keeps one prompt per turn"
     );
-    assert_eq!(view["latest_prompt"]["observed_mono_ns"], ns20(400));
+    assert_eq!(view["latest_prompt"]["observed_mono_ns"], mono_ns(400));
     assert_ne!(view["latest_prompt"]["observation_id"], json!(opening));
 }
 
@@ -279,9 +290,13 @@ fn text_that_is_not_a_codex_answer_answers_nothing() {
     let bad = [
         format!("{wrapped}\nand one more thing"),
         format!("one more thing\n{wrapped}"),
+        // IDE context missing the `## My request for Codex:` separator.
         format!("# Context from my IDE setup:\n{wrapped}"),
+        // Non-array wrapper body.
         non_array.to_owned(),
+        // Control character is not a safe label.
         reply("call_question\u{7}", 0, "yes"),
+        // Bare call id carries no question index.
         bare,
     ];
     for (i, prompt) in bad.iter().enumerate() {
@@ -303,7 +318,13 @@ fn one_prompt_names_at_most_a_pool_of_questions_and_only_labels() {
         .limits
         .lifecycle_pool_max_count;
     let qid = |v: Value| json!({"questionItemId": v.to_string()});
-    let item = |call: &str, i: usize| json!({"answer": "a", "question": "q", "questionItemId": json!(["request_user_input_async", call, i]).to_string()});
+    let item = |call: &str, i: usize| {
+        json!({
+            "answer": "a",
+            "question": "q",
+            "questionItemId": json!(["request_user_input_async", call, i]).to_string(),
+        })
+    };
     let parse = |items: Value| {
         event(
             "codex",
@@ -361,7 +382,7 @@ fn the_record_keeps_the_newest_answers() {
     for i in 0..=limit {
         let mut p = template.clone();
         p.observation_id = Uuid::new_v4().to_string();
-        p.observed_mono_ns = ns20(1000 + i as u64);
+        p.observed_mono_ns = mono_ns(1000 + i as u128);
         let r = PromptReference::of(&p);
         let answered = ans(format!("call_{i}"));
         assert!(record.record_prompt(&r) && record.record_answers(&r, &answered, limit));
@@ -372,13 +393,13 @@ fn the_record_keeps_the_newest_answers() {
     assert_eq!(record.answers[0].tool_call_id, "call_1");
     // An answer older than every kept one leaves the full record as it was.
     let mut late = template;
-    late.observed_mono_ns = ns20(999);
+    late.observed_mono_ns = mono_ns(999);
     let kept = record.answers.clone();
     assert!(!record.record_answers(&PromptReference::of(&late), &ans("call_late".into()), limit));
     assert_eq!(record.answers, kept);
     assert_eq!(
         record.latest.as_ref().unwrap().observed_mono_ns,
-        ns20(1000 + limit as u64)
+        mono_ns(1000 + limit as u128)
     );
     assert_eq!(
         wezterm_attention::protocol::parse_record_value(&json!(record), protocol),

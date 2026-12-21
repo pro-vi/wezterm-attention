@@ -548,6 +548,7 @@ fn a_binding_under_a_refusing_socket_is_no_rival_in_inspect() {
         .to_string_lossy()
         .into_owned();
     setup.stop_listening();
+    // Simulate `wezterm cli list` failing on the refusing socket while still listing pane 42 on the live one.
     let panes = StubPanes::new(|_, socket_path| {
         if socket_path == refusing {
             Err(AttentionError::new(
@@ -673,6 +674,8 @@ fn change_socket(setup: &Setup, socket_path: &str, rebind: bool) {
 }
 
 /// A pane lister whose socket changes before its `on_call`-th listing answers.
+/// Lists what the setup's panes list when `answers` (a replacement reusing pane
+/// ids), or fails when not (a socket change cutting `wezterm cli list` off).
 fn replacing_panes(setup: &Setup, rebind: bool, answers: bool, on_call: usize) -> StubPanes<'_> {
     StubPanes::new(move |call, socket_path| {
         if call + 1 == on_call {

@@ -32,17 +32,17 @@ const NEXT_TURN: &str = "turn-2";
 const OVERLOADED: &str = "server_overloaded";
 const MESSAGE: &str = "Selected model is at capacity. Please try a different model.";
 
-fn ns(value: u64) -> String {
-    format!("{value:020}")
-}
-
 fn rollout_path(setup: &Setup) -> PathBuf {
     let name = format!("rollout-2026-10-12T00-00-00-{SESSION}.jsonl");
     setup._scratch.0.join(name)
 }
 
 fn line(kind: &str, payload: Value) -> String {
-    let row = json!({"timestamp":"2026-10-12T00:00:00.000Z","type":kind,"payload":payload});
+    let row = json!({
+        "timestamp": "2026-10-12T00:00:00.000Z",
+        "type": kind,
+        "payload": payload,
+    });
     format!("{row}\n")
 }
 
@@ -51,24 +51,44 @@ fn ev(payload: Value) -> String {
 }
 
 fn header(session: &str) -> String {
-    let meta = json!({"id":session,"cli_version":"0.162.0","cwd":"/tmp/project"});
+    let meta = json!({
+        "id": session,
+        "cli_version": "0.162.0",
+        "cwd": "/tmp/project",
+    });
     line("session_meta", meta)
 }
 
 fn started(turn: &str) -> String {
-    ev(json!({"type":"task_started","turn_id":turn,"root_turn_id":turn}))
+    ev(json!({"type": "task_started", "turn_id": turn, "root_turn_id": turn}))
 }
 
 /// The start of `turn` with trigger, parent, and root as Codex 0.163.0 attributes it.
 fn started_by(turn: &str, trigger: &str, parent: Option<&str>, root: &str) -> String {
-    let attr = json!({"turn_id":turn,"turn_trigger":trigger,"parent_turn_id":parent,
-        "initiating_agent_path":null,"root_turn_id":root});
-    ev(json!({"type":"task_started","turn_id":turn,"root_turn_id":root,"turn_attribution":attr}))
+    let attr = json!({
+        "turn_id": turn,
+        "turn_trigger": trigger,
+        "parent_turn_id": parent,
+        "initiating_agent_path": null,
+        "root_turn_id": root,
+    });
+    ev(json!({
+        "type": "task_started",
+        "turn_id": turn,
+        "root_turn_id": root,
+        "turn_attribution": attr,
+    }))
 }
 
 fn failed_in(turn: &str, root: &str, info: Value) -> String {
-    let err = json!({"message":MESSAGE,"codex_error_info":info});
-    let body = json!({"type":"task_complete","turn_id":turn,"root_turn_id":root,"last_agent_message":null,"error":err});
+    let err = json!({"message": MESSAGE, "codex_error_info": info});
+    let body = json!({
+        "type": "task_complete",
+        "turn_id": turn,
+        "root_turn_id": root,
+        "last_agent_message": null,
+        "error": err,
+    });
     ev(body)
 }
 
@@ -81,7 +101,12 @@ fn overloaded(turn: &str) -> String {
 }
 
 fn finished_in(turn: &str, root: &str) -> String {
-    let body = json!({"type":"task_complete","turn_id":turn,"root_turn_id":root,"last_agent_message":"done"});
+    let body = json!({
+        "type": "task_complete",
+        "turn_id": turn,
+        "root_turn_id": root,
+        "last_agent_message": "done",
+    });
     ev(body)
 }
 
@@ -108,14 +133,21 @@ fn prompt_fields(setup: &Setup, turn: &str, text: &str) -> Value {
     json!({"prompt":text,"turn_id":turn,"transcript_path":rollout_path(setup)})
 }
 
-fn prompt(setup: &Setup, turn: &str, at: u64) -> LifecycleResult {
+fn prompt(setup: &Setup, turn: &str, at: u128) -> LifecycleResult {
     let rollout = rollout_path(setup);
     if !rollout.exists() {
         append(&rollout, &[header(SESSION)]);
     }
     append(&rollout, &[started(turn)]);
     let fields = prompt_fields(setup, turn, "go");
-    apply_hook(setup, "codex", SESSION, "UserPromptSubmit", fields, &ns(at))
+    apply_hook(
+        setup,
+        "codex",
+        SESSION,
+        "UserPromptSubmit",
+        fields,
+        &mono_ns(at),
+    )
 }
 
 fn codex_turn(request: &mut FollowRequest) -> &mut CodexTurn {
@@ -165,26 +197,30 @@ impl ErroredTurnHarness {
         self.append(&[overloaded(turn)]);
     }
 
-    fn hook(&self, name: &str, payload: Value, at: u64) -> LifecycleResult {
-        apply_hook(&self.setup, "codex", SESSION, name, payload, &ns(at))
+    fn hook(&self, name: &str, payload: Value, at: u128) -> LifecycleResult {
+        apply_hook(&self.setup, "codex", SESSION, name, payload, &mono_ns(at))
     }
 
-    fn prompt(&self, turn: &str, at: u64) -> LifecycleResult {
+    fn prompt(&self, turn: &str, at: u128) -> LifecycleResult {
         prompt(&self.setup, turn, at)
     }
 
-    fn submit(&self, turn: &str, text: &str, at: u64) {
+    fn submit(&self, turn: &str, text: &str, at: u128) {
         let fields = prompt_fields(&self.setup, turn, text);
         self.hook("UserPromptSubmit", fields, at);
     }
 
-    fn child_permission(&self, at: u64) {
-        let fields = json!({"tool_name":"shell","agent_id":"child-a","agent_type":"worker"});
+    fn child_permission(&self, at: u128) {
+        let fields = json!({"tool_name": "shell", "agent_id": "child-a", "agent_type": "worker"});
         self.hook("PermissionRequest", fields, at);
     }
 
-    fn stop(&self, at: u64) {
-        self.hook("Stop", json!({"stop_hook_active":false,"turn_id":TURN}), at);
+    fn stop(&self, at: u128) {
+        self.hook(
+            "Stop",
+            json!({"stop_hook_active": false, "turn_id": TURN}),
+            at,
+        );
     }
 
     fn follow(&self) -> Followed {
@@ -239,13 +275,13 @@ impl ErroredTurnHarness {
     }
 
     #[track_caller]
-    fn expect_applied(&self, turn: &str, end_at: Option<u64>, label: Option<&str>) -> Value {
+    fn expect_applied(&self, turn: &str, end_at: Option<u128>, label: Option<&str>) -> Value {
         assert_eq!(recorded(&self.follow()), "applied");
         let end = self.only_outcome();
         assert_eq!(end["correlation"]["turn_id"], turn);
         assert_eq!(end["turn_end"]["status"], "recorded");
         if let Some(t) = end_at {
-            assert_eq!(end["observed_mono_ns"], ns(t));
+            assert_eq!(end["observed_mono_ns"], mono_ns(t));
         }
         let act = self.activity();
         assert_eq!(act["type"], "notify");
@@ -256,13 +292,13 @@ impl ErroredTurnHarness {
     }
 
     #[track_caller]
-    fn expect_superseded(&self, turn: &str, at: Option<u64>) {
+    fn expect_superseded(&self, turn: &str, at: Option<u128>) {
         assert_eq!(recorded(&self.follow()), "ignored");
         let end = self.only_outcome();
         assert_eq!(end["correlation"]["turn_id"], turn);
         assert_eq!(end["turn_end"]["status"], "superseded");
         if let Some(t) = at {
-            assert_eq!(end["observed_mono_ns"], ns(t));
+            assert_eq!(end["observed_mono_ns"], mono_ns(t));
         }
     }
 
@@ -278,6 +314,7 @@ impl ErroredTurnHarness {
 fn errored_task_complete_records_codex_attempt_outcome_turn_end() {
     let h = ErroredTurnHarness::prompted();
     h.append(&[filler(), overloaded(TURN), filler()]);
+    // Ordered just after the turn's prompt (300), not at the follower's later clock reading.
     let end = h.expect_applied(TURN, Some(301), Some(OVERLOADED));
     assert_eq!(end["source_event"], "task_complete");
     assert!(end.get("source_version").is_none(), "{end}");
@@ -288,7 +325,7 @@ fn errored_task_complete_records_codex_attempt_outcome_turn_end() {
     assert_eq!(end["turn_end"]["held"], false);
     let act = h.activity();
     assert_eq!(act["source"], "codex");
-    assert_eq!(act["observed_mono_ns"], ns(301));
+    assert_eq!(act["observed_mono_ns"], mono_ns(301));
 }
 
 #[test]
@@ -296,26 +333,28 @@ fn the_end_keeps_its_turn_s_order_when_a_later_record_holds_the_slot() {
     let h = ErroredTurnHarness::prompted();
     h.fail(TURN);
     h.child_permission(860);
+    // Turn end keeps turn order (301) while notify advances past the child permission (860).
     h.expect_applied(TURN, Some(301), Some(OVERLOADED));
-    assert_eq!(h.activity()["observed_mono_ns"], ns(861));
+    assert_eq!(h.activity()["observed_mono_ns"], mono_ns(861));
 }
 
 #[test]
 fn the_end_follows_a_prompt_typed_while_the_turn_ran() {
     let h = ErroredTurnHarness::prompted();
+    // As of Codex 0.162.0 a mid-turn prompt shares the turn id and updates only prompts.json.
     h.submit(TURN, "also", 600);
     h.fail(TURN);
     h.expect_applied(TURN, Some(601), None);
-    assert_eq!(h.activity()["observed_mono_ns"], ns(601));
+    assert_eq!(h.activity()["observed_mono_ns"], mono_ns(601));
 }
 
 #[test]
 fn the_notify_takes_the_slot_after_a_later_clear() {
     let h = ErroredTurnHarness::prompted();
-    apply_mark_clear(&h.setup.env, "codex", &ns(700)).expect("clear");
+    apply_mark_clear(&h.setup.env, "codex", &mono_ns(700)).expect("clear");
     h.fail(TURN);
     h.expect_applied(TURN, None, None);
-    assert_eq!(h.activity()["observed_mono_ns"], ns(701));
+    assert_eq!(h.activity()["observed_mono_ns"], mono_ns(701));
 }
 
 #[test]
@@ -332,6 +371,8 @@ fn error_message_text_never_persisted() {
     }
 }
 
+// Codex 0.162.0 names errors as a string or single-key object; unsafe or
+// multi-key codes are dropped while keeping the turn end.
 #[test]
 fn the_error_code_is_codex_s_name_when_it_is_a_safe_label() {
     let cases = [
@@ -354,6 +395,8 @@ fn the_error_code_is_codex_s_name_when_it_is_a_safe_label() {
 
 #[test]
 fn an_end_without_an_error_records_nothing_and_the_follower_goes_on() {
+    // As of Codex 0.163.0 a goal continuation runs no prompt hook and may fail
+    // before any tool hook, so the follower carries forward into it at 301.
     let goal = || started_by(NEXT_TURN, "goal", Some(TURN), TURN);
     let check = |name: &str, mut lines: Vec<String>| {
         let h = ErroredTurnHarness::prompted();
@@ -366,6 +409,8 @@ fn an_end_without_an_error_records_nothing_and_the_follower_goes_on() {
     check("successful task_complete", vec![finished(TURN), goal()]);
     check("turn_aborted", vec![aborted, goal()]);
     check("another turn started", vec![started(NEXT_TURN)]);
+    // As of Codex 0.163.0 `/review` writes its child session's turn start into
+    // the lead rollout while the lead runs; a goal turn follows only after its parent ends.
     check(
         "child error then lead end",
         vec![
@@ -390,6 +435,7 @@ fn a_carried_turn_s_failure_after_a_later_turn_s_prompt_is_superseded() {
 fn a_goal_turn_after_a_stop_and_a_turn_without_hooks_is_recorded() {
     let h = ErroredTurnHarness::prompted();
     h.stop(500);
+    // Two hookless goal turns follow Stop (500); the second fails and orders at 501.
     h.append(&[
         finished(TURN),
         started(NEXT_TURN),
@@ -400,6 +446,8 @@ fn a_goal_turn_after_a_stop_and_a_turn_without_hooks_is_recorded() {
     h.expect_applied("turn-3", Some(501), None);
 }
 
+// As of Codex 0.163.0 `create_goal` chains each goal turn after the previous
+// one ended, naming it as parent and the creating turn as root.
 #[test]
 fn the_turns_of_a_goal_the_model_created_are_followed() {
     let h = ErroredTurnHarness::prompted();
@@ -413,6 +461,8 @@ fn the_turns_of_a_goal_the_model_created_are_followed() {
     h.expect_applied("turn-3", None, None);
 }
 
+// As of Codex 0.163.0 `/review` writes its child session's turn start into the
+// lead rollout with the lead turn as parent while the lead still runs.
 #[test]
 fn a_turn_started_inside_the_followed_one_leaves_it_followed() {
     let h = ErroredTurnHarness::prompted();
@@ -424,6 +474,8 @@ fn a_turn_started_inside_the_followed_one_leaves_it_followed() {
     assert_eq!(h.lock_owner(), TURN);
 }
 
+// As of Codex 0.163.0 a non-usage-limit error blocks a goal and `/goal resume`
+// runs no hook, so the resumed turn can fail before any tool hook (ordered at 302).
 #[test]
 fn a_follower_goes_on_after_it_records_a_failure() {
     let h = ErroredTurnHarness::prompted();
@@ -438,13 +490,15 @@ fn a_follower_goes_on_after_it_records_a_failure() {
     assert_eq!(h.outcomes().len(), 2);
     let end = h.outcome_for(NEXT_TURN);
     assert_eq!(end["turn_end"]["status"], "recorded");
-    assert_eq!(end["observed_mono_ns"], ns(302));
+    assert_eq!(end["observed_mono_ns"], mono_ns(302));
     let act = h.activity();
     assert_eq!(act["type"], "notify");
     assert_eq!(act["label"], "other");
     assert_eq!(h.lock_owner(), NEXT_TURN);
 }
 
+// A leaving follower holds the lock while Codex sends the next queued prompt;
+// once it records the old end and exits, the new follower takes the lock.
 #[test]
 fn a_prompt_starts_a_follower_while_a_leaving_one_holds_the_lock() {
     let h = ErroredTurnHarness::prompted();
@@ -459,6 +513,7 @@ fn a_prompt_starts_a_follower_while_a_leaving_one_holds_the_lock() {
     assert_eq!(h.activity()["type"], "notify");
 }
 
+// As of Codex 0.163.0 a goal continuation runs no prompt hook; its tool hook starts the follower.
 #[test]
 fn a_tool_hook_starts_the_follower_of_a_turn_that_ran_no_prompt_hook() {
     let setup = Setup::new();
@@ -468,8 +523,13 @@ fn a_tool_hook_starts_the_follower_of_a_turn_that_ran_no_prompt_hook() {
     );
     let rollout = rollout_path(&setup);
     append(&rollout, &[header(SESSION), started(TURN)]);
-    let tool = json!({"tool_name":"shell","tool_use_id":"call-1","turn_id":TURN,"transcript_path":rollout});
-    apply_hook(&setup, "codex", SESSION, "PreToolUse", tool, &ns(300));
+    let tool = json!({
+        "tool_name": "shell",
+        "tool_use_id": "call-1",
+        "turn_id": TURN,
+        "transcript_path": rollout,
+    });
+    apply_hook(&setup, "codex", SESSION, "PreToolUse", tool, &mono_ns(300));
     let mut request = last_request(&setup);
     assert_eq!(codex_turn(&mut request).turn_id, TURN);
     let h = ErroredTurnHarness {
@@ -487,15 +547,26 @@ fn a_tool_hook_starts_the_follower_of_a_turn_that_ran_no_prompt_hook() {
 fn a_hook_starts_no_follower_while_one_holds_the_lock_nor_for_a_child() {
     let h = ErroredTurnHarness::prompted();
     let tool = |call: &str, at| {
-        let p = json!({"tool_name":"shell","tool_use_id":call,"turn_id":TURN,"transcript_path":h.rollout});
+        let p = json!({
+            "tool_name": "shell",
+            "tool_use_id": call,
+            "turn_id": TURN,
+            "transcript_path": h.rollout,
+        });
         h.hook("PreToolUse", p, at);
     };
     let held = h.hold_lock(TURN);
     tool("call-1", 400);
     assert_eq!(h.started_followers(), 1);
     drop(held);
-    let child = json!({"tool_name":"shell","tool_use_id":"call-2","turn_id":"child-turn",
-        "agent_id":"child-a","agent_type":"worker","transcript_path":h.rollout});
+    let child = json!({
+        "tool_name": "shell",
+        "tool_use_id": "call-2",
+        "turn_id": "child-turn",
+        "agent_id": "child-a",
+        "agent_type": "worker",
+        "transcript_path": h.rollout,
+    });
     h.hook("PreToolUse", child, 500);
     assert_eq!(h.started_followers(), 1);
     tool("call-3", 600);
@@ -528,14 +599,20 @@ fn an_end_orders_before_a_prompt_that_began_after_it() {
 fn a_prompt_whose_thinking_loses_the_slot_is_still_followed() {
     let h = ErroredTurnHarness::prompted();
     h.fail(TURN);
+    // Child permission at 860 pushes the first turn's notify to 861; the next
+    // prompt stamped at 850 loses the activity slot yet still spawns a follower.
     h.child_permission(860);
     assert_eq!(recorded(&h.follow()), "applied");
     h.append(&[started(NEXT_TURN)]);
     let fields = prompt_fields(&h.setup, NEXT_TURN, "go");
     let ev = event("codex", "UserPromptSubmit", SESSION, fields);
-    assert_eq!(apply_named(&h.setup, &ev, &ns(850)).disposition, "ignored");
+    assert_eq!(
+        apply_named(&h.setup, &ev, &mono_ns(850)).disposition,
+        "ignored"
+    );
     let next = h.next_request(NEXT_TURN);
     h.fail(NEXT_TURN);
+    // Identical notify already stands, so activity publication is skipped.
     assert_eq!(h.follow_req(&next), "skipped");
     assert_eq!(h.outcome_for(NEXT_TURN)["turn_end"]["status"], "recorded");
     assert_eq!(h.activity()["type"], "notify");
@@ -577,6 +654,8 @@ fn a_turn_its_own_hook_ended_is_not_recorded_again() {
     assert!(h.outcomes().is_empty());
 }
 
+// As of Codex 0.162.0 a blocking Stop continues the same turn, and a mid-turn
+// prompt shares its turn id (kept only in prompts.json).
 #[test]
 fn a_prompt_typed_into_a_turn_after_its_stop_lets_its_failure_be_recorded() {
     let h = ErroredTurnHarness::prompted();
@@ -586,6 +665,8 @@ fn a_prompt_typed_into_a_turn_after_its_stop_lets_its_failure_be_recorded() {
     h.expect_applied(TURN, Some(601), None);
 }
 
+// As of Codex 0.163.0 post-turn compaction hitting a usage limit writes an
+// errored `task_complete` after an unblocked Stop; a newer turn's mid-turn prompt must not reopen TURN.
 #[test]
 fn a_later_turn_s_prompt_after_a_stop_does_not_reopen_the_turn() {
     let h = ErroredTurnHarness::prompted();
@@ -597,6 +678,7 @@ fn a_later_turn_s_prompt_after_a_stop_does_not_reopen_the_turn() {
     assert!(h.outcomes().is_empty());
 }
 
+// As of Codex 0.162.0 a blocking Stop hook lets Codex continue the same turn.
 #[test]
 fn a_turn_that_went_on_after_its_stop_and_failed_is_recorded() {
     let h = ErroredTurnHarness::prompted();
@@ -630,7 +712,7 @@ fn the_follower_writes_nothing_once_its_host_or_binding_is_gone() {
     check("binding ended", false, |s| end_binding(s, "codex", SESSION));
     check("session replaced", false, |s| {
         let r = event("codex", "SessionStart", "other", json!({"source":"resume"}));
-        assert_eq!(apply_named(s, &r, &ns(500)).disposition, "replaced");
+        assert_eq!(apply_named(s, &r, &mono_ns(500)).disposition, "replaced");
     });
     check("launch replaced", false, replace_launch);
 }
@@ -645,6 +727,7 @@ fn one_follower_follows_a_turn_and_the_next_turn_waits_for_it() {
     codex_turn(&mut next).turn_id = NEXT_TURN.to_owned();
     codex_turn(&mut next).offset = fs::metadata(&h.rollout).unwrap().len();
     h.append(&[started(NEXT_TURN), failed(NEXT_TURN, json!("other"))]);
+    // Wait window (100 ms polls) outlasts the 300 ms lock hold before acquiring.
     let releaser = thread::spawn(move || {
         thread::sleep(Duration::from_millis(300));
         drop(held);
@@ -715,6 +798,7 @@ fn a_rollout_that_is_not_the_session_s_is_refused() {
     thread::spawn(move || sent.send(Rollout::open(&reader, SESSION, 0).err()));
     let refused = received.recv_timeout(Duration::from_secs(5));
     if refused.is_err() {
+        // Unblock the reader thread before failing the assertion.
         let _ = fs::OpenOptions::new().write(true).open(&fifo);
     }
     assert_eq!(refused.ok().flatten(), Some(NotRegularFile));
@@ -785,6 +869,7 @@ fn a_line_is_read_only_once_complete_and_an_overlong_one_is_skipped() {
     assert_eq!(rollout.next_signal(TURN), Ok(Some(expected)));
 }
 
+// `task_complete` is undeclared in `native_hooks`, so only the turn follower can record it.
 #[test]
 fn hook_channel_refuses_task_complete_source_event() {
     let patch = json!({"turn_id":TURN,"error":{"codex_error_info":"other"}});
@@ -817,7 +902,7 @@ fn a_prompt_with_nothing_to_follow_asks_for_no_follower() {
         start_session(&setup, "codex", SESSION);
         append(&rollout_path(&setup), &[header(SESSION)]);
         let (env, ev) = arrange(&setup);
-        let disp = apply_as(&setup, &env, &ev, &ns(300)).disposition;
+        let disp = apply_as(&setup, &env, &ev, &mono_ns(300)).disposition;
         assert_eq!(disp, "applied", "{name}");
         assert!(setup.followers.started.lock().unwrap().is_empty(), "{name}");
     };
@@ -851,6 +936,8 @@ fn a_follower_that_cannot_start_leaves_the_prompt_recorded() {
     assert_eq!(act["type"], "thinking");
 }
 
+/// Runs Codex 0.162.0 session-start and prompt hooks in a real PTY so a real
+/// follower watches the kernel process table.
 #[cfg(target_os = "macos")]
 mod real_follower {
     use super::super::host_facet::real_processes::{Pane, followers, wait_for};
@@ -866,6 +953,7 @@ mod real_follower {
         let patch = json!({"prompt":"go","turn_id":TURN,"transcript_path":rollout});
         let body = payload("codex", "UserPromptSubmit", "real", patch);
         fs::write(dir.join("prompt.json"), serde_json::to_vec(&body).unwrap()).unwrap();
+        // Prompt hook stdout is piped, so Codex proceeds only once the follower closes it.
         start_follower(&mut pane, "codex", "payload.json", "prompt.json", "");
         append(&rollout, &[filler(), overloaded(TURN)]);
         let binding = binding_in(&pane, "codex");
@@ -878,6 +966,7 @@ mod real_follower {
         let act = activity_in(&binding);
         assert_eq!(act["type"], "notify");
         assert_eq!(act["label"], OVERLOADED);
+        // Follower stays alive across subsequent hookless turns (e.g. `/goal resume`) until its host exits.
         let next = [started(NEXT_TURN), failed(NEXT_TURN, json!("other"))];
         append(&rollout, &next);
         wait_for("the follower to record the next turn's end", || {

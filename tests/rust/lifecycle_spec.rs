@@ -617,7 +617,7 @@ impl Fixture {
         self.apply_hook(&self.provider, name, &self.session, patch, at)
     }
     #[track_caller]
-    fn disp(&self, name: &str, patch: Value, at: u64, expected: &str) {
+    fn assert_disposition(&self, name: &str, patch: Value, at: u64, expected: &str) {
         assert_eq!(
             self.hook(name, patch, at).disposition,
             expected,
@@ -713,8 +713,12 @@ impl Fixture {
     }
 }
 
-fn ns20(value: u64) -> String {
+fn mono_ns(value: u128) -> String {
     format!("{value:020}")
+}
+
+fn ns20(value: u64) -> String {
+    mono_ns(u128::from(value))
 }
 
 fn key_hex(s: &str) -> String {
@@ -1058,7 +1062,7 @@ fn malformed_child_identity_never_becomes_lead() {
 #[test]
 fn rich_rejection_preserves_legacy_contract() {
     let fx = Fixture::started("codex", "facts");
-    fx.disp(
+    fx.assert_disposition(
         "PreToolUse",
         json!({"tool_name":"shell", "tool_use_id":17}),
         300,
@@ -1150,9 +1154,13 @@ fn tool_post_failure_and_future_snapshot_preserve_badge_identity() {
         300,
     );
     let badge = fx.bytes("activity.json");
-    let patch = json!({"tool_name":"Bash","tool_use_id":"tool-1","tool_response":"SYNTHETIC-PRIVATE-SENTINEL"});
+    let patch = json!({
+        "tool_name": "Bash",
+        "tool_use_id": "tool-1",
+        "tool_response": "SYNTHETIC-PRIVATE-SENTINEL",
+    });
     for (name, at) in [("PostToolUse", 400), ("PostToolUseFailure", 500)] {
-        fx.disp(name, patch.clone(), at, "applied");
+        fx.assert_disposition(name, patch.clone(), at, "applied");
         assert_eq!(fx.bytes("activity.json"), badge);
     }
     let raw = fx.text("lifecycle.json");
@@ -1194,7 +1202,7 @@ fn request_observations_are_passive_and_namespaced() {
         ["Notification", {"notification_type":"elicitation_url_dialog","message":"SYNTHETIC-PRIVATE-SENTINEL"}],
     ]);
     for (i, row) in seq.as_array().unwrap().iter().enumerate() {
-        fx.disp(
+        fx.assert_disposition(
             row[0].as_str().unwrap(),
             row[1].clone(),
             400 + i as u64,
@@ -1211,8 +1219,13 @@ fn request_observations_are_passive_and_namespaced() {
 #[test]
 fn async_post_only_publication_requires_exact_success_receipt() {
     let fx = Fixture::started("codex", "async");
-    let patch = json!({"tool_name":"request_user_input_async","tool_use_id":"question-call","turn_id":"turn-a","tool_response":"{\"accepted\":true}"});
-    fx.disp("PostToolUse", patch.clone(), 300, "applied");
+    let patch = json!({
+        "tool_name": "request_user_input_async",
+        "tool_use_id": "question-call",
+        "turn_id": "turn-a",
+        "tool_response": "{\"accepted\":true}",
+    });
+    fx.assert_disposition("PostToolUse", patch.clone(), 300, "applied");
     assert!(!fx.has("activity.json"));
     let before = fx.bytes("lifecycle.json");
     for receipt in [
@@ -1223,7 +1236,7 @@ fn async_post_only_publication_requires_exact_success_receipt() {
     ] {
         let mut rejected = patch.clone();
         rejected["tool_response"] = receipt;
-        fx.disp("PostToolUse", rejected, 400, "partial");
+        fx.assert_disposition("PostToolUse", rejected, 400, "partial");
         assert_eq!(fx.bytes("lifecycle.json"), before);
     }
 }
@@ -1371,7 +1384,7 @@ fn compaction_is_not_agent_completion() {
         );
         let badge = fx.bytes("activity.json");
         for (name, at) in [("PostCompact", 400), ("PreCompact", 500)] {
-            fx.disp(name, json!({"trigger":"manual"}), at, "applied");
+            fx.assert_disposition(name, json!({"trigger":"manual"}), at, "applied");
             assert_eq!(fx.bytes("activity.json"), badge);
             // A parent stop would write the child set, even with no child.
             assert!(!fx.has("end.json") && !fx.has("children.json"));
@@ -1379,7 +1392,7 @@ fn compaction_is_not_agent_completion() {
         let before = fx.bytes("lifecycle.json");
         fx.hook("SessionStart", json!({"source":"compact"}), 600);
         assert_eq!(fx.bytes("lifecycle.json"), before, "compact keeps evidence");
-        fx.disp("PreCompact", json!({"trigger":"overflow"}), 700, "partial");
+        fx.assert_disposition("PreCompact", json!({"trigger":"overflow"}), 700, "partial");
         assert_eq!(fx.bytes("lifecycle.json"), before);
     }
     let ev = event("pi", "session_compact_failed", "compact", json!({}));
@@ -1691,7 +1704,18 @@ fn write_agy_child_link(
     let args = json!({"Role": role, "TypeName": type_name}).to_string();
     write_json_bytes(
         &mdir.join("0001.json"),
-        &json!({"sender": parent_id, "sourceMetadata": {"tool": {"conversationId": parent_id, "toolCall": {"name": "invoke_subagent", "argumentsJson": args}}}}),
+        &json!({
+            "sender": parent_id,
+            "sourceMetadata": {
+                "tool": {
+                    "conversationId": parent_id,
+                    "toolCall": {
+                        "name": "invoke_subagent",
+                        "argumentsJson": args,
+                    },
+                },
+            },
+        }),
     );
     child_dir
 }
@@ -1718,15 +1742,27 @@ fn event_hook(
 
 fn payload(provider: &str, event: &str, session: &str, patch: Value) -> Value {
     let mut value = match provider {
-        "pi" => {
-            json!({"session_id": session, "session_file": "/tmp/pi.jsonl", "cwd": "/tmp/project", "model": "model-a"})
-        }
-        "agy" => {
-            json!({"conversationId": session, "transcriptPath": "/tmp/agy.jsonl", "cwd": "/tmp/project", "hookEventName": event, "modelName": "gemini-3.8-flash-medium", "lastUserInput": "hello"})
-        }
-        _ => {
-            json!({"session_id": session, "transcript_path": "/tmp/session.jsonl", "cwd": "/tmp/project", "hook_event_name": event, "model": "model-a"})
-        }
+        "pi" => json!({
+            "session_id": session,
+            "session_file": "/tmp/pi.jsonl",
+            "cwd": "/tmp/project",
+            "model": "model-a",
+        }),
+        "agy" => json!({
+            "conversationId": session,
+            "transcriptPath": "/tmp/agy.jsonl",
+            "cwd": "/tmp/project",
+            "hookEventName": event,
+            "modelName": "gemini-3.8-flash-medium",
+            "lastUserInput": "hello",
+        }),
+        _ => json!({
+            "session_id": session,
+            "transcript_path": "/tmp/session.jsonl",
+            "cwd": "/tmp/project",
+            "hook_event_name": event,
+            "model": "model-a",
+        }),
     };
     if let (Some(target), Some(source)) = (value.as_object_mut(), patch.as_object()) {
         target.extend(source.clone());
@@ -2162,7 +2198,14 @@ fn future_review_is_never_deleted_or_replaced() {
     let (addr, _) = pane_address(&setup.env).unwrap();
     let review = setup.review_path("pi-bus");
     fs::create_dir_all(review.parent().unwrap()).unwrap();
-    let body = json!({"kind":"review","schema":999,"address":addr,"owner_id":"pi-bus","owner_key":key_hex("pi-bus"),"event_id":"00000000-0000-4000-8000-000000000498"});
+    let body = json!({
+        "kind": "review",
+        "schema": 999,
+        "address": addr,
+        "owner_id": "pi-bus",
+        "owner_key": key_hex("pi-bus"),
+        "event_id": "00000000-0000-4000-8000-000000000498",
+    });
     let future = write_json_bytes(&review, &body);
     let rev = event("pi", "bus", "pi-a", json!({"state":"review"}));
     let e1 = setup.apply_raw(&rev, 300).unwrap_err();
@@ -2314,9 +2357,9 @@ fn non_start_without_a_claim_is_stale_for_every_provider() {
 fn pi_review_and_clear_share_the_current_binding_without_ending_it() {
     let fx = Fixture::started("pi", "pi-a");
     let review = fx.review_path("pi-bus");
-    fx.disp("bus", json!({"state":"review"}), 300, "applied");
+    fx.assert_disposition("bus", json!({"state":"review"}), 300, "applied");
     assert!(review.exists());
-    fx.disp("bus", json!({"state":"clear"}), 400, "applied");
+    fx.assert_disposition("bus", json!({"state":"clear"}), 400, "applied");
     assert!(!review.exists() && fx.has("activity-clear.json") && !fx.has("end.json"));
 }
 
@@ -2458,17 +2501,32 @@ fn a_known_event_skipped_on_purpose_passes_strict_and_says_why_only_under_debug(
         );
         assert_fields(
             &stderr_json(&run_ok(&["--strict", "--debug"])),
-            json!({"status": "ok", "diagnostics": [], "result": {"disposition": "skipped", "diagnostic": null, "message": why}}),
+            json!({
+                "status": "ok",
+                "diagnostics": [],
+                "result": {
+                    "disposition": "skipped",
+                    "diagnostic": null,
+                    "message": why,
+                },
+            }),
         );
         // The event admits no scope, so a consumer is owed no delivery and
         // its absence is not a failure.
         assert_fields(
             &stderr_json(&run_ok(&flags)),
             json!({
-                "status": "ok", "complete": true,
+                "status": "ok",
+                "complete": true,
                 "result": {
                     "native": {"disposition": "skipped"},
-                    "consumers": [{"executable": "/nonexistent/consumer", "stage": "not_dispatched", "effect": "none", "reason": "no_admitted_scope", "exit_code": null}],
+                    "consumers": [{
+                        "executable": "/nonexistent/consumer",
+                        "stage": "not_dispatched",
+                        "effect": "none",
+                        "reason": "no_admitted_scope",
+                        "exit_code": null,
+                    }],
                 },
             }),
         );
@@ -2579,9 +2637,13 @@ fn acknowledge(directory: &Path, activity_event_id: &str, event_id: &str) {
     atomic_replace(
         &directory.join("ack.json"),
         &json!({
-            "kind": "acknowledgement", "schema": a["schema"], "address": a["address"],
-            "launch_id": a["launch_id"], "target": a["target"],
-            "activity_event_id": activity_event_id, "event_id": event_id,
+            "kind": "acknowledgement",
+            "schema": a["schema"],
+            "address": a["address"],
+            "launch_id": a["launch_id"],
+            "target": a["target"],
+            "activity_event_id": activity_event_id,
+            "event_id": event_id,
         }),
     )
     .expect("write acknowledgement");

@@ -26,7 +26,7 @@ use wezterm_attention::{
     ApplyResult, PublicationExclusions, PublishReport, claim_launch,
     identity::{PaneAddress, length_prefixed_digest, pane_address},
     protocol::{
-        AttentionError, DiagnosticCode as Dc, EMBEDDED_MANIFEST, Result, manifest, parse_manifest,
+        AttentionError, DiagnosticCode, EMBEDDED_MANIFEST, Result, manifest, parse_manifest,
         parse_record_value, parse_wire_value,
     },
     publish_realm,
@@ -71,8 +71,8 @@ struct Pty(Option<libc::c_int>, Option<libc::c_int>);
 
 impl Pty {
     fn open() -> Self {
-        let (m, s) = open_pty();
-        Self(Some(m), Some(s))
+        let (master, slave) = open_pty();
+        Self(Some(master), Some(slave))
     }
 
     fn slave(&self) -> libc::c_int {
@@ -179,7 +179,7 @@ impl PaneLister for StubPanes {
         if let Some((socket, slot)) = &self.replace {
             *slot.lock().unwrap() = Some(replace_socket(socket));
         }
-        let err = || AttentionError::new(Dc::RealmUnavailable, "test listing failure");
+        let err = || AttentionError::new(DiagnosticCode::RealmUnavailable, "test listing failure");
         self.rows.clone().ok_or_else(err)
     }
 }
@@ -187,7 +187,9 @@ impl PaneLister for StubPanes {
 enum TtyMode {
     Record,
     Fail,
+    /// Replaces the socket during `fingerprint` so publication must reject before any tty write.
     Rebirth(PathBuf, Mutex<Option<UnixListener>>),
+    /// Blocks the first tty write until released, recording every write in landing order.
     Hold(
         AtomicBool,
         Mutex<mpsc::Sender<()>>,
@@ -258,7 +260,12 @@ impl TtyWriter for StubTty {
     fn write(&self, _path: &str, data: &[u8], _fp: &str) -> Result<()> {
         match &self.mode {
             TtyMode::Record => {}
-            TtyMode::Fail => return Err(AttentionError::new(Dc::UnsafeTty, "test failure")),
+            TtyMode::Fail => {
+                return Err(AttentionError::new(
+                    DiagnosticCode::UnsafeTty,
+                    "test failure",
+                ));
+            }
             TtyMode::Rebirth(..) => panic!("incarnation change must reject before tty write"),
             TtyMode::Hold(held, entered, release) => {
                 if held.swap(false, Ordering::SeqCst) {
@@ -282,18 +289,21 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let scratch = Scratch::new();
-        let sock = scratch.0.join("mux.sock");
-        let _listener = UnixListener::bind(&sock).expect("bind socket");
-        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let socket = scratch.0.join("mux.sock");
+        let _listener = UnixListener::bind(&socket).expect("bind socket");
+        let path_string = |path: &Path| path.to_string_lossy().into_owned();
         let mut env = Env::new();
-        for (k, v) in [
-            ("HOME", s(&scratch.0)),
-            ("WEZTERM_ATTENTION_DIR", s(&scratch.0.join("state"))),
-            ("WEZTERM_UNIX_SOCKET", s(&sock)),
+        for (key, value) in [
+            ("HOME", path_string(&scratch.0)),
+            (
+                "WEZTERM_ATTENTION_DIR",
+                path_string(&scratch.0.join("state")),
+            ),
+            ("WEZTERM_UNIX_SOCKET", path_string(&socket)),
             ("WEZTERM_PANE", "42".into()),
             ("WEZTERM_ATTENTION_LAUNCH_ID", INITIAL_LAUNCH.into()),
         ] {
-            env.insert(k.to_owned(), v);
+            env.insert(key.to_owned(), value);
         }
         Self {
             scratch,
@@ -346,19 +356,32 @@ impl Fixture {
     }
 
     fn write_binding_at(&self, file_id: &str, record_id: &str) {
-        let rec = json!({
-            "kind":"binding","schema":3,"address":self.address(),"launch_id":INITIAL_LAUNCH,
-            "binding_id":record_id,"event_id":"00000000-0000-4000-8000-000000000301",
-            "provider":"claude","provider_session_id":"session-42","start_source":"startup",
-            "observed_mono_ns":"00000000000000000300","written_at_unix_ns":"00000000001000000000",
-            "writer_version":"1.0.0"
+        let record = json!({
+            "kind": "binding",
+            "schema": 3,
+            "address": self.address(),
+            "launch_id": INITIAL_LAUNCH,
+            "binding_id": record_id,
+            "event_id": "00000000-0000-4000-8000-000000000301",
+            "provider": "claude",
+            "provider_session_id": "session-42",
+            "start_source": "startup",
+            "observed_mono_ns": "00000000000000000300",
+            "written_at_unix_ns": "00000000001000000000",
+            "writer_version": "1.0.0",
         });
-        atomic_replace(&self.binding_dir(file_id).join("binding.json"), &rec).unwrap();
+        atomic_replace(&self.binding_dir(file_id).join("binding.json"), &record).unwrap();
     }
 
     fn write_current(&self, id: &str) {
-        let ptr = json!({"kind":"current_binding","schema":3,"address":self.address(),"launch_id":INITIAL_LAUNCH,"binding_id":id});
-        atomic_replace(&self.launch_dir().join("current-binding.json"), &ptr).unwrap();
+        let pointer = json!({
+            "kind": "current_binding",
+            "schema": 3,
+            "address": self.address(),
+            "launch_id": INITIAL_LAUNCH,
+            "binding_id": id,
+        });
+        atomic_replace(&self.launch_dir().join("current-binding.json"), &pointer).unwrap();
     }
 
     fn claim(&self, clock: &dyn Clock, tty: &dyn TtyWriter) -> Result<ApplyResult> {
@@ -371,11 +394,11 @@ impl Fixture {
 
     fn publish(
         &self,
-        excl: Option<&PublicationExclusions>,
+        exclusions: Option<&PublicationExclusions>,
         tty: &dyn TtyWriter,
         panes: &dyn PaneLister,
     ) -> Result<PublishReport> {
-        publish_socket(&self.env, excl, &ports(&INITIAL_CLOCK, tty, panes))
+        publish_socket(&self.env, exclusions, &ports(&INITIAL_CLOCK, tty, panes))
     }
 }
 
@@ -399,10 +422,10 @@ fn claim_own_pane(env: &Env, clock: &dyn Clock, tty: &dyn TtyWriter) -> Result<A
 
 fn publish_socket(
     env: &Env,
-    excl: Option<&PublicationExclusions>,
-    rt: &RuntimePorts<'_>,
+    exclusions: Option<&PublicationExclusions>,
+    runtime_ports: &RuntimePorts<'_>,
 ) -> Result<PublishReport> {
-    publish_realm(&env["WEZTERM_UNIX_SOCKET"], excl, env, rt)
+    publish_realm(&env["WEZTERM_UNIX_SOCKET"], exclusions, env, runtime_ports)
 }
 
 #[track_caller]
@@ -429,7 +452,7 @@ fn assert_json_subset(actual: &Value, expected: &Value) {
 }
 
 #[track_caller]
-fn assert_err<T: std::fmt::Debug>(res: Result<T>, code: Dc) {
+fn assert_err<T: std::fmt::Debug>(res: Result<T>, code: DiagnosticCode) {
     assert_eq!(res.expect_err("expected error").diagnostic.code, code);
 }
 
@@ -437,7 +460,7 @@ fn assert_err<T: std::fmt::Debug>(res: Result<T>, code: Dc) {
 fn assert_pending_unsafe(res: &ApplyResult) {
     assert_eq!(res.publication, "pending");
     let code = res.publication_diagnostic.as_ref().map(|d| d.code);
-    assert_eq!(code, Some(Dc::UnsafeTty));
+    assert_eq!(code, Some(DiagnosticCode::UnsafeTty));
 }
 
 #[track_caller]
@@ -454,16 +477,16 @@ fn file_mode(path: &Path) -> u32 {
 }
 
 fn resolve_exe(
-    p: Option<&Path>,
-    d: Option<&Path>,
-    e: Option<&Path>,
-    fb: &[PathBuf],
+    path_env: Option<&Path>,
+    executable_dir: Option<&Path>,
+    executable: Option<&Path>,
+    fallbacks: &[PathBuf],
 ) -> Result<PathBuf> {
     resolve_wezterm_executable(
-        p.map(Path::as_os_str),
-        d.map(Path::as_os_str),
-        e.map(Path::as_os_str),
-        fb,
+        path_env.map(Path::as_os_str),
+        executable_dir.map(Path::as_os_str),
+        executable.map(Path::as_os_str),
+        fallbacks,
     )
 }
 
@@ -482,7 +505,8 @@ fn fill_tty_output_queue(fd: libc::c_int) -> usize {
         unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
         -1
     );
-    let (block, mut filled) = ([b'x'; 1024], 0_usize);
+    let block = [b'x'; 1024];
+    let mut filled = 0_usize;
     loop {
         let n = unsafe { libc::write(fd, block.as_ptr().cast(), block.len()) };
         if n > 0 {
@@ -502,41 +526,49 @@ fn fill_tty_output_queue(fd: libc::c_int) -> usize {
 
 #[test]
 fn c8_socket_rebirth_inside_realm_publication_is_rejected() {
-    let f = Fixture::new();
-    let tty = StubTty::rebirth(f.socket());
-    let r = f.publish(None, &tty, &StubPanes::this_pane()).unwrap();
+    let fixture = Fixture::new();
+    let tty = StubTty::rebirth(fixture.socket());
+    let report = fixture
+        .publish(None, &tty, &StubPanes::this_pane())
+        .unwrap();
+    assert_eq!(report.published, 0);
     assert_eq!(
-        (r.published, r.diagnostics[0].code),
-        (0, Dc::IncarnationChanged)
+        report.diagnostics[0].code,
+        DiagnosticCode::IncarnationChanged
     );
 }
 
 #[test]
 fn selective_publication_refuses_socket_replacement_even_when_all_rows_are_excluded() {
-    let f = Fixture::new();
-    let excl = PublicationExclusions {
-        incarnation_id: f.address().incarnation_id,
+    let fixture = Fixture::new();
+    let exclusions = PublicationExclusions {
+        incarnation_id: fixture.address().incarnation_id,
         pane_ids: ["42".to_owned()].into(),
     };
-    let panes = StubPanes::replacing(f.socket(), vec![pane_row("42", None)]);
+    let panes = StubPanes::replacing(fixture.socket(), vec![pane_row("42", None)]);
     let tty = StubTty::new();
-    let res = f.publish(Some(&excl), &tty, &panes);
-    assert_err(res, Dc::IncarnationChanged);
+    let res = fixture.publish(Some(&exclusions), &tty, &panes);
+    assert_err(res, DiagnosticCode::IncarnationChanged);
     assert_eq!(tty.write_count(), 0);
 }
 
 #[test]
 fn invalid_publication_exclusions_are_refused_before_pane_enumeration() {
-    let f = Fixture::new();
-    let (panes, tty) = (StubPanes::this_pane(), StubTty::new());
+    let fixture = Fixture::new();
+    let panes = StubPanes::this_pane();
+    let tty = StubTty::new();
     for (incarnation_id, id) in [("wrong".into(), "42"), ("a".repeat(64), "042")] {
-        let excl = PublicationExclusions {
+        let exclusions = PublicationExclusions {
             incarnation_id,
             pane_ids: [id.to_owned()].into(),
         };
-        assert_err(f.publish(Some(&excl), &tty, &panes), Dc::RecordInvalid);
+        assert_err(
+            fixture.publish(Some(&exclusions), &tty, &panes),
+            DiagnosticCode::RecordInvalid,
+        );
     }
-    assert_eq!((panes.calls(), tty.write_count()), (0, 0));
+    assert_eq!(panes.calls(), 0);
+    assert_eq!(tty.write_count(), 0);
 }
 
 #[test]
@@ -560,7 +592,7 @@ fn manifest_rejects_unknown_field_type_at_load() {
     let mut val: Value = serde_json::from_str(EMBEDDED_MANIFEST).unwrap();
     val["records"]["claim"]["types"]["kind"] = json!("unknown_type");
     let res = parse_manifest(&serde_json::to_string(&val).unwrap());
-    assert_err(res, Dc::IntegrationVersionMismatch);
+    assert_err(res, DiagnosticCode::IntegrationVersionMismatch);
 }
 
 fn assign_path(mut cur: &mut Value, dotted: &str, rep: Value) {
@@ -694,6 +726,8 @@ fn identity_digest_recipes_match_python_known_answers() {
 
 #[test]
 fn an_unreadable_record_is_diagnosed_as_a_failed_probe_not_as_invalid_bytes() {
+    // `record_invalid` means bytes were read and failed to parse; an unreadable file had no
+    // bytes read, so `RecordRead::Unavailable` must travel with `probe_unavailable`.
     let scratch = Scratch::new();
     let path = scratch.0.join("claim.json");
     fs::write(&path, b"{}").unwrap();
@@ -703,7 +737,7 @@ fn an_unreadable_record_is_diagnosed_as_a_failed_probe_not_as_invalid_bytes() {
     let RecordRead::Unavailable(err) = read else {
         panic!("expected unavailable")
     };
-    assert_eq!(err.diagnostic.code, Dc::ProbeUnavailable);
+    assert_eq!(err.diagnostic.code, DiagnosticCode::ProbeUnavailable);
 }
 
 #[test]
@@ -711,7 +745,7 @@ fn pane_enumeration_accepts_numeric_ids_and_rejects_malformed_rows() {
     let rows = parse_pane_rows(br#"[{"pane_id":42,"tty_name":"/dev/ttys042"}]"#).unwrap();
     assert_eq!(rows[0].pane_id, "42");
     let bad = parse_pane_rows(br#"[{"pane_id":42,"tty_name":7}]"#);
-    assert_err(bad, Dc::RecordInvalid);
+    assert_err(bad, DiagnosticCode::RecordInvalid);
 }
 
 #[test]
@@ -722,24 +756,24 @@ fn pane_enumeration_keeps_rows_without_a_tty_for_per_row_skipping() {
 
 #[test]
 fn realm_publish_skips_only_the_row_without_a_tty() {
-    let f = Fixture::new();
+    let fixture = Fixture::new();
     let tty = StubTty::new();
-    f.claim(&INITIAL_CLOCK, &tty).unwrap();
+    fixture.claim(&INITIAL_CLOCK, &tty).unwrap();
     let panes = StubPanes::rows(vec![pane_row("42", Some(&tty.path)), pane_row("43", None)]);
-    let r = f.publish(None, &tty, &panes).unwrap();
-    assert_eq!(
-        (r.attempted, r.published, r.launches_published, r.skipped),
-        (2, 1, 1, 1)
-    );
-    assert_eq!(r.diagnostics[0].code, Dc::UnsafeTty);
+    let report = fixture.publish(None, &tty, &panes).unwrap();
+    assert_eq!(report.attempted, 2);
+    assert_eq!(report.published, 1);
+    assert_eq!(report.launches_published, 1);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.diagnostics[0].code, DiagnosticCode::UnsafeTty);
 }
 
 #[test]
 fn executable_resolution_uses_the_explicit_fallback_when_path_is_empty() {
     let scratch = TrustedScratch::new();
     let exe = scratch.executable("wezterm", "exit 0");
-    let fb = std::slice::from_ref(&exe);
-    assert_eq!(resolve_exe(None, None, None, fb).unwrap(), exe);
+    let fallbacks = std::slice::from_ref(&exe);
+    assert_eq!(resolve_exe(None, None, None, fallbacks).unwrap(), exe);
 }
 
 #[test]
@@ -751,7 +785,10 @@ fn executable_resolution_rejects_a_fallback_below_a_group_writable_directory() {
     set_mode(&shared, 0o700);
     assert!(resolve_exe(None, None, None, std::slice::from_ref(&exe)).is_ok());
     set_mode(&shared, 0o770);
-    assert_err(resolve_exe(None, None, None, &[exe]), Dc::RealmUnavailable);
+    assert_err(
+        resolve_exe(None, None, None, &[exe]),
+        DiagnosticCode::RealmUnavailable,
+    );
 }
 
 #[test]
@@ -769,9 +806,9 @@ fn the_cli_beside_a_running_mux_server_is_used_and_the_server_itself_never_is() 
         cli
     );
     fs::remove_file(&cli).unwrap();
-    let fb = std::slice::from_ref(&server);
-    let res = resolve_exe(Some(&empty.0), Some(&scratch.0), Some(&server), fb);
-    assert_err(res, Dc::RealmUnavailable);
+    let fallbacks = std::slice::from_ref(&server);
+    let res = resolve_exe(Some(&empty.0), Some(&scratch.0), Some(&server), fallbacks);
+    assert_err(res, DiagnosticCode::RealmUnavailable);
 }
 
 #[test]
@@ -781,10 +818,11 @@ fn executable_resolution_skips_a_relative_path_entry() {
     let here = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
     let mut rel: PathBuf = here.components().skip(1).map(|_| "..").collect();
     rel.push(scratch.0.strip_prefix("/").unwrap());
-    assert!(rel.is_relative() && rel.join("wezterm").exists());
+    assert!(rel.is_relative());
+    assert!(rel.join("wezterm").exists());
     assert_err(
         resolve_exe(Some(&rel), None, None, &[]),
-        Dc::RealmUnavailable,
+        DiagnosticCode::RealmUnavailable,
     );
     assert_eq!(resolve_exe(Some(&scratch.0), None, None, &[]).unwrap(), cli);
 }
@@ -794,7 +832,9 @@ fn claim_is_private_durable_and_published() {
     let f = Fixture::new();
     let tty = StubTty::new();
     let res = f.claim(&INITIAL_CLOCK, &tty).unwrap();
-    let (addr, root, claim) = (f.address(), f.root(), f.claim_file());
+    let addr = f.address();
+    let root = f.root();
+    let claim = f.claim_file();
     assert_eq!(res.disposition, "applied");
     assert_eq!(res.publication, "published");
     assert_eq!(res.launch_id, INITIAL_LAUNCH);
@@ -848,12 +888,15 @@ fn duplicate_claim_republishes_without_rewrite() {
 #[test]
 fn delayed_older_claim_loses() {
     let f = Fixture::new();
-    let (mut older_env, mut newer_env) = (f.env.clone(), f.env.clone());
+    let mut older_env = f.env.clone();
+    let mut newer_env = f.env.clone();
     let old_id = "00000000-0000-4000-8000-000000000102";
     let new_id = "00000000-0000-4000-8000-000000000103";
     older_env.insert("WEZTERM_ATTENTION_LAUNCH_ID".into(), old_id.into());
     newer_env.insert("WEZTERM_ATTENTION_LAUNCH_ID".into(), new_id.into());
-    let (tty, entered, release) = (StubTty::new(), Barrier::new(2), Barrier::new(2));
+    let tty = StubTty::new();
+    let entered = Barrier::new(2);
+    let release = Barrier::new(2);
     let older_clock = TestClock::blocking("00000000000000000150", &entered, &release);
     let newer_clock = TestClock::fixed("00000000000000000200");
     let res = thread::scope(|s| {
@@ -871,14 +914,15 @@ fn delayed_older_claim_loses() {
 #[test]
 fn equal_pane_numbers_in_two_sockets_have_distinct_addresses() {
     let f = Fixture::new();
-    let sock2 = f.scratch.0.join("second.sock");
-    let _l2 = UnixListener::bind(&sock2).unwrap();
+    let second_socket = f.scratch.0.join("second.sock");
+    let _second_listener = UnixListener::bind(&second_socket).unwrap();
     let mut env2 = f.env.clone();
     env2.insert(
         "WEZTERM_UNIX_SOCKET".into(),
-        sock2.to_string_lossy().into_owned(),
+        second_socket.to_string_lossy().into_owned(),
     );
-    let (first, second) = (f.address(), pane_address(&env2).unwrap().0);
+    let first = f.address();
+    let second = pane_address(&env2).unwrap().0;
     assert_eq!(first.pane_id, second.pane_id);
     assert_ne!(first.realm_id, second.realm_id);
     assert_ne!(first.incarnation_id, second.incarnation_id);
@@ -891,13 +935,14 @@ fn an_environment_without_either_pane_variable_is_outside_a_pane() {
         let mut outside = f.env.clone();
         outside.remove(var);
         let err = pane_address(&outside).expect_err(var);
-        assert_eq!(err.diagnostic.code, Dc::OutsidePane, "{var}");
+        assert_eq!(err.diagnostic.code, DiagnosticCode::OutsidePane, "{var}");
         assert_eq!(err.diagnostic.message, format!("{var} is missing"));
     }
+    // A pane id that is set, even to empty, is malformed rather than missing.
     for value in ["042", ""] {
         let mut bad = f.env.clone();
         bad.insert("WEZTERM_PANE".into(), value.into());
-        assert_err(pane_address(&bad), Dc::RecordInvalid);
+        assert_err(pane_address(&bad), DiagnosticCode::RecordInvalid);
     }
 }
 
@@ -916,6 +961,7 @@ fn commands_run_outside_a_pane_report_outside_pane() {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = cmd.stderr(Stdio::piped()).spawn().unwrap();
         let body = br#"{"session_id":"outside","hook_event_name":"Stop"}"#;
+        // `mark` and `hooks publish` never read stdin, so this write can meet a closed pipe.
         let _ = child.stdin.take().unwrap().write_all(body);
         let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(exit), "{args}: {out:?}");
@@ -933,7 +979,10 @@ fn socket_rebirth_before_commit_is_rejected_without_a_claim_write() {
     let f = Fixture::new();
     let old_claim = f.claim_file();
     let tty = StubTty::rebirth(f.socket());
-    assert_err(f.claim(&INITIAL_CLOCK, &tty), Dc::IncarnationChanged);
+    assert_err(
+        f.claim(&INITIAL_CLOCK, &tty),
+        DiagnosticCode::IncarnationChanged,
+    );
     assert!(!old_claim.exists());
 }
 
@@ -941,33 +990,33 @@ fn socket_rebirth_before_commit_is_rejected_without_a_claim_write() {
 fn lock_contention_is_bounded_and_diagnosed() {
     let scratch = Scratch::new();
     let path = Arc::new(scratch.0.join("contended.lock"));
-    let (entered, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
-    let (tp, te, tr) = (
-        Arc::clone(&path),
-        Arc::clone(&entered),
-        Arc::clone(&release),
-    );
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let thread_path = Arc::clone(&path);
+    let thread_entered = Arc::clone(&entered);
+    let thread_release = Arc::clone(&release);
     let holder = thread::spawn(move || {
-        with_lock(&tp, Duration::from_secs(1), || {
-            te.wait();
-            tr.wait();
+        with_lock(&thread_path, Duration::from_secs(1), || {
+            thread_entered.wait();
+            thread_release.wait();
             Ok(())
         })
         .unwrap();
     });
     entered.wait();
     let res = with_lock(&path, Duration::from_millis(25), || Ok(()));
-    assert_err(res, Dc::ProbeUnavailable);
+    assert_err(res, DiagnosticCode::ProbeUnavailable);
     release.wait();
     holder.join().unwrap();
 }
 
 #[test]
 fn opened_tty_descriptor_is_revalidated() {
-    let (first, mut second) = (Pty::open(), Pty::open());
+    let first = Pty::open();
+    let mut second = Pty::open();
     let expected = wezterm_attention::identity::tty_fingerprint(&first.path()).unwrap();
     let res = SystemTtyWriter::validate_opened(&second.take_slave(), &expected);
-    assert_err(res, Dc::UnsafeTty);
+    assert_err(res, DiagnosticCode::UnsafeTty);
 }
 
 #[test]
@@ -998,17 +1047,21 @@ fn tty_input_guard_records_zero_stdin_bytes_during_a_real_claim() {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/python/tty_input_guard.py")
         });
     let python = executables::resolve("python3");
-    let mut gcmd = Command::new(&python);
-    gcmd.arg(guard_py).arg(&guard_out).env_clear();
-    gcmd.env("PATH", executables::child_path(&[], &[&python]));
-    gcmd.stdin(Stdio::from(pty.dup_slave()))
+    let mut guard_cmd = Command::new(&python);
+    guard_cmd.arg(guard_py).arg(&guard_out).env_clear();
+    guard_cmd.env("PATH", executables::child_path(&[], &[&python]));
+    guard_cmd
+        .stdin(Stdio::from(pty.dup_slave()))
         .stdout(Stdio::null());
-    let mut guard = gcmd.stderr(Stdio::null()).spawn().unwrap();
+    let mut guard = guard_cmd.stderr(Stdio::null()).spawn().unwrap();
     thread::sleep(Duration::from_millis(200));
 
-    let mut ccmd = Command::new(env!("CARGO_BIN_EXE_attention"));
-    ccmd.args(["hooks", "claim"]).env_clear().envs(&f.env);
-    let claim = ccmd.stdin(Stdio::from(pty.dup_slave())).output().unwrap();
+    let mut claim_cmd = Command::new(env!("CARGO_BIN_EXE_attention"));
+    claim_cmd.args(["hooks", "claim"]).env_clear().envs(&f.env);
+    let claim = claim_cmd
+        .stdin(Stdio::from(pty.dup_slave()))
+        .output()
+        .unwrap();
     assert!(
         claim.status.success(),
         "{}",
@@ -1018,7 +1071,7 @@ fn tty_input_guard_records_zero_stdin_bytes_during_a_real_claim() {
     Uuid::parse_str(&selected).expect("claim stdout is a UUID");
     assert_eq!(read_json(&f.claim_file())["launch_id"], selected);
 
-    // Wait for parseable content rather than existence, since write_text creates before writing.
+    // Wait for parseable JSON, not file existence: `write_text` creates an empty file before writing.
     let deadline = Instant::now() + Duration::from_secs(10);
     let result: Value = loop {
         if let Ok(b) = fs::read(&guard_out)
@@ -1049,8 +1102,9 @@ fn full_tty_output_queue_returns_a_pending_claim_within_the_deadline() {
 
 #[test]
 fn full_tty_output_queue_does_not_block_later_realm_panes() {
-    let f = Fixture::new();
-    let (first, mut second) = (Pty::open(), Pty::open());
+    let fixture = Fixture::new();
+    let first = Pty::open();
+    let mut second = Pty::open();
     assert!(fill_tty_output_queue(first.slave()) > 0);
     let rows = vec![
         pane_row("42", Some(&first.path())),
@@ -1058,10 +1112,12 @@ fn full_tty_output_queue_does_not_block_later_realm_panes() {
     ];
     let panes = StubPanes::rows(rows);
     let started = Instant::now();
-    let r = f.publish(None, &SystemTtyWriter, &panes).unwrap();
+    let report = fixture.publish(None, &SystemTtyWriter, &panes).unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!((r.attempted, r.published, r.skipped), (2, 1, 1));
-    assert_eq!(r.diagnostics[0].code, Dc::UnsafeTty);
+    assert_eq!(report.attempted, 2);
+    assert_eq!(report.published, 1);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.diagnostics[0].code, DiagnosticCode::UnsafeTty);
     let mut buf = [0_u8; 4096];
     let n = second.take_master().read(&mut buf).unwrap();
     assert_has_bytes(&buf[..n], b"SetUserVar=WEZTERM_PANE");
@@ -1071,7 +1127,8 @@ fn full_tty_output_queue_does_not_block_later_realm_panes() {
 fn claimed_pane_has_no_bindings_yet() {
     let f = Fixture::claimed();
     let (rows, diags) = read_bindings(&f.root()).unwrap();
-    assert!(rows.is_empty() && diags.is_empty());
+    assert!(rows.is_empty());
+    assert!(diags.is_empty());
 }
 
 #[test]
@@ -1089,21 +1146,37 @@ fn bindings_query_returns_all_identity_axes_and_rejects_path_mismatch() {
     assert_eq!(rows[0].binding_id, bid);
     assert_eq!(rows[0].provider_session_id, "session-42");
     assert!(rows[0].current);
-    assert!(diags.iter().any(|d| d.code == Dc::RecordInvalid));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == DiagnosticCode::RecordInvalid)
+    );
 }
 
 #[test]
 fn bindings_query_rejects_foreign_end_pointer_and_claim_records() {
     let f = Fixture::claimed();
-    let (bid, addr) = ("c".repeat(64), f.address());
+    let bid = "c".repeat(64);
+    let addr = f.address();
     f.write_binding(&bid);
-    let ptr = json!({"kind":"current_binding","schema":3,"address":addr,"launch_id":"00000000-0000-4000-8000-000000000999","binding_id":bid});
-    atomic_replace(&f.launch_dir().join("current-binding.json"), &ptr).unwrap();
+    let pointer = json!({
+        "kind": "current_binding",
+        "schema": 3,
+        "address": addr,
+        "launch_id": "00000000-0000-4000-8000-000000000999",
+        "binding_id": bid,
+    });
+    atomic_replace(&f.launch_dir().join("current-binding.json"), &pointer).unwrap();
     let end = json!({
-        "kind":"binding_end","schema":3,"address":addr,
-        "launch_id":"00000000-0000-4000-8000-000000000999","binding_id":"f".repeat(64),
-        "reason":"session_end","event_id":"00000000-0000-4000-8000-000000000998",
-        "observed_mono_ns":"00000000000000000999","written_at_unix_ns":"00000000001000000000"
+        "kind": "binding_end",
+        "schema": 3,
+        "address": addr,
+        "launch_id": "00000000-0000-4000-8000-000000000999",
+        "binding_id": "f".repeat(64),
+        "reason": "session_end",
+        "event_id": "00000000-0000-4000-8000-000000000998",
+        "observed_mono_ns": "00000000000000000999",
+        "written_at_unix_ns": "00000000001000000000",
     });
     atomic_replace(&f.binding_dir(&bid).join("end.json"), &end).unwrap();
     let claim_path = f.claim_file();
@@ -1116,7 +1189,13 @@ fn bindings_query_rejects_foreign_end_pointer_and_claim_records() {
     assert_eq!(rows[0].binding_phase, "active");
     assert!(!rows[0].current);
     assert_eq!(rows[0].binding_health, BindingHealth::Invalid);
-    assert!(diags.iter().filter(|d| d.code == Dc::RecordInvalid).count() >= 3);
+    assert!(
+        diags
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::RecordInvalid)
+            .count()
+            >= 3
+    );
 }
 
 #[test]
@@ -1127,7 +1206,8 @@ fn bindings_query_probes_presence_once_per_pane() {
     }
     let panes = StubPanes::this_pane();
     let (rows, _) = read_bindings_with_ports(&f.root(), Some(&panes), None).unwrap();
-    assert_eq!((rows.len(), panes.calls()), (2, 1));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(panes.calls(), 1);
     assert!(
         rows.iter()
             .all(|r| r.pane_presence == PanePresence::Present)
@@ -1149,6 +1229,9 @@ fn missing_incarnation_manifest_fails_presence_closed() {
 }
 
 /// A child that lives until killed, with `WEZTERM_UNIX_SOCKET` and `WEZTERM_PANE`.
+///
+/// Uses this crate's own binary waiting on stdin rather than `/bin/sh`: macOS
+/// withholds platform binaries' environments from every reader, `ps` included.
 struct Waiting(std::process::Child);
 
 impl Waiting {
@@ -1169,6 +1252,7 @@ impl Drop for Waiting {
     }
 }
 
+/// Poll up to 2 s: a freshly spawned child may not have exec'd its own program yet.
 #[track_caller]
 fn assert_present(socket: &str, pane: &str) {
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1182,6 +1266,8 @@ fn assert_present(socket: &str, pane: &str) {
     }
 }
 
+/// On macOS some system processes always hide their environment, so an unread
+/// pane reports `Unseen`; where every process is readable it reports `Absent`.
 #[track_caller]
 fn assert_not_seen(presence: Presence) {
     assert!(
@@ -1210,6 +1296,8 @@ fn pane_variables_in_a_process_arguments_are_not_its_environment() {
     assert_not_seen(SystemProcessProbe.presence(&sock, "4343"));
 }
 
+/// A process carries its configured (possibly symlinked) socket path while realm records store
+/// it resolved; both name the same socket, even after the socket file itself is deleted.
 #[test]
 fn the_process_probe_matches_a_socket_spelled_through_a_symlinked_directory() {
     let s = Scratch::new();
@@ -1229,7 +1317,8 @@ fn the_process_probe_matches_a_socket_spelled_through_a_symlinked_directory() {
 #[test]
 fn the_process_probe_is_available_exactly_when_its_listing_is() {
     let probe = SystemProcessProbe;
-    assert!(matches!(probe.pane_processes(), ProcessListing::Listed(_)) && probe.available());
+    assert!(matches!(probe.pane_processes(), ProcessListing::Listed(_)));
+    assert!(probe.available());
 }
 
 #[test]
@@ -1241,9 +1330,10 @@ fn a_claim_from_a_terminal_other_than_the_pane_s_own_is_refused() {
         pane_row("7", Some(&tty.path)),
     ] {
         let panes = StubPanes::rows(vec![row]);
-        assert_err(f.claim_with(&tty, &panes), Dc::UnsafeTty);
+        assert_err(f.claim_with(&tty, &panes), DiagnosticCode::UnsafeTty);
     }
-    assert!(!f.claim_file().exists() && tty.write_count() == 0);
+    assert!(!f.claim_file().exists());
+    assert_eq!(tty.write_count(), 0);
 }
 
 #[test]
@@ -1256,13 +1346,14 @@ fn a_claim_takes_one_pane_listing() {
 
 #[test]
 fn without_a_listing_a_claim_inside_tmux_or_screen_is_refused_and_others_proceed() {
-    let (tty, unavail) = (StubTty::new(), StubPanes::default());
+    let tty = StubTty::new();
+    let unavailable = StubPanes::default();
     let check = |name: &str, value: &str, refused: bool| {
         let mut f = Fixture::new();
         f.env.insert(name.into(), value.into());
-        let res = f.claim_with(&tty, &unavail);
+        let res = f.claim_with(&tty, &unavailable);
         if refused {
-            assert_err(res, Dc::UnsafeTty);
+            assert_err(res, DiagnosticCode::UnsafeTty);
             assert!(!f.claim_file().exists());
         } else {
             res.unwrap();
@@ -1280,6 +1371,7 @@ fn a_complete_realm_wide_answer_exits_zero_beside_its_diagnostics() {
     let f = Fixture::claimed();
     let bid = "c".repeat(64);
     f.write_binding(&bid);
+    // A binding filed under another id is refused with a diagnostic.
     f.write_binding_at(&"d".repeat(64), &bid);
     let bin = f.scratch.0.join("bin");
     fs::create_dir(&bin).unwrap();
@@ -1313,15 +1405,18 @@ fn a_publication_cut_short_by_a_stalled_tty_is_closed_once_the_tty_drains() {
     let fp = wezterm_attention::identity::tty_fingerprint(&tty_path).unwrap();
     let data = publication_bytes(&f.address(), Some(INITIAL_LAUNCH)).unwrap();
     let master = pty.take_master();
+    // Free less room than the publication needs, so it starts and stalls.
     let mut room = vec![0_u8; data.len() / 2];
     let freed = unsafe { libc::read(master.as_raw_fd(), room.as_mut_ptr().cast(), room.len()) };
     assert!(freed > 0);
     let drained = thread::spawn(move || {
+        // Stay stalled past the write deadline, then drain everything.
         thread::sleep(Duration::from_millis(400));
         let fd = master.as_raw_fd();
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-        let (mut got, until) = (Vec::new(), Instant::now() + Duration::from_millis(600));
+        let mut got = Vec::new();
+        let until = Instant::now() + Duration::from_millis(600);
         let mut block = [0_u8; 4096];
         while Instant::now() < until {
             let n = unsafe { libc::read(fd, block.as_mut_ptr().cast(), block.len()) };
@@ -1383,6 +1478,7 @@ fn a_claim_names_its_owner_with_all_owner_fields_or_none() {
         assert_eq!(verdict(&wrong), "record_invalid", "{field} {value}");
     }
 
+    // On disk a partial claim reads as invalid, never as a shell claim.
     let scratch = Scratch::new();
     let addr: PaneAddress = serde_json::from_value(shell["address"].clone()).unwrap();
     let path = pane_dir(&scratch.0, &addr).join("claim.json");
@@ -1396,38 +1492,41 @@ fn a_claim_names_its_owner_with_all_owner_fields_or_none() {
     assert!(matches!(read, RecordRead::Invalid(_)));
 }
 
-/// Hold `publish`'s terminal write, and while it is held let a shell claim
-/// the pane with `NEWER_LAUNCH`.
+/// Hold `publish`'s terminal write while a shell claims `NEWER_LAUNCH`; returns
+/// whether that claim waited for the held write and all writes in landing order.
 fn claim_during_publication(
     env: &Env,
     publish: impl FnOnce(&RuntimePorts<'_>) + Send,
 ) -> (bool, Vec<Vec<u8>>) {
-    let ((tx, entered), (release, rx)) = (mpsc::channel(), mpsc::channel());
-    let (tty, panes) = (StubTty::held(tx, rx), StubPanes::this_pane());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let tty = StubTty::held(entered_tx, release_rx);
+    let panes = StubPanes::this_pane();
     let newer = TestClock::fixed("00000000000000000200");
     let mut newer_env = env.clone();
     newer_env.insert("WEZTERM_ATTENTION_LAUNCH_ID".into(), NEWER_LAUNCH.into());
     let claimed = AtomicBool::new(false);
     let waited = thread::scope(|s| {
-        let pub_h = s.spawn(|| publish(&ports(&INITIAL_CLOCK, &tty, &panes)));
-        entered
+        let publisher = s.spawn(|| publish(&ports(&INITIAL_CLOCK, &tty, &panes)));
+        entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("reached tty");
-        let comp = s.spawn(|| {
+        let competitor = s.spawn(|| {
             let res = claim_launch(&newer_env, &ports(&newer, &tty, &panes));
             claimed.store(true, Ordering::SeqCst);
             res
         });
         thread::sleep(Duration::from_millis(300));
         let waited = !claimed.load(Ordering::SeqCst);
-        release.send(()).unwrap();
-        pub_h.join().unwrap();
-        comp.join().unwrap().expect("newer claim");
+        release_tx.send(()).unwrap();
+        publisher.join().unwrap();
+        competitor.join().unwrap().expect("newer claim");
         waited
     });
     (waited, tty.into_writes())
 }
 
+/// The last launch carried by `writes` (a pane-only write leaves the prior launch intact).
 fn terminal_launch(addr: &PaneAddress, writes: &[Vec<u8>]) -> Option<&'static str> {
     writes.iter().rev().find_map(|w| {
         [INITIAL_LAUNCH, NEWER_LAUNCH]
@@ -1472,6 +1571,7 @@ fn every_publisher_holds_the_claim_until_its_terminal_write_lands() {
 
 #[test]
 fn a_publication_that_found_no_claim_never_outlasts_a_new_one() {
+    // Pane dir exists with no claim: publication holds the claim lock, so the claim waits and lands after.
     let f = Fixture::new();
     let addr = f.address();
     fs::create_dir_all(f.pane_dir()).unwrap();
@@ -1483,6 +1583,7 @@ fn a_publication_that_found_no_claim_never_outlasts_a_new_one() {
     let want_newer = publication_bytes(&addr, Some(NEWER_LAUNCH)).unwrap();
     assert_eq!(writes.last(), Some(&want_newer));
 
+    // No pane dir exists: no lock is taken or made, and a pane-only write leaves the newer launch intact.
     let f = Fixture::new();
     let addr = f.address();
     let (_, writes) = claim_during_publication(&f.env, |p| {
@@ -1493,7 +1594,8 @@ fn a_publication_that_found_no_claim_never_outlasts_a_new_one() {
     assert_eq!(terminal_launch(&addr, &writes), Some(NEWER_LAUNCH));
 
     let f = Fixture::new();
-    let (tty, panes) = (StubTty::new(), StubPanes::this_pane());
+    let tty = StubTty::new();
+    let panes = StubPanes::this_pane();
     let rt = ports(&INITIAL_CLOCK, &tty, &panes);
     wezterm_attention::publish_current(&f.env, &rt).unwrap();
     assert!(!f.pane_dir().exists());

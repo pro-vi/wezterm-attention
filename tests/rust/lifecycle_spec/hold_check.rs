@@ -28,11 +28,7 @@ const LATE: u128 = 99_999_999_999_999_999_990;
 /// Chain budget for tests that intentionally pause a check; avoids flaking under load.
 const CHECK_BUDGET: Duration = Duration::from_secs(30);
 
-fn ns(value: u128) -> String {
-    format!("{value:020}")
-}
-
-fn disp(o: &HookOutcome) -> &str {
+fn disposition(o: &HookOutcome) -> &str {
     o.result.as_ref().unwrap().disposition.as_str()
 }
 
@@ -41,20 +37,32 @@ fn end_status(o: &HookOutcome) -> TurnEndStatus {
 }
 
 fn tool_patch(id: &str, turn: &str) -> Value {
-    json!({"tool_name":"Bash","tool_use_id":id,"turn_id":turn})
+    json!({"tool_name": "Bash", "tool_use_id": id, "turn_id": turn})
 }
 
 fn stop_payload() -> Value {
     json!({
-        "hook_event_name":"Stop", "session_id":SESSION,
-        "last_assistant_message":"SYNTHETIC-REPLY-ONLY",
-        "background_tasks":[{"id":"job-1","type":"shell","status":"running",
-            "description":"SYNTHETIC-TASK-DESCRIPTION","extra":{"native":true}}]
+        "hook_event_name": "Stop",
+        "session_id": SESSION,
+        "last_assistant_message": "SYNTHETIC-REPLY-ONLY",
+        "background_tasks": [{
+            "id": "job-1",
+            "type": "shell",
+            "status": "running",
+            "description": "SYNTHETIC-TASK-DESCRIPTION",
+            "extra": {"native": true},
+        }],
     })
 }
 
 fn quiet_entry(provider: &str, ev: &str, name: &str, check: &Path) -> Value {
-    json!({"provider":provider, "event":ev, "kind":"quiet", "name":name, "executable":check})
+    json!({
+        "provider": provider,
+        "event": ev,
+        "kind": "quiet",
+        "name": name,
+        "executable": check,
+    })
 }
 
 fn overwrite_check_file(path: &Path, checks: &Value) {
@@ -86,7 +94,7 @@ fn assert_ok(output: &Output) {
 
 #[track_caller]
 fn assert_check(o: &HookOutcome, expected_disp: &str, expected_stage: Stage) {
-    assert_eq!(disp(o), expected_disp);
+    assert_eq!(disposition(o), expected_disp);
     assert_eq!(o.hold_checks[0].stage, expected_stage);
 }
 
@@ -177,11 +185,11 @@ impl HoldHarness {
 
     fn event(&self, name: &str, patch: Value, at: u128) -> LifecycleResult {
         self.setup
-            .apply(&event(self.provider, name, SESSION, patch), &ns(at))
+            .apply(&event(self.provider, name, SESSION, patch), &mono_ns(at))
     }
 
     fn apply_outcome(&self, ev: &ProviderEvent, at: u128) -> HookOutcome {
-        apply_provider_event_with_outcome(ev, &self.setup.env, &ns(at), &self.setup.ports())
+        apply_provider_event_with_outcome(ev, &self.setup.env, &mono_ns(at), &self.setup.ports())
     }
 
     fn with_outcome(&self, name: &str, patch: Value, at: u128) -> HookOutcome {
@@ -272,7 +280,7 @@ impl HoldHarness {
             prompt: &NotRequested,
             budget: CHECK_BUDGET,
         };
-        apply_provider_event_with_checks(stop, env, &ns(at), &self.setup.ports(), &req)
+        apply_provider_event_with_checks(stop, env, &mono_ns(at), &self.setup.ports(), &req)
     }
 
     /// Run a check script that pauses after draining stdin while `update` executes.
@@ -333,7 +341,13 @@ impl HoldHarness {
             prompt: &prompt,
             budget: CHECK_BUDGET,
         };
-        apply_provider_event_with_checks(&ev, &self.setup.env, &ns(at), &self.setup.ports(), &req)
+        apply_provider_event_with_checks(
+            &ev,
+            &self.setup.env,
+            &mono_ns(at),
+            &self.setup.ports(),
+            &req,
+        )
     }
 
     fn quiet_prompt(&self, turn: &str, text: &str, check: &Path, at: u128) -> HookOutcome {
@@ -408,6 +422,8 @@ fn always_hold_keeps_running_claude_stop_out_of_checkmark() {
     h.expect_act("thinking", Some(false));
 }
 
+// As of Claude Code 2.1.284, `background_tasks` lists running sub-agents by id;
+// a listed child waiting on permission bypasses hold checks so its prompt stays visible.
 #[test]
 fn a_child_waiting_for_permission_keeps_the_hold_check_from_running() {
     for (child_event, listed, held) in [
@@ -524,7 +540,7 @@ fn assert_newer_prompt_supersedes_stop(already_thinking: bool) {
         let res = h.event("UserPromptSubmit", json!({}), 500);
         assert_ne!(res.disposition, "ignored");
     });
-    assert_eq!(disp(&outcome), "ignored");
+    assert_eq!(disposition(&outcome), "ignored");
     assert_eq!(end_status(&outcome), Superseded);
     assert_eq!(outcome.turn_end.as_ref().unwrap().held, Some(false));
     h.expect_act("thinking", None);
@@ -540,7 +556,7 @@ fn binding_rotation_during_hold_check_cannot_follow_new_occupant() {
             "replacement",
             json!({"source":"fork"}),
         );
-        assert_eq!(h.setup.apply(&fork, &ns(500)).disposition, "replaced");
+        assert_eq!(h.setup.apply(&fork, &mono_ns(500)).disposition, "replaced");
     });
     assert!(outcome.admission.is_none() && outcome.turn_end.is_none());
     assert!(outcome.hold_checks[0].note.is_some());
@@ -564,7 +580,7 @@ fn inherited_host_changed_during_hold_check_writes_no_turn_end() {
         let before = super::self_claim::records(&h.setup);
         let outcome = h.paused_hold_stop(&env, || h.setup.processes.set(AGENT_PID, state));
         assert!(outcome.hold_checks[0].note.is_some());
-        assert_eq!(disp(&outcome), "ignored");
+        assert_eq!(disposition(&outcome), "ignored");
         assert!(outcome.admission.is_none() && outcome.turn_end.is_none());
         assert_eq!(super::self_claim::records(&h.setup), before);
     }
@@ -744,7 +760,7 @@ fn quiet_checks_receive_frozen_history_without_reply_or_background_tasks() {
         let captured = h.scratch("quiet-input.json");
         let check = h.capturing(&captured, QUIET_LINE);
         let outcome = h.quiet_stop(&check, 400);
-        assert_eq!(disp(&outcome), "applied");
+        assert_eq!(disposition(&outcome), "applied");
         assert_eq!(outcome.turn_end.as_ref().unwrap().held, Some(false));
         let (activity, snapshot) = h.records();
         assert_eq!(activity["type"], "stop");
@@ -781,7 +797,11 @@ fn a_quiet_check_sees_a_question_answered_during_its_turn() {
         h.event("UserPromptSubmit", patch, at);
     };
     prompt("start the work", 300);
-    let ask = json!({"tool_name":"request_user_input_async","tool_use_id":"call_quiet","turn_id":"answered-turn"});
+    let ask = json!({
+        "tool_name": "request_user_input_async",
+        "tool_use_id": "call_quiet",
+        "turn_id": "answered-turn",
+    });
     h.event("PreToolUse", ask.clone(), 310);
     let mut post = ask;
     post["tool_response"] = json!("{\"accepted\":true}");
@@ -801,7 +821,7 @@ fn a_quiet_check_sees_a_question_answered_during_its_turn() {
         .expect("question");
     assert_eq!(q["answer_observation_ids"].as_array().unwrap().len(), 1);
     let latest = &input["lifecycle"]["latest_prompt"];
-    assert_eq!(latest["observed_mono_ns"], ns(320));
+    assert_eq!(latest["observed_mono_ns"], mono_ns(320));
 }
 
 #[test]
@@ -865,7 +885,7 @@ fn a_prompt_committed_during_quiet_check_discards_its_note() {
             |p| h.quiet_stop(p, 400),
         );
         h.assert_evidence_changed(&outcome);
-        assert_eq!(disp(&outcome), expected, "{prompt_order}");
+        assert_eq!(disposition(&outcome), expected, "{prompt_order}");
     }
 }
 
@@ -884,8 +904,14 @@ fn permission_during_check(hold: bool) {
     h.event("UserPromptSubmit", json!({}), 300);
     h.event("SubagentStart", json!({"agent_id":"child-a"}), 310);
     let body = json!({
-        "hook_event_name":"Stop", "session_id":SESSION, "last_assistant_message":"still waiting",
-        "background_tasks":[{"id":"child-a","type":"subagent","status":"running"}]
+        "hook_event_name": "Stop",
+        "session_id": SESSION,
+        "last_assistant_message": "still waiting",
+        "background_tasks": [{
+            "id": "child-a",
+            "type": "subagent",
+            "status": "running",
+        }],
     });
     let stop = parse_provider_event("claude", "Stop", &body, &h.setup.env);
     let answer = if hold { HOLD_LINE } else { QUIET_LINE };
@@ -913,6 +939,8 @@ fn permission_during_check(hold: bool) {
     assert_eq!(outcome.turn_end.unwrap().held, Some(false));
 }
 
+// External checks compare deadline_mono_ns against CLOCK_MONOTONIC_RAW;
+// a single eligible check receives the full budget with no reserve withheld.
 #[test]
 fn a_check_in_another_language_reads_its_deadline_on_the_same_clock() {
     let h = HoldHarness::new("codex");
@@ -964,6 +992,8 @@ fn the_guide_example_input_has_the_fields_a_hold_check_receives() {
     assert_eq!(keys(&example), keys(&delivered));
 }
 
+// A prompt typed while Stop hooks run shares the turn id (kept only in
+// prompts.json) and still supersedes the older Stop when committed mid-check.
 #[test]
 fn a_same_turn_prompt_committed_during_quiet_check_supersedes_the_stop() {
     let h = HoldHarness::new("claude");
@@ -1014,11 +1044,13 @@ fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mar
             "raw=thinking shown=thinking thinking_quiet=true turn_end_quiet=false color=#0f2a3f";
         assert_eq!(h.render("quiet_render"), quiet_on);
 
+        // First tool call re-queries without prompt; same quiet answer keeps activity unchanged.
         let out = h.quiet_tool("call_1", "agent-turn", &check.path, 310);
         assert_check(&out, "skipped", Completed);
         assert_eq!(h.activity(), started);
         assert_tool_input(&check.expect_inputs(2)[1]);
 
+        // Subsequent tool calls in the same turn skip checks and retain the quiet note.
         check.set("");
         let out = h.quiet_tool("call_2", "agent-turn", &check.path, 315);
         assert_check(&out, "skipped", NotDispatched);
@@ -1027,8 +1059,9 @@ fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mar
         assert_eq!(h.activity(), started);
         check.expect_inputs(2);
 
+        // A later prompt re-runs checks; an empty answer clears the quiet note.
         let out = h.quiet_prompt("agent-turn", "SYNTHETIC-TYPED-PROMPT", &check.path, 330);
-        assert_eq!(disp(&out), "applied");
+        assert_eq!(disposition(&out), "applied");
         let typed = h.expect_act("thinking", Some(false));
         assert_ne!(typed["event_id"], started["event_id"]);
         assert!(check.expect_inputs(3)[2]["lifecycle"]["snapshot_id"].is_string());
@@ -1036,13 +1069,15 @@ fn a_quiet_check_marks_a_turn_as_it_starts_and_its_later_tool_calls_keep_the_mar
             "raw=thinking shown=thinking thinking_quiet=false turn_end_quiet=false color=#1c1730";
         assert_eq!(h.render("quiet_render"), quiet_off);
 
+        // After Stop, a tool call starting the next turn without a prompt is checked again.
         h.event("Stop", json!({"turn_id":"agent-turn"}), 340);
         check.set(QUIET_LINE);
         let out = h.quiet_tool("call_3", "agent-turn", &check.path, 350);
-        assert_eq!(disp(&out), "applied");
+        assert_eq!(disposition(&out), "applied");
         h.expect_act("thinking", Some(true));
         assert_tool_input(&check.expect_inputs(4)[3]);
 
+        // Codex request_user_input writes notify, not thinking, so quiet checks do not run.
         if provider == "codex" {
             h.event("Stop", json!({"turn_id":"agent-turn"}), 360);
             let mut ask = tool_patch("call_4", "agent-turn");
@@ -1079,15 +1114,17 @@ fn a_turns_first_tool_call_answer_replaces_the_prompts_note() {
         assert_eq!(h.activity(), unmarked);
         check.expect_inputs(2);
 
+        // An unclaimed prompt can still be marked quiet by its first tool call.
         check.set("");
         h.quiet_prompt("turn", "SYNTHETIC-PROMPT", &check.path, 330);
         h.expect_act("thinking", Some(false));
         check.set(QUIET_LINE);
         let c3 = h.quiet_tool("call_3", "turn", &check.path, 340);
-        assert_eq!(disp(&c3), "applied");
+        assert_eq!(disposition(&c3), "applied");
         let marked = h.expect_act("thinking", Some(true));
         validate_record(&marked, Some("activity")).unwrap();
 
+        // Invalid output on the first tool call preserves the prompt's quiet note.
         h.quiet_prompt("turn", "SYNTHETIC-PROMPT", &check.path, 350);
         let noted = h.expect_act("thinking", Some(true));
         check.set("not an answer");
@@ -1125,8 +1162,11 @@ fn a_quiet_check_on_a_prompt_hook_line_reads_the_prompt_without_include_prompt()
     let h = HoldHarness::new("claude");
     let check = h.logging();
     let quiet = format!("wezpup={}", check.path.display());
-    let body =
-        json!({"hook_event_name":"UserPromptSubmit", "session_id":SESSION, "prompt": AGENT_PROMPT});
+    let body = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": SESSION,
+        "prompt": AGENT_PROMPT,
+    });
     let flags = ["--strict", "--quiet-check", &quiet];
     let output = h.cli("UserPromptSubmit", &flags, &body);
     assert_ok(&output);
@@ -1146,7 +1186,7 @@ fn a_lead_tool_call_held_by_a_waiting_child_runs_no_quiet_check() {
     h.expect_act("notify", None);
     let call = json!({"tool_name":"Bash","tool_use_id":"lead_call"});
     let outcome = h.quiet("PreToolUse", call, &check.path, 330);
-    assert_eq!(disp(&outcome), "ignored");
+    assert_eq!(disposition(&outcome), "ignored");
     assert_eq!(outcome.hold_checks[0].reason, Some(NotApplicable));
     assert!(check.inputs().is_empty());
     h.expect_act("notify", None);
@@ -1190,6 +1230,8 @@ fn a_stop_the_user_has_not_seen_stays_under_an_applications_turn() {
     }
 }
 
+// An unclaimed prompt holds unseen_stop until its first tool call (when Claude
+// quiet checks can prove ownership); held stops and other publishers' stops are never carried.
 #[test]
 fn only_an_applications_turn_keeps_the_unseen_stop() {
     let h = HoldHarness::new("claude");
@@ -1234,7 +1276,7 @@ fn only_an_applications_turn_keeps_the_unseen_stop() {
         None,
         None,
         None,
-        &ns(LATE + 1),
+        &mono_ns(LATE + 1),
         unix,
     )
     .unwrap();
@@ -1377,10 +1419,12 @@ fn a_checks_json_that_is_not_used_leaves_the_event_recorded_without_its_checks()
             fs::write(p, body).unwrap();
         },
     );
+    // Rejects check names containing ':' or '=' that would misparse in CLI NAME[:MS]=PATH syntax.
     let colon = "record_invalid: checks.json names a check \"wezpup:100ms\"";
     bad_entry("UserPromptSubmit", "wezpup:100ms", None, colon);
     let eq = "record_invalid: checks.json names a check \"a=/x\"";
     bad_entry("UserPromptSubmit", "a=/x", Some(Path::new("/y")), eq);
+    // A FIFO would block a plain open without O_NONBLOCK.
     run(
         "record_invalid: checks.json is not a regular file",
         |p, _| {

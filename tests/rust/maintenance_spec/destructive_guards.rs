@@ -21,10 +21,11 @@ fn sweep_never_overwrites_a_newer_end() {
         &binding_id("claude", "session-a", launch),
         json!({
             "reason": "session_end", "event_id": Uuid::new_v4().to_string(),
-            "observed_mono_ns": mono(observation + 5), "written_at_unix_ns": mono(1_000_000_000)
+            "observed_mono_ns": mono_ns(observation + 5), "written_at_unix_ns": mono_ns(1_000_000_000)
         }),
     );
     let end_path = binding_dir.join("end.json");
+    // On the second listing (sweep's recheck), simulate a SessionEnd landing mid-decision.
     let panes = StubPanes::new(|call, _| {
         if call == 1 {
             atomic_replace(&end_path, &end).expect("hook end");
@@ -78,6 +79,7 @@ fn pane_retention_keeps_a_pane_claimed_again_during_the_decision() {
     assert!(pane.join("absence-probe.json").exists());
     setup.clock.set_monotonic(1_000 + ABSENCE_INTERVAL);
     let claim_path = pane.join("claim.json");
+    // On the first listing, simulate a new agent claiming the pane mid-decision.
     let panes = StubPanes::new(|call, _| {
         if call == 0 {
             patch_json_atomic(&claim_path, |claim| {
@@ -91,6 +93,8 @@ fn pane_retention_keeps_a_pane_claimed_again_during_the_decision() {
     assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
 }
 
+/// Moves `v2/` outside the state root behind a symlink, then checks that
+/// sweep keeps the probe untouched instead of deleting through the link.
 #[track_caller]
 fn assert_probe_kept_across_symlink(setup: &Setup, kind: &str) {
     let probe = setup.pane_dir().join("absence-probe.json");

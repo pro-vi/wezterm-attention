@@ -275,7 +275,7 @@ fn a_probe_from_before_a_restart_starts_the_count_again() {
     assert_sweep_actions(&result.details, "absence", &["first_absence"]);
     assert_json_subset(
         &read_json(&setup.pane_dir().join("absence-probe.json")),
-        &json!({"observed_mono_ns": mono(5_000), "operation_id": result.operation_id}),
+        &json!({"observed_mono_ns": mono_ns(5_000), "operation_id": result.operation_id}),
     );
 }
 
@@ -414,7 +414,7 @@ fn a_gone_socket_leaves_doctor_and_sweep_complete() {
 fn a_pane_where_reviews_were_marked_and_cleared_is_removed_once_old() {
     let setup = Setup::bound();
     apply_mark_review(&setup.env, "build").expect("mark review");
-    apply_mark_clear(&setup.env, "build", &mono(250)).expect("mark clear");
+    apply_mark_clear(&setup.env, "build", &mono_ns(250)).expect("mark clear");
     let lock = setup
         .pane_dir()
         .join("reviews")

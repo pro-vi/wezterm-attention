@@ -104,6 +104,7 @@ fn a_tab_order_rewritten_during_the_decision_is_kept() {
     let setup = Setup::bound();
     setup.processes.set(Presence::Absent);
     let path = write_tab_order(&setup.root(), 7, &[&setup.v2_marker("43")]);
+    // On the first listing, simulate a live GUI republishing the tab order mid-decision.
     let panes = StubPanes::new(|call, _| {
         if call == 0 {
             patch_json(&path, |order| order["published_at_ms"] = json!(123_456_789));

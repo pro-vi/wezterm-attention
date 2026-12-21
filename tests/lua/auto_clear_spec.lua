@@ -1,6 +1,7 @@
 local source = debug.getinfo(1, "S").source:sub(2)
 local repo_root = source:match("^(.*)/tests/lua/auto_clear_spec.lua$") or "."
 
+-- Default plugin/init.lua indicators without their trailing space.
 local MARK = {
   stop = "\u{f00c}", notify = "\u{f06a}", review = "\u{f02e}", held = "\u{f186}", quiet = "↪",
   muted = "\u{f1f6}", frames = { "\u{f167a}", "\u{f06a9}" },
@@ -8,9 +9,15 @@ local MARK = {
 local HOLD_JEV = { jev = { hold = true, answer = "waiting_on_own_work" } }
 local QUIET_WEZPUP = { wezpup = { quiet = true, answer = "wezpup_submitted" } }
 
-local function shell_quote(value) return "'" .. value:gsub("'", "'\\''") .. "'" end
-local function mkdir_p(path) assert(os.execute("mkdir -p " .. shell_quote(path)) == 0) end
-local function hex64(ch) return string.rep(ch, 64) end
+local function shell_quote(value)
+  return "'" .. value:gsub("'", "'\\''") .. "'"
+end
+local function mkdir_p(path)
+  assert(os.execute("mkdir -p " .. shell_quote(path)) == 0)
+end
+local function hex64(ch)
+  return string.rep(ch, 64)
+end
 
 local function merge(base, extra)
   for key, value in pairs(extra or {}) do base[key] = value end
@@ -38,12 +45,19 @@ local logged_errors, logged_warnings = {}, {}
 
 local function drain(list)
   local drained = {}
-  for i, message in ipairs(list) do drained[i], list[i] = message, nil end
+  for i, message in ipairs(list) do
+    drained[i] = message
+    list[i] = nil
+  end
   return drained
 end
 
-local function drain_warnings() return drain(logged_warnings) end
-local function drain_errors() return drain(logged_errors) end
+local function drain_warnings()
+  return drain(logged_warnings)
+end
+local function drain_errors()
+  return drain(logged_errors)
+end
 
 local function assert_log(drained, expected_count, needle, message)
   if expected_count then
@@ -54,7 +68,8 @@ local function assert_log(drained, expected_count, needle, message)
   end
   if needle then
     local haystack = expected_count == 1 and tostring(drained[1]) or table.concat(drained, "\n")
-    assert(haystack:find(needle, 1, true), (message or ("expected " .. needle)) .. ", got " .. haystack)
+    assert(haystack:find(needle, 1, true),
+      (message or ("expected " .. needle)) .. ", got " .. haystack)
   end
   return drained
 end
@@ -97,7 +112,8 @@ local function with_overrides(specs, callback)
 end
 
 local function with_clock(callback)
-  local real_time, offset = os.time, 0
+  local real_time = os.time
+  local offset = 0
   return with_override(os, "time", function() return real_time() + offset end, function()
     return callback(function(seconds) offset = offset + seconds end, real_time)
   end)
@@ -189,12 +205,18 @@ local function decode_json(content)
     index = index + 1
     local result = {}
     skip_space()
-    if content:sub(index, index) == "]" then index = index + 1 return result end
+    if content:sub(index, index) == "]" then
+      index = index + 1
+      return result
+    end
     while true do
       result[#result + 1] = parse_value()
       skip_space()
       local char = content:sub(index, index)
-      if char == "]" then index = index + 1 return result end
+      if char == "]" then
+        index = index + 1
+        return result
+      end
       assert(char == ",", "expected comma in JSON array")
       index = index + 1
       skip_space()
@@ -205,7 +227,10 @@ local function decode_json(content)
     index = index + 1
     local result = {}
     skip_space()
-    if content:sub(index, index) == "}" then index = index + 1 return result end
+    if content:sub(index, index) == "}" then
+      index = index + 1
+      return result
+    end
     while true do
       assert(content:sub(index, index) == '"', "expected JSON object key")
       local key = parse_string()
@@ -216,7 +241,10 @@ local function decode_json(content)
       result[key] = parse_value()
       skip_space()
       local char = content:sub(index, index)
-      if char == "}" then index = index + 1 return result end
+      if char == "}" then
+        index = index + 1
+        return result
+      end
       assert(char == ",", "expected comma in JSON object")
       index = index + 1
       skip_space()
@@ -229,9 +257,18 @@ local function decode_json(content)
     if char == '"' then return parse_string() end
     if char == "{" then return parse_object() end
     if char == "[" then return parse_array() end
-    if content:sub(index, index + 3) == "true" then index = index + 4 return true end
-    if content:sub(index, index + 4) == "false" then index = index + 5 return false end
-    if content:sub(index, index + 3) == "null" then index = index + 4 return nil end
+    if content:sub(index, index + 3) == "true" then
+      index = index + 4
+      return true
+    end
+    if content:sub(index, index + 4) == "false" then
+      index = index + 5
+      return false
+    end
+    if content:sub(index, index + 3) == "null" then
+      index = index + 4
+      return nil
+    end
     return parse_number()
   end
 
@@ -316,7 +353,8 @@ local wezterm = {
 
 package.preload.wezterm = function() return wezterm end
 
--- An integration root with the writer installed, so tests do not depend on checkout builds.
+-- Integration root with the writer installed: publication and tab source identity
+-- run only once the writer is present, so tests avoid depending on checkout builds.
 local writer_root = test_dir .. "/writer-root"
 mkdir_p(writer_root .. "/libexec")
 mkdir_p(writer_root .. "/bin")
@@ -383,7 +421,9 @@ local function read_path(path)
   return content
 end
 
-local function read_json_fixture(path) return decode_json(assert(read_path(path))) end
+local function read_json_fixture(path)
+  return decode_json(assert(read_path(path)))
+end
 
 local function read_lifecycle_fixture()
   local path = repo_root .. "/tests/fixtures/lifecycle/observations.json"
@@ -421,9 +461,12 @@ local function encode_json(value)
   table.sort(parts)
   return "{" .. table.concat(parts, ",") .. "}"
 end
+-- The plugin uses wezterm.json_encode to serialize a tab order's source.
 wezterm.json_encode = encode_json
 
-local function copy_json(value) return decode_json(encode_json(value)) end
+local function copy_json(value)
+  return decode_json(encode_json(value))
+end
 
 local function record_at(address, sample)
   local record = copy_json(SAMPLES[sample])
@@ -443,7 +486,9 @@ local function write_file(path, content)
   assert(file:close())
 end
 
-local function write_json_file(path, value) write_file(path, encode_json(value)) end
+local function write_json_file(path, value)
+  write_file(path, encode_json(value))
+end
 
 local function write_json_path(path, value)
   mkdir_p(dirname(path))
@@ -474,9 +519,13 @@ local function has_diagnostic(diagnostics, code)
   return false
 end
 
+-- Replacing realm or pane id keeps the shared fixture's incarnation in every path.
 local function materialize_state_case(address)
-  local original_realm, files = WIRE_SAMPLE.address.realm_id, protocol_fixture.state_case.files
-  local paths, directories, seen = {}, {}, {}
+  local original_realm = WIRE_SAMPLE.address.realm_id
+  local files = protocol_fixture.state_case.files
+  local paths = {}
+  local directories = {}
+  local seen = {}
   for index, entry in ipairs(files) do
     local path = entry.path
     if address then
@@ -486,13 +535,15 @@ local function materialize_state_case(address)
     path = test_dir .. "/" .. path
     local parent = dirname(path)
     if not seen[parent] then
-      directories[#directories + 1], seen[parent] = shell_quote(parent), true
+      directories[#directories + 1] = shell_quote(parent)
+      seen[parent] = true
     end
     paths[index] = path
   end
   assert(os.execute("mkdir -p " .. table.concat(directories, " ")) == 0)
   for index, entry in ipairs(files) do
-    write_json_file(paths[index], address and record_at(address, entry.sample) or SAMPLES[entry.sample])
+    write_json_file(paths[index],
+      address and record_at(address, entry.sample) or SAMPLES[entry.sample])
   end
 end
 
@@ -508,10 +559,11 @@ local function fixture_binding_dir(wire, binding_id)
     .. "/bindings/" .. (binding_id or SAMPLES.binding.binding_id)
 end
 
--- Write a child presence set; empty tables must stay JSON arrays, not {}.
+-- Harness encode_json writes empty Lua tables as {}; force empty child lists back to [].
 local function write_child_set(path, set)
   mkdir_p(dirname(path))
-  write_file(path, encode_json(set):gsub('"live":{}', '"live":[]'):gsub('"removed":{}', '"removed":[]'))
+  write_file(path,
+    encode_json(set):gsub('"live":{}', '"live":[]'):gsub('"removed":{}', '"removed":[]'))
 end
 
 local function materialize_v2_fixture(pane_id, realm_id)
@@ -540,17 +592,28 @@ local function call_with_denied_open(path, message, callback, ...)
   return ok, result
 end
 
+-- Default poll clock for fixture reads, also wired into wezterm.time.now
+-- so polls started by the plugin itself read on the same clock.
 local fixture_now = protocol_fixture.state_case.now_unix_ns
 
 local function fixture_poll_options(extra)
   return merge({ now_unix_ns = fixture_now, call_after = function() end }, extra)
 end
 
-wezterm.time = { now = function()
-  return { format_utc = function() return (fixture_now:gsub("^0+", "")) end }
-end }
+wezterm.time = {
+  now = function()
+    return {
+      format_utc = function()
+        return (fixture_now:gsub("^0+", ""))
+      end,
+    }
+  end,
+}
 
-local seeded_realm, seeded_wires = hex64("e"), {}
+-- Isolated from the shared fixture's realm ("a"), so tests seeding pane 42
+-- here never collide with materialized protocol-fixture directories.
+local seeded_realm = hex64("e")
+local seeded_wires = {}
 
 local function seeded_wire(pane_id)
   local key = tostring(pane_id)
@@ -561,13 +624,21 @@ local function seeded_wire(pane_id)
   return wire
 end
 
-local function seeded_pane_root(pane_id) return fixture_pane_dir(seeded_wire(pane_id).address) end
-local function seeded_records_root(pane_id) return fixture_binding_dir(seeded_wire(pane_id)) end
-local function seeded_key(pane_id) return internal.address_cache_key(seeded_wire(pane_id).address) end
+local function seeded_pane_root(pane_id)
+  return fixture_pane_dir(seeded_wire(pane_id).address)
+end
+local function seeded_records_root(pane_id)
+  return fixture_binding_dir(seeded_wire(pane_id))
+end
+local function seeded_key(pane_id)
+  return internal.address_cache_key(seeded_wire(pane_id).address)
+end
 local function user_review_path(pane_id)
   return seeded_pane_root(pane_id) .. "/reviews/" .. internal.sha256("user") .. ".json"
 end
-local function seeded_record(pane_id, sample) return record_at(seeded_wire(pane_id).address, sample) end
+local function seeded_record(pane_id, sample)
+  return record_at(seeded_wire(pane_id).address, sample)
+end
 
 local event_counter = 0
 local function next_event_id()
@@ -582,6 +653,7 @@ local function write_claimed_pane(dir, wire)
   local launch_root = pane_root .. "/launches/" .. wire.launch_id
   local binding_root = launch_root .. "/bindings/" .. SAMPLES.binding.binding_id
   assert(os.execute("rm -rf " .. shell_quote(pane_root)) == 0)
+  -- binding_root sits beneath every parent directory written below, so one mkdir_p suffices.
   mkdir_p(binding_root)
   write_json_file(realm_root .. "/realm.json", record_at(address, "realm"))
   write_json_file(realm_root .. "/incarnations/" .. address.incarnation_id .. "/incarnation.json",
@@ -607,7 +679,9 @@ local function write_activity(pane_id, activity_type, frame, label, extra)
     return review.event_id
   end
   local activity = seeded_record(pane_id, "activity")
-  activity.type, activity.label, activity.frame = activity_type, label, frame
+  activity.type = activity_type
+  activity.label = label
+  activity.frame = frame
   activity.event_id = next_event_id()
   activity.observed_mono_ns = string.format("%020d", 3000000000 + event_counter)
   merge(activity, extra)
@@ -618,14 +692,17 @@ end
 local function activity_exists(pane_id)
   return path_exists(seeded_records_root(pane_id) .. "/activity.json")
 end
-local function clear_activity(pane_id) os.remove(seeded_records_root(pane_id) .. "/activity.json") end
+local function clear_activity(pane_id)
+  os.remove(seeded_records_root(pane_id) .. "/activity.json")
+end
 local function acknowledgement_exists(pane_id)
   return path_exists(seeded_records_root(pane_id) .. "/ack.json")
 end
 
 local function write_acknowledgement(pane_id, event_id)
   local ack = seeded_record(pane_id, "acknowledgement")
-  ack.activity_event_id, ack.event_id = event_id, next_event_id()
+  ack.activity_event_id = event_id
+  ack.event_id = next_event_id()
   write_json_path(seeded_records_root(pane_id) .. "/ack.json", ack)
 end
 
@@ -675,9 +752,12 @@ local function plugin_arguments(argv)
 end
 
 local function parse_address_flags(arguments)
-  local function flag(name) return assert(arguments:match("%-%-" .. name .. " (%S+)"), name) end
+  local function flag(name)
+    return assert(arguments:match("%-%-" .. name .. " (%S+)"), name)
+  end
   local address = {
-    realm_id = flag("realm%-id"), incarnation_id = flag("incarnation%-id"), pane_id = flag("pane%-id"),
+    realm_id = flag("realm%-id"), incarnation_id = flag("incarnation%-id"),
+    pane_id = flag("pane%-id"),
   }
   return address, flag
 end
@@ -696,7 +776,8 @@ local function flag_answer(argv)
   local disposition = "applied"
   if change == "set" then
     local record = copy_json(SAMPLES[flag_files[flag].sample])
-    record.address, record.event_id = address, next_event_id()
+    record.address = address
+    record.event_id = next_event_id()
     write_json_path(path, record)
   elseif path_exists(path) then
     os.remove(path)
@@ -708,6 +789,8 @@ end
 
 mux_pane = function(pane_id, spec)
   spec = spec or {}
+  -- Models a handle whose mux entry vanished: pane_id() still answers from
+  -- the handle while domain, user vars, and title fail through the mux.
   if spec.unresolvable then
     return {
       pane_id = function() return pane_id end,
@@ -730,6 +813,8 @@ mux_pane = function(pane_id, spec)
   }
 end
 
+-- Bare numeric ids resolve as local panes unless seeded in seeded_wires,
+-- in which case they stand for a "unix" mux-client pane publishing that wire.
 local function pane_from_entry(entry)
   local seeded = type(entry) ~= "table" and seeded_wires[tostring(entry)]
   if seeded then return mux_pane(entry, { domain = "unix", attention = seeded }) end
@@ -740,20 +825,32 @@ end
 local function pane_view(entry, instance)
   return (instance or attention).get_attention_view(pane_from_entry(entry))
 end
-local function gui_pane(pane_id) return { pane_id = pane_id, title = "pane-" .. pane_id } end
-local function mux_tab(tab_id, panes) return { tab_id = tab_id, panes = panes } end
-local function gone_tab(tab_id) return { tab_id = tab_id, gone = true } end
+local function gui_pane(pane_id)
+  return { pane_id = pane_id, title = "pane-" .. pane_id }
+end
+local function mux_tab(tab_id, panes)
+  return { tab_id = tab_id, panes = panes }
+end
+local function gone_tab(tab_id)
+  return { tab_id = tab_id, gone = true }
+end
 
 local next_window_id = 0
 
 local function window_double(spec)
   next_window_id = next_window_id + 1
-  local assigned_window_id, mux_tabs = spec.window_id or next_window_id, {}
-  -- Tabs are either a pane list, mux_tab(id, panes), or gone_tab(id) (panes() raises).
+  local assigned_window_id = spec.window_id or next_window_id
+  local mux_tabs = {}
+  -- Tab entries: pane list, mux_tab(id, panes) for stable ids across polls, or
+  -- gone_tab(id) (WezTerm keeps the tab listed after mux drop: tab_id works, panes() raises).
   for index, entry in ipairs(spec.tabs or {}) do
-    local tab_id, pane_ids, gone = index, entry, false
+    local tab_id = index
+    local pane_ids = entry
+    local gone = false
     if type(entry) == "table" and entry.tab_id then
-      tab_id, pane_ids, gone = entry.tab_id, entry.panes or {}, entry.gone or false
+      tab_id = entry.tab_id
+      pane_ids = entry.panes or {}
+      gone = entry.gone or false
     end
     local panes = {}
     if not gone then
@@ -768,14 +865,19 @@ local function window_double(spec)
     }
   end
 
-  local w = { actions = {}, status_writes = {}, title_writes = {}, active_pane_calls = 0, action_calls = 0 }
+  local w = { actions = {}, status_writes = {}, title_writes = {}, active_pane_calls = 0,
+    action_calls = 0 }
   local mux_window = {
     tabs = function() return mux_tabs end, window_id = function() return assigned_window_id end,
   }
   mux_windows_by_id[assigned_window_id] = mux_window
 
-  function w.mux_window() return mux_window end
-  function w.window_id() return assigned_window_id end
+  function w.mux_window()
+    return mux_window
+  end
+  function w.window_id()
+    return assigned_window_id
+  end
   function w.is_focused()
     if spec.on_focus_check then spec.on_focus_check() end
     return spec.focused == true
@@ -790,9 +892,15 @@ local function window_double(spec)
     w.actions[#w.actions + 1] = { action = action, pane_id = pane and pane:pane_id() }
     if spec.on_action then spec.on_action(w, action, pane) end
   end
-  function w.set_left_status(_, text) w.status_writes[#w.status_writes + 1] = text end
-  function w.set_right_status(_, text) w.status_writes[#w.status_writes + 1] = text end
-  function w.set_title(_, text) w.title_writes[#w.title_writes + 1] = text end
+  function w.set_left_status(_, text)
+    w.status_writes[#w.status_writes + 1] = text
+  end
+  function w.set_right_status(_, text)
+    w.status_writes[#w.status_writes + 1] = text
+  end
+  function w.set_title(_, text)
+    w.title_writes[#w.title_writes + 1] = text
+  end
   return w
 end
 
@@ -843,7 +951,8 @@ end
 local function read_v2_view(pane_id, wire, now)
   local pane = mux_pane(pane_id, { domain = "unix", attention = wire or WIRE_SAMPLE })
   local read = internal.resolve_pane_read(pane)
-  return internal.read_attention_view(read, now or fixture_now, { dir = test_dir, glob = wezterm.glob })
+  return internal.read_attention_view(read, now or fixture_now,
+    { dir = test_dir, glob = wezterm.glob })
 end
 
 local function cached_view(target, instance)
@@ -873,7 +982,8 @@ local function poll_focused(spec)
 end
 
 local function tab(active_pane_id, sibling_pane_id, is_active)
-  local active_pane, sibling_pane = gui_pane(active_pane_id), gui_pane(sibling_pane_id)
+  local active_pane = gui_pane(active_pane_id)
+  local sibling_pane = gui_pane(sibling_pane_id)
   return {
     active_pane = active_pane, is_active = is_active,
     panes = { active_pane, sibling_pane }, tab_index = 0,
@@ -892,7 +1002,8 @@ end
 local function press_flag_key(config, key, window, target, answer)
   local entry = key_entry(config, key)
   local action = assert(entry and entry.action, key .. " key was not registered")
-  return with_plugin_command(answer or flag_answer, function() action(window, pane_from_entry(target)) end)
+  return with_plugin_command(answer or flag_answer,
+    function() action(window, pane_from_entry(target)) end)
 end
 
 local passed, failed = 0, 0
@@ -901,10 +1012,13 @@ local function test(name, callback)
   drain_errors()
   drain_warnings()
   for key in pairs(mux_windows_by_id) do mux_windows_by_id[key] = nil end
+  -- A silent command flags the whole plugin until a later answer arrives;
+  -- reset it per test so one failure cannot leak into the next.
   attention._writer_outdated = false
   local ok, err = pcall(callback)
   if ok and #logged_errors > 0 then
-    ok, err = false, "unexpected wezterm.log_error: " .. tostring(logged_errors[1])
+    ok = false
+    err = "unexpected wezterm.log_error: " .. tostring(logged_errors[1])
   end
   if ok then
     passed = passed + 1
@@ -924,7 +1038,9 @@ test("held turn ends keep a fixed indicator and cannot be automatically acknowle
   local w = pane_window(pane_id, true)
   local spawned = with_override(attention, "_active_acknowledge_set",
     { stop = true, thinking = true, notify = true }, function()
-      return with_plugin_command(function() error("held activity tried to acknowledge") end, function()
+      return with_plugin_command(
+        function() error("held activity tried to acknowledge") end,
+        function()
         poll_win(w, { now_ms = 1000 })
         poll_win(w, { now_ms = 2000 })
       end)
@@ -961,7 +1077,9 @@ test("generated thinking frames are stable inside one wall-clock bucket", functi
     poll_win(w, { now_ms = ms })
     return select(2, get_attention(731))
   end
-  local f0, f1, f2 = frame_at(1000), frame_at(1500), frame_at(1999)
+  local f0 = frame_at(1000)
+  local f1 = frame_at(1500)
+  local f2 = frame_at(1999)
   assert(f0 == 1 and f1 == 1 and f2 == 1,
     "one bucket should keep one frame but got " .. f0 .. "," .. f1 .. "," .. f2)
   local next_frame = frame_at(2000)
@@ -974,7 +1092,8 @@ test("time-derived frames preserve the public get_attention return shape", funct
   local w = poll_win(pane_window(732), { now_ms = 3000 })
   local state, frame = get_attention(732)
   assert(state == "thinking", "the first return remains the marker type")
-  assert(frame == 3 % #MARK.frames, "the second return remains the derived frame, got " .. tostring(frame))
+  assert(frame == 3 % #MARK.frames,
+    "the second return remains the derived frame, got " .. tostring(frame))
   local view = assert(pane_view(732), "the pane has a view")
   assert(view.type == state and view.frame == frame,
     "the view carries the same type and frame, got " .. tostring(view.frame))
@@ -1015,7 +1134,8 @@ test("the tab renders the highest-priority pane, sibling included", function()
   local rendered = format_tab_title(tab(111, 112, true))
   assert(type(rendered) == "table", "an attention tab should carry a tint")
   assert(rendered[1].Background.Color == "#12271c", "tint should be the stop color")
-  assert(rendered[2].Text:find(MARK.stop .. " ", 1, true), "stop outranks review and should be shown")
+  assert(rendered[2].Text:find(MARK.stop .. " ", 1, true),
+    "stop outranks review and should be shown")
 end)
 
 test("both renderers project the same attention for the same tab", function()
@@ -1033,7 +1153,8 @@ test("both renderers project the same attention for the same tab", function()
     "both renderers should tint the tab")
   assert(default_rendered[1].Background.Color == wrapped_rendered[1].Background.Color,
     "both renderers should pick the same tint")
-  assert(default_rendered[2].Text:find(MARK.stop .. " ", 1, true), "default renderer should show stop")
+  assert(default_rendered[2].Text:find(MARK.stop .. " ", 1, true),
+    "default renderer should show stop")
   assert(wrapped_rendered[2].Text:find(MARK.stop .. " ", 1, true), "wrapper should show stop")
   assert(wrapper_attention[1] == MARK.stop .. " " and wrapper_attention[2] == "stop"
     and wrapper_attention[3] == "#12271c",
@@ -1051,9 +1172,11 @@ test("a percentage on the active pane draws WezTerm's gauge before the base, in 
   assert(rendered[2].Foreground.AnsiColor == "Green", "a percentage is green")
   assert(rendered[3].Text == "\u{f0aa0} ", "37% is WezTerm's 37.5% slice")
   assert(rendered[4].Foreground == "Default", "the color stops after the gauge")
-  assert(rendered[5].Text == "pane-761 ", "the base follows the gauge, got " .. tostring(rendered[5].Text))
+  assert(rendered[5].Text == "pane-761 ",
+    "the base follows the gauge, got " .. tostring(rendered[5].Text))
   local wrapped = attention.wrap_title_formatter(function() return "base" end)(drawn)
-  assert(wrapped[3].Text == "\u{f0aa0} " and wrapped[5].Text == "base ", "a manual renderer draws it too")
+  assert(wrapped[3].Text == "\u{f0aa0} " and wrapped[5].Text == "base ",
+    "a manual renderer draws it too")
 end)
 
 test("the gauge uses WezTerm's percentage bands", function()
@@ -1075,7 +1198,8 @@ test("an error draws the gauge red and the tab keeps its attention tint", functi
   drawn.active_pane.progress = { Error = 0 }
   local rendered = format_tab_title(drawn)
   assert(rendered[1].Background.Color == "#12271c", "the stop tint stays")
-  assert(rendered[2].Text:find(MARK.stop .. " ", 1, true), "the attention indicator stays before the gauge")
+  assert(rendered[2].Text:find(MARK.stop .. " ", 1, true),
+    "the attention indicator stays before the gauge")
   assert(rendered[3].Foreground.AnsiColor == "Red", "an error is red")
   assert(rendered[4].Text == "\u{f0130} ", "an error at 0% is the empty circle")
 end)
@@ -1108,7 +1232,8 @@ test("a pane that raises on its missing progress field still gets its title", fu
   assert(format_tab_title(raising) == format_tab_title(plain),
     "the title is the one a pane with no progress gets")
   local base = function() return "base" end
-  assert(attention.wrap_title_formatter(base)(raising) == attention.wrap_title_formatter(base)(plain),
+  assert(attention.wrap_title_formatter(base)(raising)
+      == attention.wrap_title_formatter(base)(plain),
     "a manual renderer keeps its title too")
 end)
 
@@ -1122,9 +1247,11 @@ test("visible_attention resolves a tab from its GUI pane ids as the renderer doe
   assert(rendered[2].Text:find(visible.indicator, 1, true), "the renderer draws the same indicator")
   assert(visible.glyph == MARK.notify,
     "the glyph is the notify indicator without its space, got " .. tostring(visible.glyph))
-  assert(type(visible.priority) == "number" and visible.priority > 0, "a typed tab carries its priority")
+  assert(type(visible.priority) == "number" and visible.priority > 0,
+    "a typed tab carries its priority")
   local none = attention.visible_attention({ 799 })
-  assert(none.type == nil and none.glyph == "" and none.priority == -1, "an unwalked pane gives nothing")
+  assert(none.type == nil and none.glyph == "" and none.priority == -1,
+    "an unwalked pane gives nothing")
 end)
 
 test("a thinking tab's glyph is its first frame whatever frame the spinner is on", function()
@@ -1140,6 +1267,8 @@ end)
 
 -- ── Publishing the drawn tab order ─────────────────────────────────────────
 
+-- WezTerm passes TabInformation as userdata, not a table; LuaJIT's newproxy
+-- reproduces type() == "userdata" with __index field reads.
 local function as_userdata(fields)
   assert(newproxy, "the harness needs newproxy to stand in for TabInformation")
   local proxy = newproxy(true)
@@ -1147,6 +1276,8 @@ local function as_userdata(fields)
   return proxy
 end
 
+-- GUI tab double carrying WezTerm's window_id and tab_id alongside the drawn
+-- tab_index, which diverge when tabs are reordered or closed.
 local function gui_tab(spec, tab_id, pane_ids, extra)
   if type(spec) == "number" then
     spec = merge({ window_id = spec, tab_id = tab_id, panes = pane_ids }, extra)
@@ -1155,9 +1286,11 @@ local function gui_tab(spec, tab_id, pane_ids, extra)
   for index, pane_id in ipairs(spec.panes) do panes[index] = gui_pane(pane_id) end
   local tab_obj = as_userdata({
     tab_id = spec.tab_id, window_id = spec.window_id, tab_index = spec.tab_index or 0,
-    is_active = spec.is_active == true, active_pane = panes[1], panes = panes, tab_title = spec.tab_title,
+    is_active = spec.is_active == true, active_pane = panes[1], panes = panes,
+    tab_title = spec.tab_title,
   })
-  assert(type(tab_obj) == "userdata", "the double must be userdata, the way WezTerm's TabInformation is")
+  assert(type(tab_obj) == "userdata",
+    "the double must be userdata, the way WezTerm's TabInformation is")
   return tab_obj
 end
 
@@ -1167,7 +1300,8 @@ local function draw_single(window_id, tab_id, panes, extra, handler)
 end
 
 local function tab_order_path(window_id, incarnation)
-  local prefix = incarnation and (#incarnation == 64 and incarnation or hex64(incarnation)) .. "-" or ""
+  local prefix = incarnation and (#incarnation == 64 and incarnation or hex64(incarnation))
+    .. "-" or ""
   return test_dir .. "/tabs/" .. prefix .. window_id .. ".json"
 end
 
@@ -1185,14 +1319,18 @@ local function rendered_text(rendered)
 end
 
 local function tab_source_response(socket, incarnation)
-  local inc = incarnation and (#incarnation == 64 and incarnation or hex64(incarnation)) or hex64("a")
+  local inc = incarnation
+    and (#incarnation == 64 and incarnation or hex64(incarnation)) or hex64("a")
   return '{"schema":1,"command":"tab-source","status":"ok","complete":true,"result":{'
     .. '"socket_path":' .. encode_json_string(socket) .. ',"realm_id":"' .. internal.sha256(socket)
     .. '","incarnation_id":"' .. inc .. '"},"diagnostics":[]}'
 end
 
-local function tab_source_from_command(argv) return true, tab_source_response(argv[4]), "" end
+local function tab_source_from_command(argv)
+  return true, tab_source_response(argv[4]), ""
+end
 
+-- Expose WEZTERM_UNIX_SOCKET (stripped at startup) so tab-source acquisition runs.
 local function with_gui_socket(socket, callback)
   local real_getenv = os.getenv
   return with_override(os, "getenv", function(name)
@@ -1202,7 +1340,8 @@ local function with_gui_socket(socket, callback)
 end
 
 local function with_tab_source(run_fn, callback, socket)
-  local real_getenv, specs = os.getenv, {}
+  local real_getenv = os.getenv
+  local specs = {}
   if run_fn then specs[#specs + 1] = { wezterm, "run_child_process", run_fn } end
   if socket then
     specs[#specs + 1] = { os, "getenv", function(name)
@@ -1219,14 +1358,17 @@ end
 test("tab source parsing refuses when the plugin manifest is unavailable", function()
   local function unloaded_manifest_runtime(values)
     values.protocol_api = { now_ms = function() return os.time() * 1000 end }
-    values.overlays, values.reader, values.titles = { report_error_once = function() end }, {}, {}
+    values.overlays = { report_error_once = function() end }
+    values.reader = {}
+    values.titles = {}
     return dofile(repo_root .. "/plugin/runtime.lua")().bind(values)
   end
   local degraded = unloaded_manifest_runtime({ M = {} })
   assert(degraded.parse_tab_source_response(tab_source_response("/test/gui.sock")) == nil)
   local writer = unloaded_manifest_runtime({
     M = { _active_integration_root = writer_root, _active_writer_installed = true },
-    wezterm = { run_child_process = function() return true, tab_source_response("/test/gui.sock"), "" end },
+    wezterm = { run_child_process = function() return true, tab_source_response("/test/gui.sock"),
+      "" end },
   })
   writer.acquire_tab_source("/test/gui.sock")
   assert(writer.tab_source_status() == "unavailable")
@@ -1264,7 +1406,8 @@ test("a failed source acquisition backs off before it runs again", function()
     internal.acquire_tab_source("/test/failed.sock")
     assert(calls == 1 and internal.tab_source() == nil, "retry waits for its backoff")
     local sample = tab_source_response("/test/gui.sock")
-    assert(not internal.parse_tab_source_response(sample:gsub('"complete":true', '"complete":false')))
+    assert(not internal.parse_tab_source_response(
+      sample:gsub('"complete":true', '"complete":false')))
     assert(not internal.parse_tab_source_response(sample:gsub('"realm_id":"[a-f0-9]+"',
       '"realm_id":"' .. hex64("0") .. '"')))
     assert(not internal.parse_tab_source_response("{}"))
@@ -1273,7 +1416,8 @@ test("a failed source acquisition backs off before it runs again", function()
 end)
 
 test("a window drawn before its source is answered is published once, under the source", function()
-  local file, before_draw = tab_order_path(9793, "a"), math.floor(os.time() * 1000)
+  local file = tab_order_path(9793, "a")
+  local before_draw = math.floor(os.time() * 1000)
   with_tab_source(tab_source_from_command, function()
     draw_single(9793, 9794, { 9795 })
     assert(not path_exists(tab_order_path(9793)) and not path_exists(file),
@@ -1281,7 +1425,8 @@ test("a window drawn before its source is answered is published once, under the 
     internal.acquire_tab_source("/test/gui.sock")
     local publication = assert(read_tab_order(9793, "a"), "the held draw is published")
     assert(publication.schema == 2 and publication.source.socket_path == "/test/gui.sock")
-    assert(publication.published_at_ms >= before_draw and publication.published_at_ms <= os.time() * 1000,
+    assert(publication.published_at_ms >= before_draw
+        and publication.published_at_ms <= os.time() * 1000,
       "the file says when the bar drew it")
     assert(not path_exists(tab_order_path(9793)), "the unsourced name was never written")
     local foreign = tab_order_path(9793, "b")
@@ -1295,7 +1440,8 @@ test("a window drawn before its source is answered is published once, under the 
 end)
 
 test("a window drawn while a failed source run waits for its retry is published under the source", function()
-  local calls, drawn = 0, gui_tab(9837, 9838, { 9839 })
+  local calls = 0
+  local drawn = gui_tab(9837, 9838, { 9839 })
   with_clock(function(advance)
     with_tab_source(function(args)
       calls = calls + 1
@@ -1311,7 +1457,8 @@ test("a window drawn while a failed source run waits for its retry is published 
     end, "/test/retried.sock")
   end)
   assert(calls == 2, "the retry ran, got " .. calls)
-  local publication = assert(read_tab_order(9837, "a"), "the held draw is published under the source")
+  local publication = assert(read_tab_order(9837, "a"),
+    "the held draw is published under the source")
   assert(publication.schema == 2 and publication.source.socket_path == "/test/retried.sock")
   assert(not path_exists(tab_order_path(9837)), "the unsourced name was never written")
   assert_errors_contain("wait for a retry", 1, "the failure is logged once")
@@ -1334,7 +1481,8 @@ test("a held tab order is published without a source once every retry has failed
         internal.acquire_tab_source("/test/never-answers.sock")
       end
       assert(calls == 5, "every retry ran, got " .. calls)
-      local publication = assert(read_tab_order(9843), "the held draw is published once no retry is left")
+      local publication = assert(read_tab_order(9843),
+        "the held draw is published once no retry is left")
       assert(publication.schema == 1 and publication.source == nil)
       answer = true
       advance(300)
@@ -1344,10 +1492,12 @@ test("a held tab order is published without a source once every retry has failed
     end, "/test/never-answers.sock")
   end)
   local sourced_later = tab_order_path(9846, "a")
-  assert(path_exists(sourced_later), "a window first drawn after the answer is published under the source")
+  assert(path_exists(sourced_later),
+    "a window first drawn after the answer is published under the source")
   local errors = assert_errors_contain("without source identity", 2,
     "the unsourced publication is logged once")
-  assert(errors[2]:find("without source identity", 1, true), "the unsourced publication is logged once")
+  assert(errors[2]:find("without source identity", 1, true),
+    "the unsourced publication is logged once")
   os.remove(tab_order_path(9843))
   os.remove(sourced_later)
 end)
@@ -1377,7 +1527,8 @@ test("a legacy tab order this process never wrote survives its window's sourced 
 end)
 
 test("a window first published without a source keeps that one file after the source arrives", function()
-  local drawn, legacy = gui_tab(9830, 9831, { 9832 }), tab_order_path(9830)
+  local drawn = gui_tab(9830, 9831, { 9832 })
+  local legacy = tab_order_path(9830)
   with_tab_source(nil, function()
     format_tab_title(drawn, { drawn })
     assert(path_exists(legacy), "with no source to wait for, the first draw publishes unsourced")
@@ -1401,6 +1552,7 @@ test("a window first published without a source keeps that one file after the so
 end)
 
 test("a config reload moves a window to its sourced tab order and removes its own unsourced one", function()
+  -- Without an installed writer the plugin has no source to wait for and publishes unsourced.
   local bare_root = test_dir .. "/root-before-install"
   mkdir_p(bare_root)
   load_test_plugin({ integration_root = bare_root })
@@ -1418,7 +1570,8 @@ test("a config reload moves a window to its sourced tab order and removes its ow
     draw_after(own, { own })
     draw_after(rewritten, { rewritten })
   end)
-  local owned_path, rewritten_path = tab_order_path(9870, "a"), tab_order_path(9873, "a")
+  local owned_path = tab_order_path(9870, "a")
+  local rewritten_path = tab_order_path(9873, "a")
   assert(path_exists(owned_path) and path_exists(rewritten_path),
     "after the reload both windows are published under the source")
   assert(not path_exists(tab_order_path(9870)),
@@ -1441,6 +1594,7 @@ local function tab_orders_naming(window_id, pane_id)
 end
 
 test("two GUIs drawing the same window id never remove each other's tab order", function()
+  -- Second GUI has no writer/source, so it shares the unsourced path (window ids restart per GUI).
   local other_root = test_dir .. "/root-without-writer"
   mkdir_p(other_root)
   local other = load_test_plugin({ integration_root = other_root })
@@ -1448,10 +1602,14 @@ test("two GUIs drawing the same window id never remove each other's tab order", 
   drain_warnings()
   poll({ 9862 })
   other.poll(pane_window(9863))
-  local mine, theirs = gui_tab(9860, 9861, { 9862 }), gui_tab(9860, 9861, { 9863 })
-  local shared, sourced = tab_order_path(9860), tab_order_path(9860, "a")
-  local other_drew, real_remove = false, os.remove
+  local mine = gui_tab(9860, 9861, { 9862 })
+  local theirs = gui_tab(9860, 9861, { 9863 })
+  local shared = tab_order_path(9860)
+  local sourced = tab_order_path(9860, "a")
+  local other_drew = false
+  local real_remove = os.remove
   with_tab_source(tab_source_from_command, function()
+    -- Race: the other GUI rewrites the shared path between this process's read and remove.
     with_override(os, "remove", function(target)
       if target == shared and not other_drew then
         other_drew = true
@@ -1473,7 +1631,8 @@ test("two GUIs drawing the same window id never remove each other's tab order", 
     "the other GUI's tab order must survive this one's draws")
   assert(path_exists(sourced), "this GUI's window is published under its source")
   local listed = tab_orders_naming(9860, 9862)
-  assert(#listed == 1 and listed[1] == sourced, "this GUI's window must be listed once, got " .. #listed)
+  assert(#listed == 1 and listed[1] == sourced,
+    "this GUI's window must be listed once, got " .. #listed)
   os.remove(shared)
   os.remove(sourced)
 end)
@@ -1494,10 +1653,12 @@ end)
 test("a window publishes its drawn order once every one of its tabs is drawn", function()
   write_activity(9820, "stop")
   poll({ 9820, 9821 })
-  local first, second = gui_tab(9800, 9810, { 9820 }), gui_tab(9800, 9811, { 9821 }, { tab_index = 1 })
+  local first = gui_tab(9800, 9810, { 9820 })
+  local second = gui_tab(9800, 9811, { 9821 }, { tab_index = 1 })
   local bar = { first, second }
   local first_drawn = format_tab_title(first, bar)
-  assert(not path_exists(tab_order_path(9800)), "a window with a tab still undrawn publishes nothing")
+  assert(not path_exists(tab_order_path(9800)),
+    "a window with a tab still undrawn publishes nothing")
   local second_drawn = format_tab_title(second, bar)
   local published = assert(read_tab_order(9800), "the drawn window should be published")
   assert(published.schema == 1, "the file carries its own schema")
@@ -1507,21 +1668,26 @@ test("a window publishes its drawn order once every one of its tabs is drawn", f
   assert(published.tabs[1].number == 1 and published.tabs[2].number == 2,
     "the numbers are the ones the bar draws")
   assert(published.tabs[1].text == rendered_text(first_drawn)
-      and published.tabs[2].text == rendered_text(second_drawn), "the text is what those calls drew")
-  assert(published.tabs[1].marker_ids[1] == seeded_key(9820) and published.tabs[2].marker_ids[1] == "9821",
+      and published.tabs[2].text == rendered_text(second_drawn),
+      "the text is what those calls drew")
+  assert(published.tabs[1].marker_ids[1] == seeded_key(9820)
+      and published.tabs[2].marker_ids[1] == "9821",
     "each tab carries the keys its panes are cached under")
+  -- Byte-for-byte check: the external reader requires sorted keys and unquoted integers.
   assert(read_path(tab_order_path(9800)) == string.format(
     '{"published_at_ms":%d,"schema":1,"tabs":['
       .. '{"marker_ids":["' .. seeded_key(9820) .. '"],"number":1,"text":%s},'
       .. '{"marker_ids":["9821"],"number":2,"text":%s}],"window_id":9800}\n',
     published.published_at_ms, encode_json_string(published.tabs[1].text),
-    encode_json_string(published.tabs[2].text)), "the published bytes are sorted keys and unquoted integers")
+    encode_json_string(published.tabs[2].text)),
+    "the published bytes are sorted keys and unquoted integers")
 end)
 
 test("a redraw that draws the same thing writes no file", function()
   write_activity(9822, "stop")
   poll({ 9822 })
-  local first, second = gui_tab(9801, 9812, { 9822 }), gui_tab(9801, 9813, { 9823 }, { tab_index = 1 })
+  local first = gui_tab(9801, 9812, { 9822 })
+  local second = gui_tab(9801, 9813, { 9823 }, { tab_index = 1 })
   local bar = { first, second }
   format_tab_title(first, bar)
   format_tab_title(second, bar)
@@ -1535,8 +1701,10 @@ test("a redraw that draws the same thing writes no file", function()
   format_tab_title(first, bar)
   local changed_drawn = format_tab_title(second, bar)
   local published = assert(read_tab_order(9801), "a changed bar publishes the whole window again")
-  assert(published.tabs[2].text == rendered_text(changed_drawn), "the republished text is the changed one")
-  assert(published.tabs[2].text:find(MARK.notify .. " ", 1, true), "the changed tab draws the notify glyph")
+  assert(published.tabs[2].text == rendered_text(changed_drawn),
+    "the republished text is the changed one")
+  assert(published.tabs[2].text:find(MARK.notify .. " ", 1, true),
+    "the changed tab draws the notify glyph")
 end)
 
 test("the published ids are the translated ones, not the window's local ids", function()
@@ -1545,33 +1713,43 @@ test("the published ids are the translated ones, not the window's local ids", fu
   draw_single(9802, 9814, { 9830 })
   local published = assert(read_tab_order(9802), "the window should be published")
   assert(published.tabs[1].marker_ids[1] == "9840",
-    "a mux client's tab carries the published pane id, got " .. tostring(published.tabs[1].marker_ids[1]))
+    "a mux client's tab carries the published pane id, got "
+      .. tostring(published.tabs[1].marker_ids[1]))
 end)
 
 test("a zoomed tab publishes every pane and draws the mark of a pane the zoom hides", function()
   write_activity(9852, "stop")
+  -- The mux tab holds both panes; WezTerm hands format-tab-title only the zoomed one.
   poll_tabs(9850, { mux_tab(9851, { 9852, 9853 }) }, { now_unix_ns = fixture_now })
   local drawn, zoomed = draw_single(9850, 9851, { 9853 })
   local rendered = rendered_text(drawn)
   local ids = assert(read_tab_order(9850), "the window should be published").tabs[1].marker_ids
   assert(#ids == 2 and ids[1] == seeded_key(9852) and ids[2] == "9853",
     "the published tab names both panes in the mux's order, got " .. encode_json(ids))
-  assert(rendered:find(MARK.stop, 1, true), "the bar should draw the hidden pane's mark, got " .. rendered)
-  local wrapped = rendered_text(attention.wrap_title_formatter(function() return "base" end)(zoomed))
+  assert(rendered:find(MARK.stop, 1, true),
+    "the bar should draw the hidden pane's mark, got " .. rendered)
+  local wrapped = rendered_text(
+    attention.wrap_title_formatter(function() return "base" end)(zoomed))
   assert(wrapped:find(MARK.stop, 1, true),
     "a wrapped title formatter should draw the hidden pane's mark, got " .. wrapped)
 end)
 
 test("a mux-client pane drawn before any poll shows no other pane's attention", function()
   write_activity(9746, "stop")
+  -- Poll twice so pane 9747's settled title locks in under marker id 9746.
   for _ = 1, 2 do
-    attention.poll(pane_window({ id = 9747, published = 9746, domain = "unix", title = "server-job" }))
+    attention.poll(pane_window({
+      id = 9747, published = 9746, domain = "unix", title = "server-job",
+    }))
   end
+  -- Distinct unpolled client pane whose GUI-local id happens to be 9746.
   pane_window({ id = 9746, domain = "unix" }, { window_id = 9748 })
   local text = rendered_text(draw_single(9748, 9749, { 9746 }))
-  assert(not text:find(MARK.stop, 1, true), "the local number names another pane's markers, got " .. text)
+  assert(not text:find(MARK.stop, 1, true),
+    "the local number names another pane's markers, got " .. text)
   assert(not text:find("server-job", 1, true), "nor the other pane's settled title, got " .. text)
-  assert(#assert(read_tab_order(9748)).tabs[1].marker_ids == 0, "and is not published as this tab's")
+  assert(#assert(read_tab_order(9748)).tabs[1].marker_ids == 0,
+    "and is not published as this tab's")
   os.remove(test_dir .. "/9746")
 end)
 
@@ -1581,7 +1759,8 @@ test("two windows publish their own orders into their own files", function()
   poll({ 9824, 9825, 9826 })
   draw_single(9803, 9815, { 9824 })
   format_tab_title(right_first, { right_first, right_second })
-  assert(not path_exists(tab_order_path(9804)), "one window's complete bar does not complete another's")
+  assert(not path_exists(tab_order_path(9804)),
+    "one window's complete bar does not complete another's")
   format_tab_title(right_second, { right_first, right_second })
   local one = assert(read_tab_order(9803), "the one-tab window should be published")
   local two = assert(read_tab_order(9804), "the two-tab window should be published")
@@ -1595,10 +1774,14 @@ local function publish_window(window_id, tab_id, pane_id)
   assert(path_exists(tab_order_path(window_id)), "the window should be published")
 end
 
+-- A closed window's own bar never redraws, so a surviving window's poll
+-- detects closure from both gui_windows() and mux.all_windows().
 local function poll_with_inventory(polling_window_id, live_window_ids)
   for id in pairs(mux_windows_by_id) do mux_windows_by_id[id] = nil end
   local live = {}
-  for index, id in ipairs(live_window_ids) do live[index] = window_double({ window_id = id, tabs = {} }) end
+  for index, id in ipairs(live_window_ids) do
+    live[index] = window_double({ window_id = id, tabs = {} })
+  end
   attention.poll(pane_window(9899, { window_id = polling_window_id }),
     { gui_windows = function() return live end })
 end
@@ -1656,9 +1839,11 @@ end)
 
 -- ── Focus-aware acknowledgement ─────────────────────────────────────────────
 
+-- Mirrors the real command's lock check: writes ack.json only if event_id is still current.
 local function acknowledge_in(dir, arguments)
   local address, flag = parse_address_flags(arguments)
-  local launch_id, event_id = flag("launch%-id"), flag("activity%-event%-id")
+  local launch_id = flag("launch%-id")
+  local event_id = flag("activity%-event%-id")
   local launch_root = fixture_pane_dir(address, dir) .. "/launches/" .. launch_id
   local binding_id = decode_json(read_path(launch_root .. "/current-binding.json")).binding_id
   local records_root = launch_root .. "/bindings/" .. binding_id
@@ -1681,7 +1866,8 @@ end
 
 local function poll_acks(spec)
   local window
-  local spawned = with_plugin_command(acknowledging_answer, function() window = poll_focused(spec) end)
+  local spawned = with_plugin_command(acknowledging_answer,
+    function() window = poll_focused(spec) end)
   return spawned, window
 end
 
@@ -1702,7 +1888,8 @@ test("a focused poll acknowledges only the active pane", function()
   assert(activity_exists(801), "acknowledgement must never remove the activity")
   assert(get_attention(801) == nil, "the acknowledged activity is gone from the tab at once")
   assert(get_attention(802) == "stop", "the sibling cache entry should remain")
-  assert(#w.status_writes == 0 and #w.title_writes == 0, "the plugin must not write status or title text")
+  assert(#w.status_writes == 0 and #w.title_writes == 0,
+    "the plugin must not write status or title text")
 end)
 
 test("an unfocused poll acknowledges nothing and performs no action", function()
@@ -1721,9 +1908,11 @@ test("visiting the sibling pane acknowledges its activity", function()
   poll_acks({ panes = { 401, 402 }, active_pane_id = 401 })
   assert(not acknowledgement_exists(402), "the unvisited sibling is not acknowledged")
   local spawned = poll_acks({ panes = { 401, 402 }, active_pane_id = 402 })
-  assert(#spawned == 1 and plugin_arguments(spawned[1]):find("--activity-event-id " .. sibling_event, 1, true),
+  assert(#spawned == 1
+      and plugin_arguments(spawned[1]):find("--activity-event-id " .. sibling_event, 1, true),
     "the visited sibling's activity is acknowledged")
-  assert(get_attention(402) == nil, "the acknowledged sibling should disappear from effective cache")
+  assert(get_attention(402) == nil,
+    "the acknowledged sibling should disappear from effective cache")
 end)
 
 test("a new activity is shown again after an older one was acknowledged", function()
@@ -1773,7 +1962,9 @@ end)
 
 test("an acknowledgement that failed in a way that can pass is tried again after a wait", function()
   local failures = {
-    [9431] = function() return acknowledgement_failed("probe_unavailable", "state lock timed out") end,
+    [9431] = function()
+      return acknowledgement_failed("probe_unavailable", "state lock timed out")
+    end,
     [9432] = function() error("spawn failed") end,
     [9433] = function() return false, "" end,
   }
@@ -1803,7 +1994,8 @@ end)
 -- answer is an answer: asking again on every poll would change nothing.
 test("an acknowledgement the command answered is not asked again for that event", function()
   write_activity(9434, "notify")
-  local spawned = with_plugin_command(function() return plugin_ok("plugin acknowledge", "ignored") end,
+  local spawned = with_plugin_command(
+    function() return plugin_ok("plugin acknowledge", "ignored") end,
     function() for _ = 1, 3 do poll_focused(9434) end end)
   assert(#spawned == 1, "one run for the event, got " .. #spawned)
   assert(get_attention(9434) == "notify", "an ignored acknowledgement hides nothing")
@@ -1853,13 +2045,16 @@ test("the focused tab says to rebuild while the command answers nothing, until i
   local bar = { focused, other }
   local focused_drawn = rendered_text(format_tab_title(focused, bar))
   local other_drawn = rendered_text(format_tab_title(other, bar))
-  assert(focused_drawn:find(warning, 1, true), "the focused tab carries the warning, got " .. focused_drawn)
+  assert(focused_drawn:find(warning, 1, true),
+    "the focused tab carries the warning, got " .. focused_drawn)
   assert(not other_drawn:find(warning, 1, true), "only the focused tab does, got " .. other_drawn)
   local published = assert(read_tab_order(9830), "the drawn window should be published")
   assert(not published.tabs[1].text:find(warning, 1, true),
     "the published order names tabs, not the warning, got " .. published.tabs[1].text)
-  local wrapped = rendered_text(attention.wrap_title_formatter(function() return "base" end)(focused, bar))
-  assert(wrapped:find(warning .. "base", 1, true), "a manual renderer draws it too, got " .. wrapped)
+  local wrapped = rendered_text(
+    attention.wrap_title_formatter(function() return "base" end)(focused, bar))
+  assert(wrapped:find(warning .. "base", 1, true),
+    "a manual renderer draws it too, got " .. wrapped)
   write_activity(9439, "notify")
   poll_acks(9439)
   local after = rendered_text(format_tab_title(focused, bar))
@@ -1867,6 +2062,7 @@ test("the focused tab says to rebuild while the command answers nothing, until i
 end)
 
 test("the published tab order leaves the progress gauge out", function()
+  -- Use "stop": an empty tab or advancing spinner redraws on publish anyway and masks leaks.
   write_activity(9852, "stop")
   poll({ 9852 })
   local drawn = gui_tab(9850, 9851, { 9852 })
@@ -1884,6 +2080,7 @@ test("a pane that vanishes between polls leaves the cache and keeps its records"
   write_activity(945, "notify")
   poll({ 940, 945 }, { window_id = 9450 })
   assert(get_attention(945) == "notify", "precondition: shown")
+  -- Keep 940 in the window so the domain stays represented (closed pane, not detached domain).
   poll({ 940 }, { window_id = 9450 })
   assert(activity_exists(945), "the records are the writer's, and stay")
   assert(get_attention(945) == nil, "a closed pane should leave the cache")
@@ -1912,7 +2109,8 @@ test("an activity replaced before its acknowledgement is not acknowledged unseen
         write_activity(501, replacement)
       end,
     })
-    assert(#spawned == 1 and plugin_arguments(spawned[1]):find("--activity-event-id " .. shown, 1, true),
+    assert(#spawned == 1
+        and plugin_arguments(spawned[1]):find("--activity-event-id " .. shown, 1, true),
       "what is acknowledged is the activity this poll showed")
     assert(not acknowledgement_exists(501), "the replacement must not be acknowledged unseen")
     assert(get_attention(501) == replacement, "the tab takes the replacement at once")
@@ -1936,10 +2134,12 @@ test("a focused visible change requests exactly one redraw through the active pa
   assert(w.actions[1].action.ActivateTabRelative == 0,
     "the action must re-activate the current tab, changing no selection")
   assert(w.actions[1].pane_id == 830, "the action must run through the active pane")
-  assert(#w.status_writes == 0 and #w.title_writes == 0, "redrawing must not write status or title text")
+  assert(#w.status_writes == 0 and #w.title_writes == 0,
+    "redrawing must not write status or title text")
 end)
 
 test("an unchanged tab bar requests no redraw", function()
+  -- Hook thinking derives its spinner frame from now_ms; keep both polls inside one second.
   write_activity(841, "thinking")
   poll_win(tab_window({ 840, 841 }), { now_ms = 5000 })
   local w = poll_focused({ panes = { 840, 841 }, active_pane_id = 840, opts = { now_ms = 5999 } })
@@ -1950,6 +2150,7 @@ test("a masked cache change requests a harmless redraw", function()
   write_activity(851, "notify")
   write_activity(852, "notify")
   poll({ 850, 851, 852 })
+  -- 852 drops to stop while 851 stays notify (tab unchanged); active 850 has no marker to ack.
   write_activity(852, "stop")
   local w = poll_focused({ panes = { 850, 851, 852 }, active_pane_id = 850 })
   assert(#w.actions == 1, "a cache change should request one redraw, got " .. #w.actions)
@@ -1982,8 +2183,10 @@ end)
 test("a thinking pane animates from the wall clock", function()
   materialize_state_case()
   write_sample(fixture_binding_dir() .. "/activity.json", "activity", { type = "thinking" })
+  -- The shared fixture's review flag outranks thinking; remove it so the spinner is shown.
   assert(os.execute("rm -f " .. shell_quote(fixture_pane_dir()) .. "/reviews/*.json") == 0)
-  local window, frames = pane_window(v2_pane(4261)), {}
+  local window = pane_window(v2_pane(4261))
+  local frames = {}
   for second = 1, 2 do
     poll_win(window, { now_ms = second * 1000 })
     frames[second] = cached_view(WIRE_SAMPLE).frame
@@ -1995,8 +2198,12 @@ end)
 
 test("the spinner's frame does not rewrite the published tab order", function()
   write_activity(9870, "thinking")
-  local drawn_tab, path = gui_tab(9871, 9872, { 9870 }), tab_order_path(9871)
-  local real_open, writes, drawn, published = io.open, 0, {}, {}
+  local drawn_tab = gui_tab(9871, 9872, { 9870 })
+  local path = tab_order_path(9871)
+  local real_open = io.open
+  local writes = 0
+  local drawn = {}
+  local published = {}
   with_override(io, "open", function(target, mode)
     if mode == "w" and target:sub(1, #path) == path then writes = writes + 1 end
     return real_open(target, mode)
@@ -2029,12 +2236,15 @@ test("redraw-induced polls terminate inside the current frame bucket", function(
   assert(w.action_calls == 1, "neither nested poll may request another action")
   current_now = 2000
   poll_win(w, { now_ms = current_now })
-  assert(reentries == 4 and w.action_calls == 2, "the next bucket should permit exactly one more action")
+  assert(reentries == 4 and w.action_calls == 2,
+    "the next bucket should permit exactly one more action")
 end)
 
 test("a failed redraw action leaves marker and cache truth intact", function()
   write_activity(881, "notify")
-  local w = poll_focused({ panes = { 880, 881 }, active_pane_id = 880, action_error = "wezterm exploded" })
+  local w = poll_focused({
+    panes = { 880, 881 }, active_pane_id = 880, action_error = "wezterm exploded",
+  })
   assert(#w.actions == 0, "the failed action should record nothing")
   assert(activity_exists(881), "a failed redraw must not touch the marker")
   assert(get_attention(881) == "notify", "a failed redraw must not touch the cache")
@@ -2070,6 +2280,7 @@ end)
 
 test("the registered update-status handler resolves current pane before acknowledgement", function()
   local first_new_handler = #(handlers["update-status"] or {}) + 1
+  -- Fresh module instance: apply_to_config registers handlers only once per module load.
   load_test_plugin({ auto_poll = true })
   write_activity(921, "notify")
   local w = pane_window(921, true)
@@ -2095,7 +2306,8 @@ test("the review key redraws after the command it runs succeeds, and only then",
   local masked = tab_window({ 971, 972 }, { focused = true, active_pane_id = 972 })
   poll_win(tab_window({ 971, 972 }), nil, review)
   local spawned = press_flag_key(config, "b", masked, 972)
-  assert(#spawned == 1 and plugin_arguments(spawned[1]):find("^plugin clear%-review .*%-%-pane%-id 972"),
+  assert(#spawned == 1
+      and plugin_arguments(spawned[1]):find("^plugin clear%-review .*%-%-pane%-id 972"),
     "a flagged tab withdraws the user's flag: " .. tostring(plugin_arguments(spawned[1] or {})))
   assert(masked.action_calls == 1, "a successful review removal should redraw once")
 
@@ -2107,7 +2319,8 @@ test("the review key redraws after the command it runs succeeds, and only then",
     "plugin", "set-review", "--realm-id", wire.address.realm_id,
     "--incarnation-id", wire.address.incarnation_id, "--pane-id", "974",
     "--launch-id", wire.launch_id,
-  }, " "), "an unflagged tab flags the focused pane: " .. tostring(plugin_arguments(spawned[1] or {})))
+  }, " "),
+    "an unflagged tab flags the focused pane: " .. tostring(plugin_arguments(spawned[1] or {})))
   assert(unflagged.action_calls == 1, "setting the flag should redraw once")
   assert(pane_view(974, review).review == true, "the flag is in the pane's view at once")
 
@@ -2146,6 +2359,7 @@ test("a mux pane that has published nothing has no marker id and is skipped", fu
   write_activity(7003, "notify")
   poll({ 7003 })
   assert(get_attention(7003) == "notify", "precondition: pane 7003 is cached")
+  -- Unrelated remote pane whose GUI-local id is also 7003 must not touch 7003's cache.
   attention.poll(pane_window({ id = 7003, domain = "unix" }))
   assert(get_attention(7003) == "notify", "an unpublished remote pane is not pane 7003")
   local rendered = format_tab_title(tab(7003, 7003, true))
@@ -2155,6 +2369,7 @@ test("a mux pane that has published nothing has no marker id and is skipped", fu
 end)
 
 test("a local pane's own id outranks a WEZTERM_PANE that disagrees with it", function()
+  -- A stray WEZTERM_PANE (e.g. catted output or remote prompt) cannot rename a local pane.
   assert(attention.pane_marker_id(mux_pane(7010, { published = 7011 })) == "7010",
     "a local pane must not answer to another pane's marker")
   assert(attention.pane_marker_id(mux_pane(7012, { published = 7012 })) == "7012")
@@ -2175,13 +2390,15 @@ test("a v2 identity naming another pane is refused in a local pane", function()
   local wire = copy_json(WIRE_SAMPLE)
   local foreign = internal.resolve_pane_read(mux_pane(4299, { attention = wire }))
   assert(foreign.kind == "invalid", "a local pane printed pane 42's identity and was believed")
-  local own = internal.resolve_pane_read(mux_pane(tonumber(wire.address.pane_id), { attention = wire }))
+  local own = internal.resolve_pane_read(
+    mux_pane(tonumber(wire.address.pane_id), { attention = wire }))
   assert(own.kind == "claimed", "a local pane's own identity is still read")
 end)
 
 test("exec, WSL and serial domains are local, so their panes need no published id", function()
   local config = { serial_ports = { { name = "serial-dev" } } }
   local instance = load_test_plugin({ renderer = "manual" }, config)
+  -- Added after apply_to_config, as user configs commonly populate domain tables.
   config.exec_domains = { { name = "exec-dev" } }
   for _, domain in ipairs({ "exec-dev", "serial-dev", "WSL:Ubuntu" }) do
     assert(instance.pane_marker_id(mux_pane(7020, { domain = domain, published = 7021 })) == "7020",
@@ -2189,16 +2406,21 @@ test("exec, WSL and serial domains are local, so their panes need no published i
   end
   assert(instance.pane_marker_id(mux_pane(7022, { domain = "SSHMUX:host" })) == nil,
     "a client domain's unpublished pane still has no marker id")
-  local listed = load_test_plugin({ renderer = "manual" }, { wsl_domains = { { name = "my-wsl" } } })
+  local listed = load_test_plugin({ renderer = "manual" },
+    { wsl_domains = { { name = "my-wsl" } } })
   assert(listed.pane_marker_id(mux_pane(7023, { domain = "my-wsl" })) == "7023")
   assert(listed.pane_marker_id(mux_pane(7024, { domain = "WSL:Ubuntu" })) == nil,
     "an explicit wsl_domains list replaces the default WSL:<distro> domains")
 end)
 
 local function republished_sockets(config, domain, triple, environment)
-  local spawned, real_getenv = {}, os.getenv
+  local spawned = {}
+  local real_getenv = os.getenv
   with_overrides({
-    { wezterm, "background_child_process", function(argv) spawned[#spawned + 1] = argv; return true end },
+    { wezterm, "background_child_process", function(argv)
+      spawned[#spawned + 1] = argv
+      return true
+    end },
     { wezterm, "target_triple", triple },
     { os, "getenv", function(name)
       if environment[name] ~= nil then return environment[name] end
@@ -2236,7 +2458,8 @@ end)
 
 test("a unix domain listed without a socket path, even after apply_to_config, republishes", function()
   local late = republished_sockets({ at_load = {}, after_load = function(config)
-    config.unix_domains = { { name = "dev-mux" }, { name = "pinned", socket_path = "/tmp/pinned.sock" } }
+    config.unix_domains = { { name = "dev-mux" },
+      { name = "pinned", socket_path = "/tmp/pinned.sock" } }
   end }, "dev-mux", "aarch64-apple-darwin", {})
   assert(#late == 1 and late[1] == test_dir .. "/.local/share/wezterm/sock",
     "a domain with no socket_path uses the default one, got " .. tostring(late[1]))
@@ -2257,22 +2480,26 @@ end)
 
 -- ── A domain whose records are on another machine ───────────────────────────
 
--- The other machine shares this machine's realm and runs incarnation "b".
+-- Remote machine double: shares this machine's realm (same home/socket path)
+-- under incarnation "b", using /bin/sh -c in place of ssh's remote shell.
 local remote_home = test_dir .. "/remote-home"
 local remote_state = remote_home .. "/state"
 local remote_socket = "/remote/.local/share/wezterm/human-main.sock"
-local remote_realm, remote_incarnation = internal.sha256(remote_socket), hex64("b")
+local remote_realm = internal.sha256(remote_socket)
+local remote_incarnation = hex64("b")
 local remote_calls = remote_home .. "/attention-calls.log"
 mkdir_p(remote_home .. "/bin")
 write_file(remote_home .. "/tab-source.json", tab_source_response(remote_socket, "b"))
 write_file(remote_home .. "/bin/attention", "#!/bin/sh\n"
-  .. 'case "$1" in tab-source) cat ' .. shell_quote(remote_home .. "/tab-source.json") .. " ;; esac\n"
+  .. 'case "$1" in tab-source) cat ' .. shell_quote(remote_home .. "/tab-source.json")
+    .. " ;; esac\n"
   .. 'printf "%s %s\\n" "$WEZTERM_ATTENTION_DIR" "$*" >> ' .. shell_quote(remote_calls) .. "\n")
 assert(os.execute("chmod 755 " .. shell_quote(remote_home .. "/bin/attention")) == 0)
 
 local function write_pane_at(dir, incarnation_id, pane_id, activity_type)
   local wire = copy_json(WIRE_SAMPLE)
-  wire.address = { realm_id = remote_realm, incarnation_id = incarnation_id, pane_id = tostring(pane_id) }
+  wire.address = { realm_id = remote_realm, incarnation_id = incarnation_id,
+    pane_id = tostring(pane_id) }
   local binding_root = write_claimed_pane(dir, wire)
   if activity_type then
     write_sample(binding_root .. "/activity.json", "activity", {
@@ -2307,7 +2534,9 @@ local function with_remote_plugin(callback, entry, apply)
     pipe:close()
     return true, output, ""
   end
-  function harness.advance(seconds) harness.clock = harness.clock + seconds end
+  function harness.advance(seconds)
+    harness.clock = harness.clock + seconds
+  end
   function harness.fetch()
     local due = harness.scheduled
     harness.scheduled = {}
@@ -2322,7 +2551,10 @@ local function with_remote_plugin(callback, entry, apply)
   }, apply)
   with_overrides({
     { wezterm, "run_child_process", run },
-    { wezterm, "background_child_process", function(argv) run(argv); return true end },
+    { wezterm, "background_child_process", function(argv)
+      run(argv)
+      return true
+    end },
     { os, "time", function() return harness.clock end },
   }, function()
     local instance = load_test_plugin(options, harness.config)
@@ -2343,6 +2575,7 @@ local function with_remote_plugin(callback, entry, apply)
       harness.step(window, seconds)
       harness.fetch()
     end
+    -- Fetch 1 learns the remote mux's incarnation; the follow-up poll reads panes naming it.
     function harness.settle(window)
       harness.run(window)
       harness.step(window)
@@ -2352,7 +2585,9 @@ local function with_remote_plugin(callback, entry, apply)
   return harness
 end
 
-local function work_pane(local_id, wire) return { id = local_id, domain = "work", attention = wire } end
+local function work_pane(local_id, wire)
+  return { id = local_id, domain = "work", attention = wire }
+end
 
 local function remote_acknowledgements(commands)
   local count = 0
@@ -2363,7 +2598,8 @@ local function remote_acknowledgements(commands)
 end
 
 local function answer_remote_acknowledgements(answers)
-  local runs, run = {}, wezterm.run_child_process
+  local runs = {}
+  local run = wezterm.run_child_process
   wezterm.run_child_process = function(argv)
     local ran, output, err = run(argv)
     if not argv[#argv]:find("'acknowledge'", 1, true) then return ran, output, err end
@@ -2374,15 +2610,18 @@ local function answer_remote_acknowledgements(answers)
 end
 
 local function acknowledge_there()
-  local dir, arguments = (read_path(remote_calls) or ""):match("([^\n]*) (plugin acknowledge [^\n]*)\n$")
+  local dir,
+  arguments = (read_path(remote_calls) or ""):match("([^\n]*) (plugin acknowledge [^\n]*)\n$")
   os.remove(remote_calls)
   return acknowledge_in(dir, arguments)
 end
 
 test("a remote domain's pane shows the state recorded on its own machine, and reading writes nothing", function()
+  -- Seed local records for the same realm and pane under incarnation "a" to prove isolation.
   write_pane_at(test_dir, hex64("a"), 83, "stop")
   local wire = write_remote_pane(83, "notify")
-  local local_before, remote_before = listing(test_dir .. "/v2"), listing(remote_state)
+  local local_before = listing(test_dir .. "/v2")
+  local remote_before = listing(remote_state)
   local harness = with_remote_plugin(function(instance, harness)
     local entry = work_pane(5, wire)
     local window = pane_window(entry)
@@ -2408,13 +2647,16 @@ test("a remote domain's pane shows the state recorded on its own machine, and re
 end)
 
 test("a fetch's callback holds only the domain and the fetch number until it runs", function()
+  -- WezTerm keeps every call_after callback registered until the next config reload,
+  -- so any captured table or long string would leak across every fetch.
   local wire = write_remote_pane(87, "stop")
   with_remote_plugin(function(_, harness)
     local window = pane_window(work_pane(10, wire))
     harness.settle(window)
     harness.poll(window)
     assert(#harness.scheduled == 1, "one fetch is waiting to run, got " .. #harness.scheduled)
-    local callback, index = harness.scheduled[1], 1
+    local callback = harness.scheduled[1]
+    local index = 1
     while true do
       local name, value = debug.getupvalue(callback, index)
       if not name then break end
@@ -2427,8 +2669,11 @@ test("a fetch's callback holds only the domain and the fetch number until it run
 end)
 
 test("the drawn tab order names no pane of another machine, hidden by a zoom or not, and keeps its text", function()
-  local wire, hidden, window_id = write_remote_pane(88, "notify"), write_remote_pane(89, "stop"), 9871
+  local wire = write_remote_pane(88, "notify")
+  local hidden = write_remote_pane(89, "stop")
+  local window_id = 9871
   with_remote_plugin(function(_, harness)
+    -- The mux tab holds both panes; zooming pane 11 hands format-tab-title only pane 11.
     harness.settle(window_double({ window_id = window_id,
       tabs = { mux_tab(9872, { work_pane(11, wire), work_pane(12, hidden) }) } }))
     local handler = latest_handler("format-tab-title")
@@ -2439,7 +2684,8 @@ test("the drawn tab order names no pane of another machine, hidden by a zoom or 
   os.remove(tab_order_path(window_id))
   assert(publication.tabs[1].text:find(MARK.notify, 1, true), "the published text carries the mark")
   assert(#publication.tabs[1].marker_ids == 0,
-    "the published order names " .. #publication.tabs[1].marker_ids .. " panes of the other machine")
+    "the published order names " .. #publication.tabs[1].marker_ids
+      .. " panes of the other machine")
 end)
 
 test("a remote pane naming another incarnation of that mux is refused", function()
@@ -2450,7 +2696,8 @@ test("a remote pane naming another incarnation of that mux is refused", function
     assert(instance.pane_marker_id(pane_from_entry(entry)) == nil)
     assert(pane_view(entry, instance) == nil)
   end)
-  assert_errors_contain("another mux than the one behind domain work", 1, "the refusal is named once")
+  assert_errors_contain("another mux than the one behind domain work", 1,
+    "the refusal is named once")
 end)
 
 test("a fetch that returns after a newer one started does not replace its records", function()
@@ -2465,6 +2712,7 @@ test("a fetch that returns after a newer one started does not replace its record
     local run = wezterm.run_child_process
     wezterm.run_child_process = function(argv)
       wezterm.run_child_process = run
+      -- Fetch 1 captures old state then stalls 61s while remote state changes and fetch 2 runs.
       local ok1, out1, err1 = run(argv)
       harness.advance(61)
       write_remote_pane(89, "stop")
@@ -2502,17 +2750,20 @@ test("an unpublished remote pane is republished on its own machine, through ~ th
     socket = remote_socket, dir = "~/state", attention = "~/bin/attention",
   })
   local calls = read_path(remote_calls) or ""
-  assert(calls:find(remote_state .. " hooks publish --socket " .. remote_socket .. " --quiet", 1, true),
+  assert(calls:find(
+    remote_state .. " hooks publish --socket " .. remote_socket .. " --quiet", 1, true),
     "the publication ran there with its state directory, got: " .. calls)
   drain_warnings()
 end)
 
 test("a focused remote pane's activity is acknowledged on its own machine, outside the poll", function()
-  local wire, local_before = write_remote_pane(90, "stop"), listing(test_dir .. "/v2")
+  local wire = write_remote_pane(90, "stop")
+  local local_before = listing(test_dir .. "/v2")
   with_remote_plugin(function(instance, harness)
     local acknowledged = {}
     answer_remote_acknowledgements(function()
-      local dir, args = (read_path(remote_calls) or ""):match("([^\n]*) (plugin acknowledge [^\n]*)\n$")
+      local dir,
+      args = (read_path(remote_calls) or ""):match("([^\n]*) (plugin acknowledge [^\n]*)\n$")
       os.remove(remote_calls)
       acknowledged[#acknowledged + 1] = dir .. " " .. args
       return acknowledge_in(dir, args)
@@ -2522,6 +2773,7 @@ test("a focused remote pane's activity is acknowledged on its own machine, outsi
     harness.settle(window)
     local view = assert(pane_view(entry, instance), "the fetch's records were read")
     assert(view.type == "stop", "the stop recorded there is shown, got " .. tostring(view.type))
+    -- Poll only schedules the remote ack via call_after so no poll blocks on ssh.
     assert(remote_acknowledgements(harness.commands) == 0, "a poll ran the acknowledgement itself")
     harness.run(window)
     assert(remote_acknowledgements(harness.commands) == 1,
@@ -2529,10 +2781,12 @@ test("a focused remote pane's activity is acknowledged on its own machine, outsi
     assert(acknowledged[1] == table.concat({ remote_state, "plugin", "acknowledge",
       "--realm-id", remote_realm, "--incarnation-id", remote_incarnation, "--pane-id", "90",
       "--launch-id", wire.launch_id, "--activity-event-id", view.event_id }, " "),
-      "the command there names the pane, its launch and the event shown: " .. tostring(acknowledged[1]))
+      "the command there names the pane, its launch and the event shown: "
+        .. tostring(acknowledged[1]))
     harness.cycle(window)
     harness.step(window)
-    assert(remote_acknowledgements(harness.commands) == 1, "an answered acknowledgement was asked again")
+    assert(remote_acknowledgements(harness.commands) == 1,
+      "an answered acknowledgement was asked again")
     local after = pane_view(entry, instance)
     assert(not (after and after.type == "stop"), "the acknowledged stop is still shown")
   end)
@@ -2547,7 +2801,8 @@ test("a remote pane's view kept from an earlier fetch is not acknowledged", func
     assert(pane_view(entry, instance).type == "stop")
     harness.fetch()
     local relaunched = copy_json(wire)
-    relaunched.launch_id = wire.launch_id:sub(1, -2) .. (wire.launch_id:sub(-1) == "0" and "1" or "0")
+    relaunched.launch_id = wire.launch_id:sub(1, -2)
+      .. (wire.launch_id:sub(-1) == "0" and "1" or "0")
     harness.step(pane_window(work_pane(14, relaunched), true))
     assert(instance.get_attention("91") == "stop", "the kept view is shown")
     harness.fetch()
@@ -2556,7 +2811,8 @@ test("a remote pane's view kept from an earlier fetch is not acknowledged", func
 end)
 
 test("a remote acknowledgement whose ssh failed is tried again after a wait, and a refusal is not", function()
-  local failing, refused = write_remote_pane(92, "stop"), write_remote_pane(93, "stop")
+  local failing = write_remote_pane(92, "stop")
+  local refused = write_remote_pane(93, "stop")
   with_remote_plugin(function(instance, harness)
     local runs = answer_remote_acknowledgements({
       function() return false, "", "" end,
@@ -2592,6 +2848,7 @@ test("a remote acknowledgement whose ssh hangs is started again after a minute",
     local window = pane_window(work_pane(17, wire), true)
     local runs = answer_remote_acknowledgements({
       function()
+        -- First ssh hangs 61s while fetches run and a second ack starts and finishes first.
         os.remove(remote_calls)
         harness.cycle(window, 61)
         harness.cycle(window)
@@ -2644,7 +2901,8 @@ test("the review and mute keys leave a remote pane alone", function()
     for _, key in ipairs({ "b", "m" }) do
       key_entry(harness.config, key).action(window, pane_from_entry(entry))
     end
-    assert(#harness.commands == 0, "a key ran " .. #harness.commands .. " commands for a remote pane")
+    assert(#harness.commands == 0,
+      "a key ran " .. #harness.commands .. " commands for a remote pane")
     assert(pane_view(entry, instance).type == "stop")
   end, nil, { review_key = { key = "b", mods = "ALT" }, mute_key = { key = "m", mods = "ALT" } })
   assert_errors_contain("do not write to", 2, "each key says why once")
@@ -2661,6 +2919,7 @@ test("a detached domain keeps the attention of panes still running on the server
   write_activity(7101, "notify")
   poll({ v2_pane(5, seeded_wire(7101)), 40 }, { window_id = 7100 })
   assert(get_attention(7101) == "notify", "precondition: the remote pane is cached")
+  -- Detach unix domain: all its panes vanish in one tick while pane 40 stays local.
   poll({ 40 }, { window_id = 7100 })
   assert(get_attention(7101) == "notify", "its attention stays visible for the reattach")
 end)
@@ -2676,7 +2935,8 @@ test("get_attention returns the type and frame alone, and the view carries the s
   assert(atype == "notify", "the first return is the type, got " .. tostring(atype))
   assert(frame == nil, "a notify activity carries no frame")
   local view = assert(pane_view(7201), "the pane has a view")
-  assert(view.source == "claude", "the view carries the activity's source, got " .. tostring(view.source))
+  assert(view.source == "claude",
+    "the view carries the activity's source, got " .. tostring(view.source))
 end)
 
 -- ── Hosts that repaint their own titles ─────────────────────────────────────
@@ -2696,7 +2956,10 @@ end)
 local function write_subagents(pane_id, count, status)
   if not path_exists(seeded_pane_root(pane_id) .. "/claim.json") then seed_pane(pane_id) end
   local set = seeded_record(pane_id, "child_presence_set")
-  set.revision, set.parent_clear, set.lifetime_end, set.live = next_event_id(), nil, nil, {}
+  set.revision = next_event_id()
+  set.parent_clear = nil
+  set.lifetime_end = nil
+  set.live = {}
   for index = 1, count do
     set.live[index] = {
       agent_id = "agent-" .. index, last_event = status == "waiting" and "permission" or "tool",
@@ -2729,11 +2992,14 @@ test("a held turn end yields to a child waiting on a permission prompt", functio
   assert(#spawned == 0, "focusing the pane while its child waits launched an acknowledgement")
   write_subagents(pane_id, 1)
   view = poll_view({ pane_id })
-  assert(view.type == "thinking" and view.turn_end_held == true, "the hold returns when the wait ends")
+  assert(view.type == "thinking" and view.turn_end_held == true,
+    "the hold returns when the wait ends")
 end)
 
 local MUTE_MARK = MARK.muted .. " "
-local function mute_path(pane_id) return seeded_pane_root(pane_id) .. "/mute.json" end
+local function mute_path(pane_id)
+  return seeded_pane_root(pane_id) .. "/mute.json"
+end
 
 local function write_mute(pane_id)
   if not path_exists(seeded_pane_root(pane_id) .. "/claim.json") then seed_pane(pane_id) end
@@ -2760,13 +3026,16 @@ test("a muted tab shows its bell and nothing of its agent until the agent waits 
     local pane_id = 8600 + index
     seed_pane(pane_id)
     if case.activity then write_activity(pane_id, case.activity) end
-    if case.subagents then write_subagents(pane_id, case.subagents, case.waiting and "waiting" or nil) end
+    if case.subagents then
+      write_subagents(pane_id, case.subagents, case.waiting and "waiting" or nil)
+    end
     if case.review then write_activity(pane_id, "review") end
     write_mute(pane_id)
     poll({ pane_id })
     local view = assert(pane_view(pane_id), case.name .. ": no view")
     assert(view.muted == true, case.name .. ": the view carries the mute")
-    local visible, expected = visible_for({ pane_id }), case.indicator or MUTE_MARK
+    local visible = visible_for({ pane_id })
+    local expected = case.indicator or MUTE_MARK
     assert(visible.indicator == expected and visible.muted == true,
       case.name .. ": expected " .. expected .. ", got " .. tostring(visible.indicator))
     assert(visible.type == case.type and visible.color == case.color,
@@ -2779,7 +3048,8 @@ test("a muted tab shows its bell and nothing of its agent until the agent waits 
   os.remove(mute_path(finished))
   poll({ finished })
   local visible = visible_for({ finished })
-  assert(visible.indicator == MARK.stop .. " " and visible.type == "stop" and visible.muted == false,
+  assert(visible.indicator == MARK.stop .. " " and visible.type == "stop"
+      and visible.muted == false,
     "unmuted, the turn end shows, got " .. tostring(visible.indicator))
 end)
 
@@ -2918,8 +3188,10 @@ test("the shown activity's label reaches the view and the formatter", function()
   local pane_id = 7594
   write_activity(pane_id, "notify", nil, "server_overloaded", { source = "codex" })
   local view = poll_view({ pane_id })
-  assert(view.type == "notify" and view.label == "server_overloaded", "got label " .. tostring(view.label))
-  assert(visible_for({ pane_id }).label == "server_overloaded", "the tab's winner carries its label")
+  assert(view.type == "notify" and view.label == "server_overloaded",
+    "got label " .. tostring(view.label))
+  assert(visible_for({ pane_id }).label == "server_overloaded",
+    "the tab's winner carries its label")
   poll({ 7596, pane_id })
   local seen = formatter_attention(pane_id, 7596)
   assert(seen.label == "server_overloaded", "the formatter's context, got " .. tostring(seen.label))
@@ -2966,7 +3238,8 @@ test("live subagents keep a pane visible with no activity of its own", function(
   local view = poll_view({ 7510, 7511 }, 7511)
   assert(view.type == nil, "a pane with no activity reports no type, got " .. tostring(view.type))
   assert(view.frame == nil and view.source == nil, "and no frame or source")
-  assert(view.subagents == 2, "but its live subagents are reported, got " .. tostring(view.subagents))
+  assert(view.subagents == 2,
+    "but its live subagents are reported, got " .. tostring(view.subagents))
 end)
 
 test("an acknowledged activity leaves its pane's subagent count behind", function()
@@ -2978,7 +3251,8 @@ test("an acknowledged activity leaves its pane's subagent count behind", functio
   assert(acknowledgement_exists(7561), "precondition: the viewed stop is acknowledged")
   local view = poll_view({ 7560, 7561 }, 7561)
   assert(view.type == nil, "the acknowledged activity is no longer effective")
-  assert(view.subagents == 2, "but its subagents are still working, got " .. tostring(view.subagents))
+  assert(view.subagents == 2,
+    "but its subagents are still working, got " .. tostring(view.subagents))
   assert(visible_for({ 7561 }).indicator == "+2 ", "so its tab shows the count alone")
 end)
 
@@ -3030,6 +3304,7 @@ test("count-only keeps the default colors", function()
   local binding_dir = fixture_binding_dir()
   write_sample(binding_dir .. "/activity-clear.json", "activity_clear",
     { observed_mono_ns = "00000000004000000000" })
+  -- Ended sessions count zero children; remove end.json so the fixture's two children count.
   os.remove(binding_dir .. "/end.json")
   poll_v2(v2_pane(7592))
   local v2_visible = visible_for({ WIRE_SAMPLE }, nil, sentinel)
@@ -3046,8 +3321,13 @@ test("built-in and manual formatter contexts expose identical named attention", 
   }
   local built_ctx, manual_ctx
   local built = load_test_plugin({
-    show_provider = true, title_formatter = function(_, ctx) built_ctx = ctx; return "built" end,
+    show_provider = true,
+    title_formatter = function(_, ctx)
+      built_ctx = ctx
+      return "built"
+    end,
   })
+  -- Poll first so GUI pane numbers map to cache keys before seeding the cache.
   built.poll(tab_window({ 7601, 7602 }))
   built._internal.attention_cache["7601"] = copy_json(cached)
   local built_rendered = latest_handler("format-tab-title")(
@@ -3139,7 +3419,8 @@ test("the tab's own title and directory outrank settled pane title", function()
   local named_tab = tab(17641, 17642, false)
   named_tab.tab_title = "tab-name"
   local named_rendered = format_tab_title(named_tab)
-  assert(named_rendered:find("tab-name", 1, true) and not named_rendered:find("settled-pane", 1, true),
+  assert(named_rendered:find("tab-name", 1, true)
+      and not named_rendered:find("settled-pane", 1, true),
     "the tab's own title must be the highest base source")
   local directory_tab = tab(17641, 17642, false)
   directory_tab.active_pane.current_working_dir = { file_path = "/tmp/project-dir" }
@@ -3201,6 +3482,7 @@ end
 
 test("a directory name cannot carry escape sequences into the tab bar", function()
   local escaped = tab(17671, 17672, false)
+  -- ESC [ 42 m followed by 8-bit C1 CSI (U+009B, UTF-8 \194\155).
   escaped.active_pane.current_working_dir = { file_path = "/tmp/evil\27[42m\194\1550mname" }
   local rendered = rendered_text(format_tab_title(escaped))
   assert(not has_control(rendered), "a control character reached the tab bar")
@@ -3222,9 +3504,12 @@ test("a long or control-character tab text is published within the tab reader's 
     "the formatter's text must be published without the sequence, got " .. formatted)
 end)
 
+-- Mirrors `attention tabs` JSON validation: valid UTF-8 (no overlongs, surrogates,
+-- or >U+10FFFF), <= 256 bytes, and no character matching Rust's char::is_control.
 local function tab_reader_accepts(text)
   if #text > 256 then return false end
-  local index, length = 1, #text
+  local index = 1
+  local length = #text
   while index <= length do
     local lead = text:byte(index)
     local size, low, high, code
@@ -3238,8 +3523,11 @@ local function tab_reader_accepts(text)
     elseif lead >= 0xF1 and lead <= 0xF3 then size, low, high, code = 4, 0x80, 0xBF, lead - 0xF0
     else return false end
     for offset = 1, size - 1 do
-      local byte, first = text:byte(index + offset), offset == 1
-      if not byte or byte < (first and low or 0x80) or byte > (first and high or 0xBF) then return false end
+      local byte = text:byte(index + offset)
+      local first = offset == 1
+      if not byte or byte < (first and low or 0x80) or byte > (first and high or 0xBF) then
+        return false
+      end
       code = code * 0x40 + (byte - 0x80)
     end
     if code < 0x20 or (code >= 0x7F and code <= 0x9F) then return false end
@@ -3280,7 +3568,8 @@ test("what a formatter returns is drawn repaired, in both renderers", function()
   local cases = {
     { "a raw title with ESC and C1", "x\27[41mRED\194\1550m", ": xRED " },
     { "a CJK title cut by bytes", ("中文标题"):sub(1, 4), "中" .. R },
-    { "a styled wezterm.format result", "\27(B\27[0;1m\27[38:2::255:0:0mbuild\27(B\27[0m", ": build " },
+    { "a styled wezterm.format result", "\27(B\27[0;1m\27[38:2::255:0:0mbuild\27(B\27[0m",
+      ": build " },
     { "an OSC ended by BEL and one ended by ST", "\27]0;t\7a\27]2;u\27\\b", ": ab " },
     { "a device control string and a C1 OSC", "\27Pq#0\27\\c\194\157x\7d", ": cd " },
     { "a CSI left open at the end", "build\27[38;2", ": build " },
@@ -3296,11 +3585,13 @@ test("what a formatter returns is drawn repaired, in both renderers", function()
     current = case[2]
     local window_id = 9990 + index * 3
     for name, render in pairs(renderers) do
-      local text = rendered_text(draw_single(window_id, window_id + 1, { window_id + 2 }, nil, render))
+      local text = rendered_text(
+        draw_single(window_id, window_id + 1, { window_id + 2 }, nil, render))
       assert(tab_reader_accepts(text), case[1] .. ": the " .. name .. " renderer drew "
         .. text:gsub("[^\32-\126]", function(c) return string.format("\\%d", c:byte()) end))
       assert(text:find(case[3], 1, true),
-        case[1] .. ": the " .. name .. " renderer must still draw the formatter's text, got " .. text)
+        case[1] .. ": the " .. name .. " renderer must still draw the formatter's text, got "
+          .. text)
     end
   end
 end)
@@ -3309,9 +3600,13 @@ test("a tab with no name, directory or settled title shows the pane's current ti
   local bare = tab(17681, 17682, false)
   bare.active_pane.title = "vim\27]0;x"
   local rendered = rendered_text(format_tab_title(bare))
-  assert(rendered:find(": vim ", 1, true), "the current title must fill an empty base, got " .. rendered)
+  assert(rendered:find(": vim ", 1, true),
+    "the current title must fill an empty base, got " .. rendered)
   local context
-  attention.wrap_title_formatter(function(_, ctx) context = ctx; return ctx.default_title end)(bare)
+  attention.wrap_title_formatter(function(_, ctx)
+    context = ctx
+    return ctx.default_title
+  end)(bare)
   assert(context.default_title == "vim" and context.settled_title == nil,
     "default_title carries the current title without claiming it settled")
 end)
@@ -3319,6 +3614,7 @@ end)
 test("a change in the subagent count alone requests a redraw", function()
   write_activity(7531, "stop")
   write_subagents(7531, 2)
+  -- Active pane 7530 has no records, so nothing acknowledges and 7531's stop stays fixed.
   local w = poll_win(tab_window({ 7530, 7531 }, { focused = true, active_pane_id = 7530 }))
   assert(#w.actions == 1, "the activity appearing is the first visible change, got " .. #w.actions)
   poll_win(w)
@@ -3332,6 +3628,7 @@ end)
 test("a count that becomes unknown alone repaints the tab and reaches consumers as updated", function()
   write_activity(7541, "stop")
   write_subagents(7541, 0)
+  -- Pre-corrupt ack.json so binding_health stays "invalid" before and after children.json breaks.
   write_file(seeded_records_root(7541) .. "/ack.json", "not a record")
   local instance, messages = load_observing_plugin()
   local w = tab_window({ 7540, 7541 }, { focused = true, active_pane_id = 7540 })
@@ -3347,7 +3644,8 @@ test("a count that becomes unknown alone repaints the tab and reaches consumers 
   set.live[2] = copy_json(set.live[1])
   write_child_set(seeded_records_root(7541) .. "/children.json", set)
   poll_win(w, nil, instance)
-  assert(#w.actions == actions + 1, "the tab must repaint to show +?, got " .. (#w.actions - actions))
+  assert(#w.actions == actions + 1,
+    "the tab must repaint to show +?, got " .. (#w.actions - actions))
   assert(#messages == 2 and messages[2].kind == "updated", "consumers must hear of the change")
   local after = messages[2].view
   assert(after.subagents == 0 and after.subagents_uncertain == true, "the count is now unknown")
@@ -3379,7 +3677,8 @@ test("the review flag outranks a thinking activity without replacing it", functi
   assert(frame == nil, "a review indicator carries no spinner frame, got " .. tostring(frame))
   assert(pane_view(7601).review == true, "the entry should record the flag")
   assert(cached_view(7601).activity_type == "thinking", "the activity underneath is untouched")
-  assert(visible_for({ 7601 }).indicator == MARK.review .. " ", "and the tab should show the review glyph")
+  assert(visible_for({ 7601 }).indicator == MARK.review .. " ",
+    "and the tab should show the review glyph")
 end)
 
 test("a stop outranks the flag until that stop is acknowledged", function()
@@ -3474,10 +3773,14 @@ test("Alt+B on an unaddressed unclaimed pane clears its tab and logs once why it
 end)
 
 test("Alt+B flags and clears an unclaimed unix-domain pane and keeps the flag after claim", function()
-  local unix_socket, owner_key = test_dir .. "/human-main.sock", internal.sha256("user")
-  local unix_realm, unix_incarnation = internal.sha256(unix_socket), hex64("c")
+  local unix_socket = test_dir .. "/human-main.sock"
+  local owner_key = internal.sha256("user")
+  local unix_realm = internal.sha256(unix_socket)
+  local unix_incarnation = hex64("c")
   local function review_path(pid)
-    return fixture_pane_dir({ realm_id = unix_realm, incarnation_id = unix_incarnation, pane_id = pid })
+    return fixture_pane_dir({
+      realm_id = unix_realm, incarnation_id = unix_incarnation, pane_id = pid,
+    })
       .. "/reviews/" .. owner_key .. ".json"
   end
   local review_file = review_path("2373")
@@ -3491,7 +3794,9 @@ test("Alt+B flags and clears an unclaimed unix-domain pane and keeps the flag af
     end
     return flag_answer(argv)
   end
-  local function press(win, target) return press_flag_key(config, "b", win, target, answer) end
+  local function press(win, target)
+    return press_flag_key(config, "b", win, target, answer)
+  end
 
   local unclaimed = { id = 71, domain = "human-main", published = "2373" }
   local w = pane_window(unclaimed, true)
@@ -3548,7 +3853,8 @@ test("Alt+B flags and clears an unclaimed unix-domain pane and keeps the flag af
   local claimed = { id = 71, domain = "human-main", attention = wire }
   poll_v2(claimed, nil, review)
   local cview = pane_view(claimed, review)
-  assert(cview and cview.type == "review" and cview.review == true and cview.launch_id == wire.launch_id,
+  assert(cview and cview.type == "review" and cview.review == true
+      and cview.launch_id == wire.launch_id,
     "claimed pane keeps the user review set while unclaimed")
   assert(pane_view(unclaimed, review) == nil,
     "unclaimed pane must not read a stale claimed view before the next poll")
@@ -3584,6 +3890,7 @@ end)
 
 test("flagging a pane whose stop is already shown requests a redraw", function()
   write_activity(7671, "stop")
+  -- Active pane 7670 has no records, so focus never acknowledges 7671's stop.
   local w = poll_win(tab_window({ 7670, 7671 }, { focused = true, active_pane_id = 7670 }))
   assert(#w.actions == 1, "the activity appearing is the first visible change, got " .. #w.actions)
   poll_win(w)
@@ -3613,9 +3920,11 @@ end)
 
 test("text checks refuse C1 controls the way Rust's char::is_control does", function()
   local api = load_protocol()
+  -- C1 boundaries: U+0080, U+0085 (NEL), U+009F.
   for _, text in ipairs({ "a\194\128b", "tty\194\133", "\194\159" }) do
     assert(not api.is_safe_text(text, 256), "C1 text passed: " .. text:gsub("[\128-\255]", "?"))
   end
+  -- Non-control neighbours: U+00A0, U+00E9, U+2028.
   for _, text in ipairs({ "a\194\160b", "caf\195\169", "a\226\128\168b" }) do
     assert(api.is_safe_text(text, 256), "non-control text refused")
   end
@@ -3625,7 +3934,8 @@ test("text checks refuse C1 controls the way Rust's char::is_control does", func
   assert(not parsed and problem.code == "record_invalid", "a C1 path must make the record invalid")
   claim.tty_path = "/dev/ttyNEL"
   parsed, problem = api.parse_v2_record_json(encode_json(claim):gsub("NEL", "\\u0085"), "claim")
-  assert(not parsed and problem.code == "record_invalid", "an escaped C1 must make the record invalid")
+  assert(not parsed and problem.code == "record_invalid",
+    "an escaped C1 must make the record invalid")
 end)
 
 test("Lua decides every shared binding end row as Rust and Python do", function()
@@ -3652,20 +3962,24 @@ test("Lua counts and renders children for every shared coverage row", function()
 end)
 
 test("20-digit clocks preserve adjacent nanoseconds without whole-value conversion", function()
-  local before, after = "09999999999999999998", "09999999999999999999"
+  local before = "09999999999999999998"
+  local after = "09999999999999999999"
   assert(internal.compare_ns20(before, after) == -1, "adjacent observations must remain ordered")
   local seconds, nanos = internal.unix_ns_parts(after)
   assert(seconds == 9999999999 and nanos == 999999999,
     "the safe seconds and nanos parts must be parsed separately")
-  local exact, exact_error = internal.age_exceeds_ms("00000000610000000000", "00000000010000000000", 600000)
-  local late, late_error = internal.age_exceeds_ms("00000000610000000001", "00000000010000000000", 600000)
+  local exact, exact_error = internal.age_exceeds_ms("00000000610000000000", "00000000010000000000",
+    600000)
+  local late, late_error = internal.age_exceeds_ms("00000000610000000001", "00000000010000000000",
+    600000)
   assert(exact == false and exact_error == nil, "exact TTL equality remains eligible")
   assert(late == true and late_error == nil, "one nanosecond later is ineligible")
 end)
 
 test("full addresses isolate same-basename mux realms", function()
   local first = WIRE_SAMPLE.address
-  local second = { realm_id = hex64("9"), incarnation_id = first.incarnation_id, pane_id = first.pane_id }
+  local second = { realm_id = hex64("9"), incarnation_id = first.incarnation_id,
+    pane_id = first.pane_id }
   assert(internal.address_cache_key(first) ~= internal.address_cache_key(second),
     "realm digest must participate in the cache key even when display basenames match")
 end)
@@ -3674,7 +3988,9 @@ test("a complete v2 state tree reaches both pure renderers", function()
   materialize_state_case()
   local scheduled = {}
   poll_v2(v2_pane(4242, nil, { published = 42 }), fixture_poll_options({
-    call_after = function(delay, cb) scheduled[#scheduled + 1] = { delay = delay, callback = cb } end,
+    call_after = function(delay, cb)
+      scheduled[#scheduled + 1] = { delay = delay, callback = cb }
+    end,
   }))
   local view = assert(cached_view(WIRE_SAMPLE), "full-address view must be cached")
   local expected = protocol_fixture.state_case.expected_view
@@ -3684,7 +4000,8 @@ test("a complete v2 state tree reaches both pure renderers", function()
   assert(view.reader_confidence == expected.reader_confidence, "matching live claim confirms view")
   assert(view.binding_health == expected.binding_health, "fixture should remain valid")
   assert(view.provider == expected.provider, "provider belongs to the binding-backed view")
-  assert(view.subagents == expected.subagents and view.subagents_uncertain == expected.subagents_uncertain,
+  assert(view.subagents == expected.subagents
+      and view.subagents_uncertain == expected.subagents_uncertain,
     "an ended session's children are not running, and that is known")
   assert(view.review == expected.review, "review overlay composes with activity and end")
 
@@ -3737,15 +4054,18 @@ test("a renewed thinking activity stays shown past its first write and sends no 
   poll_win(window, { now_unix_ns = "00000000050000000000" }, instance)
   assert(pane_view(pane, instance).activity_type == "thinking",
     "the same event is still shown after the first write time plus ttl_ms")
-  assert(#messages == 1, "rewriting the write time of the same event is not a new view, got " .. #messages)
+  assert(#messages == 1,
+    "rewriting the write time of the same event is not a new view, got " .. #messages)
   write_sample(activity_path, "activity")
 end)
 
 test("a record written after the poll's clock sample is fresh, not clock skew", function()
   materialize_state_case()
   local activity_path = fixture_binding_dir() .. "/activity.json"
-  write_sample(activity_path, "activity", { ttl_ms = 600000, written_at_unix_ns = "00000000610000000005" })
-  local clock, sampled = { "00000000610000000000", "00000000610000000009" }, 0
+  write_sample(activity_path, "activity",
+    { ttl_ms = 600000, written_at_unix_ns = "00000000610000000005" })
+  local clock = { "00000000610000000000", "00000000610000000009" }
+  local sampled = 0
   poll_v2(v2_pane(4271), {
     call_after = function() end,
     utc_now = function()
@@ -3755,8 +4075,10 @@ test("a record written after the poll's clock sample is fresh, not clock skew", 
   })
   local view = cached_view(WIRE_SAMPLE)
   write_sample(activity_path, "activity")
-  assert(view.activity_type == "notify", "an activity written a moment after the sample was dropped")
-  assert(not has_diagnostic(view.diagnostics, "clock_skew"), "a later write is not a clock that is ahead")
+  assert(view.activity_type == "notify",
+    "an activity written a moment after the sample was dropped")
+  assert(not has_diagnostic(view.diagnostics, "clock_skew"),
+    "a later write is not a clock that is ahead")
 end)
 
 test("an activity clear watermark hides older activity and permits newer activity", function()
@@ -3768,7 +4090,8 @@ test("an activity clear watermark hides older activity and permits newer activit
   write_sample(binding_dir .. "/activity.json", "activity", {
     event_id = "00000000-0000-4000-8000-000000000013", observed_mono_ns = "00000000005000000000",
   })
-  assert(read_v2_view(4280).activity_type == "notify", "strictly newer activity must reappear after clear")
+  assert(read_v2_view(4280).activity_type == "notify",
+    "strictly newer activity must reappear after clear")
 end)
 
 test("an unreadable activity clear watermark fails closed", function()
@@ -3790,6 +4113,7 @@ test("a newer same-binding confirmation reopens an older end snapshot", function
 end)
 
 test("an end naming its binding event ends it though its stamp is older, as after a reboot", function()
+  -- Monotonic clocks reset on reboot, so end.json can carry a smaller stamp than binding.json.
   materialize_state_case()
   local bindings = fixture_binding_dir()
   local binding = write_sample(bindings .. "/binding.json", "binding",
@@ -3815,7 +4139,10 @@ end)
 test("one v2 poll samples UTC once and formatting samples no clock", function()
   local samples, scheduled = 0, 0
   poll_v2(v2_pane(4244, nil, { published = 42 }), {
-    utc_now = function() samples = samples + 1; return fixture_now end,
+    utc_now = function()
+      samples = samples + 1
+      return fixture_now
+    end,
     call_after = function() scheduled = scheduled + 1 end,
   })
   assert(samples == 1, "one poll must use one UTC sample for every record")
@@ -3829,12 +4156,14 @@ test("call_after only wakes a fresh TTL read", function()
   materialize_state_case()
   local activity_path = fixture_binding_dir() .. "/activity.json"
   write_sample(activity_path, "activity", { ttl_ms = 600000 })
-  local callback, clock_value = nil, "00000000610000000000"
+  local callback = nil
+  local clock_value = "00000000610000000000"
   poll_v2(v2_pane(4250, nil, { published = 42 }), fixture_poll_options({
     now_unix_ns = clock_value,
     call_after = function(_, scheduled_callback) callback = scheduled_callback end,
   }))
-  assert(type(callback) == "function", "an activity at its exact TTL boundary must schedule a reread")
+  assert(type(callback) == "function",
+    "an activity at its exact TTL boundary must schedule a reread")
   assert(cached_view(WIRE_SAMPLE).activity_type == "notify",
     "scheduling alone must not expire the activity")
 
@@ -3868,7 +4197,8 @@ test("a child's count does not depend on the clock, and a quiet child keeps coun
     attention.poll(tab_window({ 4246, 4247 }), options)
     local view = assert(pane_view(4247), "the pane has a view")
     assert(view.type == "notify", "non-TTL activity must survive any clock")
-    assert(view.subagents == 2, "both running children are counted, got " .. tostring(view.subagents))
+    assert(view.subagents == 2,
+      "both running children are counted, got " .. tostring(view.subagents))
   end
   assert_errors_contain("probe_unavailable", nil, "the unavailable clock must be diagnosed")
 end)
@@ -4016,7 +4346,8 @@ test("an ended session counts no children, and a resumed one none until its set 
   })
   poll({ 4254 })
   local view = cached_view(4254)
-  assert(view.binding_phase == "ended" and view.subagents == 0 and view.subagents_uncertain == false,
+  assert(view.binding_phase == "ended" and view.subagents == 0
+      and view.subagents_uncertain == false,
     "no child of an ended session is running")
 
   write_sample(root .. "/binding.json", "binding", {
@@ -4025,7 +4356,8 @@ test("an ended session counts no children, and a resumed one none until its set 
   })
   poll({ 4254 })
   view = cached_view(4254)
-  assert(view.binding_phase == "active" and view.subagents == 0 and view.subagents_uncertain == false,
+  assert(view.binding_phase == "active" and view.subagents == 0
+      and view.subagents_uncertain == false,
     "a set written before the end holds only children of the lifetime that end closed")
   drain_errors()
 end)
@@ -4052,7 +4384,8 @@ test("cache recovery never crosses a launch identity boundary", function()
   assert_poll_denied(fixture_pane_dir(next_wire.address) .. "/claim.json",
     pane_window(v2_pane(4260, next_wire)), nil, nil, "launch-change read failure escaped")
   local view = assert(cached_view(next_wire), "new launch must retain a diagnostic view")
-  assert(view.launch_id == next_wire.launch_id, "recovery must not restore the prior launch identity")
+  assert(view.launch_id == next_wire.launch_id,
+    "recovery must not restore the prior launch identity")
   assert(view.activity_type == nil and view.subagents == 0,
     "recovery must not restore the prior launch's !+N")
   drain_errors()
@@ -4062,12 +4395,15 @@ test("cache recovery recalculates TTL and never rearms an expired deadline", fun
   materialize_state_case()
   local activity_path = fixture_binding_dir() .. "/activity.json"
   write_sample(activity_path, "activity", { ttl_ms = 600000 })
-  local window = poll_v2(v2_pane(4261), fixture_poll_options({ now_unix_ns = "00000000610000000000" }))
+  local window = poll_v2(v2_pane(4261),
+    fixture_poll_options({ now_unix_ns = "00000000610000000000" }))
   assert(get_attention(42) == "notify", "precondition: the exact-boundary activity shows")
   local scheduled = {}
   assert_poll_denied(fixture_pane_dir() .. "/claim.json", window, fixture_poll_options({
     now_unix_ns = "00000000610000000001",
-    call_after = function(delay, cb) scheduled[#scheduled + 1] = { delay = delay, callback = cb } end,
+    call_after = function(delay, cb)
+      scheduled[#scheduled + 1] = { delay = delay, callback = cb }
+    end,
   }), nil, "expired-boundary read failure escaped")
   write_sample(activity_path, "activity")
   assert(get_attention(42) ~= "notify",
@@ -4081,9 +4417,11 @@ test("an unbound launch reads and applies its exact acknowledgement", function()
   local pane_root = fixture_pane_dir(wire.address)
   local launch_root = pane_root .. "/launches/" .. wire.launch_id
   local event_id = "00000000-0000-4000-8000-000000000022"
-  write_sample(pane_root .. "/claim.json", "claim", { address = wire.address, launch_id = wire.launch_id })
+  write_sample(pane_root .. "/claim.json", "claim",
+    { address = wire.address, launch_id = wire.launch_id })
   write_sample(launch_root .. "/activity.json", "activity", {
-    address = wire.address, launch_id = wire.launch_id, target = { kind = "launch" }, event_id = event_id,
+    address = wire.address, launch_id = wire.launch_id, target = { kind = "launch" },
+    event_id = event_id,
   })
   write_sample(launch_root .. "/ack.json", "acknowledgement", {
     address = wire.address, launch_id = wire.launch_id, target = { kind = "launch" },
@@ -4106,6 +4444,7 @@ local function seed_record_recovery(window_id)
   local pane_root = fixture_pane_dir()
   local launch_root = pane_root .. "/launches/" .. SAMPLES.claim.launch_id
   local records_root = launch_root .. "/bindings/" .. SAMPLES.binding.binding_id
+  -- Remove end.json so the fixture's session and its two children are active.
   os.remove(records_root .. "/end.json")
   local window = poll_win(pane_window(v2_pane(window_id), { window_id = window_id }),
     { glob = canonical_fixture_glob })
@@ -4131,7 +4470,8 @@ end)
 test("fresh acknowledgement and stopped child survive an unrelated review read failure", function()
   local window, address, pane_root, _, records_root = seed_record_recovery(9012)
   local stopped = copy_json(SAMPLES.child_presence_set)
-  stopped.revision, stopped.live = "00000000-0000-4000-8000-000000000030", {}
+  stopped.revision = "00000000-0000-4000-8000-000000000030"
+  stopped.live = {}
   write_child_set(records_root .. "/children.json", stopped)
   write_sample(records_root .. "/ack.json", "acknowledgement",
     { activity_event_id = SAMPLES.activity.event_id })
@@ -4176,15 +4516,19 @@ test("a review gone between the glob and its read is a failed read", function()
 end)
 
 test("focused v2 acknowledgement targets only the active pane's exact event", function()
-  local wire, sibling_wire = materialize_v2_fixture(51), materialize_v2_fixture(52)
-  local binding_root_path, sibling_root = fixture_binding_dir(wire), fixture_binding_dir(sibling_wire)
+  local wire = materialize_v2_fixture(51)
+  local sibling_wire = materialize_v2_fixture(52)
+  local binding_root_path = fixture_binding_dir(wire)
+  local sibling_root = fixture_binding_dir(sibling_wire)
   os.remove(binding_root_path .. "/ack.json")
   os.remove(sibling_root .. "/ack.json")
-  local active, sibling = v2_pane(9051, wire), v2_pane(9052, sibling_wire)
+  local active = v2_pane(9051, wire)
+  local sibling = v2_pane(9052, sibling_wire)
   with_plugin_command(acknowledging_answer, function()
     poll_win(tab_window({ active, sibling }, { focused = true, active_pane_id = active }))
   end)
-  local ack = assert(internal.parse_v2_record_json(assert(read_path(binding_root_path .. "/ack.json")),
+  local ack = assert(internal.parse_v2_record_json(
+    assert(read_path(binding_root_path .. "/ack.json")),
     "acknowledgement"))
   assert(ack.activity_event_id == SAMPLES.activity.event_id,
     "the acknowledgement must name the event the active pane displayed")
@@ -4205,7 +4549,9 @@ local function instance_knowing_its_mux(socket, incarnation_id)
   return instance
 end
 
-local function v2_ack_path(wire) return fixture_binding_dir(wire) .. "/ack.json" end
+local function v2_ack_path(wire)
+  return fixture_binding_dir(wire) .. "/ack.json"
+end
 
 local function focus_v2_pane(instance, spec)
   with_plugin_command(acknowledging_answer, function()
@@ -4214,26 +4560,33 @@ local function focus_v2_pane(instance, spec)
 end
 
 test("a local pane naming another mux's pane of the same number is refused, not acknowledged", function()
-  local instance = instance_knowing_its_mux("/test/own-gui.sock", WIRE_SAMPLE.address.incarnation_id)
+  local instance = instance_knowing_its_mux("/test/own-gui.sock",
+    WIRE_SAMPLE.address.incarnation_id)
   local wire = materialize_v2_fixture(53)
   os.remove(v2_ack_path(wire))
   focus_v2_pane(instance, { id = 53, domain = "local", attention = wire })
   assert(not path_exists(v2_ack_path(wire)), "another mux's notification must not be acknowledged")
   assert(cached_view(wire, instance) == nil, "and must not be shown on this pane")
   assert_errors_contain("another mux", 1, "the refusal says why")
+  -- On a mux-client pane the published address belongs to the server, not this GUI.
   focus_v2_pane(instance, v2_pane(9053, wire))
-  assert(path_exists(v2_ack_path(wire)), "a mux-client pane's identity is not checked against this GUI")
+  assert(path_exists(v2_ack_path(wire)),
+    "a mux-client pane's identity is not checked against this GUI")
   materialize_v2_fixture(53)
 end)
 
 test("a GUI with the manual renderer still asks who its mux is", function()
-  local socket, first = "/test/own-gui-manual.sock", #(handlers["update-status"] or {}) + 1
+  local socket = "/test/own-gui-manual.sock"
+  local first = #(handlers["update-status"] or {}) + 1
   local instance = load_test_plugin({ renderer = "manual" })
   local window = window_double({ tabs = {} })
   with_tab_source(function() return true, tab_source_response(socket, "d"), "" end, function()
-    for index = first, #(handlers["update-status"] or {}) do handlers["update-status"][index](window) end
+    for index = first, #(handlers["update-status"] or {}) do
+      handlers["update-status"][index](window)
+    end
   end, socket)
-  assert(instance._internal.tab_source(), "local panes are checked against the answer, so it is asked for")
+  assert(instance._internal.tab_source(),
+    "local panes are checked against the answer, so it is asked for")
 end)
 
 test("a local pane naming this GUI's own mux is read, and another incarnation of it is not", function()
@@ -4248,13 +4601,17 @@ test("a local pane naming this GUI's own mux is read, and another incarnation of
   local stale = materialize_v2_fixture(55, internal.sha256(socket))
   os.remove(v2_ack_path(stale))
   focus_v2_pane(restarted, { id = 55, domain = "local", attention = stale })
-  assert(not path_exists(v2_ack_path(stale)), "an earlier incarnation's records are not this pane's")
+  assert(not path_exists(v2_ack_path(stale)),
+    "an earlier incarnation's records are not this pane's")
   assert_errors_contain("another mux", 1, "refused")
 end)
 
 test("before a GUI knows its own mux, a local pane is checked against its socket's realm", function()
-  local socket, instance, calls = "/test/own-gui-3.sock", load_test_plugin(), 0
-  local foreign, own = materialize_v2_fixture(56), materialize_v2_fixture(57, internal.sha256(socket))
+  local socket = "/test/own-gui-3.sock"
+  local instance = load_test_plugin()
+  local calls = 0
+  local foreign = materialize_v2_fixture(56)
+  local own = materialize_v2_fixture(57, internal.sha256(socket))
   local window = tab_window({
     { id = 56, domain = "local", attention = foreign },
     { id = 57, domain = "local", attention = own },
@@ -4293,8 +4650,10 @@ test("before a GUI knows its own mux, a local pane is checked against its socket
 end)
 
 test("Alt+B uses full addresses and clearing leaves other owners and activity", function()
-  local wire_a, wire_b = materialize_v2_fixture(61), materialize_v2_fixture(61, hex64("9"))
-  local pane_a_root, pane_b_root = fixture_pane_dir(wire_a.address), fixture_pane_dir(wire_b.address)
+  local wire_a = materialize_v2_fixture(61)
+  local wire_b = materialize_v2_fixture(61, hex64("9"))
+  local pane_a_root = fixture_pane_dir(wire_a.address)
+  local pane_b_root = fixture_pane_dir(wire_b.address)
   os.remove(pane_a_root .. "/reviews/" .. SAMPLES.review.owner_key .. ".json")
   os.remove(pane_b_root .. "/reviews/" .. SAMPLES.review.owner_key .. ".json")
 
@@ -4330,7 +4689,8 @@ end)
 
 test("Alt+B names the launch the pane published, and says once why the command refused", function()
   local wire = materialize_v2_fixture(81)
-  assert(os.execute("rm -f " .. shell_quote(fixture_pane_dir(wire.address)) .. "/reviews/*.json") == 0)
+  assert(os.execute(
+    "rm -f " .. shell_quote(fixture_pane_dir(wire.address)) .. "/reviews/*.json") == 0)
   wire.launch_id = "00000000-0000-4000-8000-000000000999"
   local _, config = load_key_plugin()
   local spec = v2_pane(9081, wire)
@@ -4339,7 +4699,8 @@ test("Alt+B names the launch the pane published, and says once why the command r
     return plugin_err("plugin set-review", "claim_stale",
       "the pane's claim does not name the launch the pane published")
   end)
-  assert(#spawned == 1 and plugin_arguments(spawned[1]):find("--launch-id " .. wire.launch_id, 1, true),
+  assert(#spawned == 1
+      and plugin_arguments(spawned[1]):find("--launch-id " .. wire.launch_id, 1, true),
     "the command is asked about the launch the pane published")
   assert(window.action_calls == 0, "a refused flag claims no redraw")
   assert_errors_contain("claim_stale", 1, "the refusal must say why")
@@ -4358,11 +4719,16 @@ end)
 local function with_publication_capture(callback)
   local socket = "/tmp/attention-selective-publication.sock"
   local capture = { spawned = {}, queries = 0, scheduled = {}, socket = socket,
-    source = { socket_path = socket, realm_id = internal.sha256(socket), incarnation_id = hex64("a") } }
+    source = {
+      socket_path = socket, realm_id = internal.sha256(socket), incarnation_id = hex64("a"),
+    },
+  }
   capture.options = { call_after = function(delay, fn)
     capture.scheduled[#capture.scheduled + 1] = { delay = delay, callback = fn }
   end }
-  function capture.pane(id, extra) return merge({ id = id, domain = "selective" }, extra) end
+  function capture.pane(id, extra)
+    return merge({ id = id, domain = "selective" }, extra)
+  end
   local orig_run = wezterm.run_child_process
   with_overrides({
     { wezterm, "run_child_process", function(argv)
@@ -4429,9 +4795,12 @@ test("publication exclusions omit duplicate, unreadable and foreign-scope identi
     local wire = copy_json(seeded_wire(83) or materialize_v2_fixture(83))
     wire.address = { pane_id = "7", realm_id = capture.source.realm_id,
       incarnation_id = capture.source.incarnation_id }
-    local wrong_realm, wrong_incarnation = copy_json(wire), copy_json(wire)
-    wrong_realm.address.realm_id, wrong_realm.address.pane_id = hex64("b"), "8"
-    wrong_incarnation.address.incarnation_id, wrong_incarnation.address.pane_id = hex64("b"), "9"
+    local wrong_realm = copy_json(wire)
+    local wrong_incarnation = copy_json(wire)
+    wrong_realm.address.realm_id = hex64("b")
+    wrong_realm.address.pane_id = "8"
+    wrong_incarnation.address.incarnation_id = hex64("b")
+    wrong_incarnation.address.pane_id = "9"
     local window = tab_window({ capture.pane(18101, { published = 1 }), capture.pane(18102) },
       { window_id = 18010 })
     window_double({ window_id = 18011, tabs = { {
@@ -4452,7 +4821,9 @@ end)
 test("full retries survive pane-count changes and selection resets only after resolution", function()
   with_publication_capture(function(_, capture)
     local entries = { capture.pane(18201, { published = 1 }), capture.pane(18202) }
-    local function window() return tab_window(entries, { window_id = 18020 }) end
+    local function window()
+      return tab_window(entries, { window_id = 18020 })
+    end
     local w = window()
     capture.poll(w, 2)
     assert(publication_exclusions(capture.spawned[1])["1"])
@@ -4463,7 +4834,8 @@ test("full retries survive pane-count changes and selection resets only after re
     capture.poll(window(), 2)
     assert(#capture.spawned == 3 and next(publication_exclusions(capture.spawned[3])) == nil)
     assert(capture.queries == 1, "restabilization must not grant another selective attempt")
-    entries[2].published, entries[3].published = 2, 3
+    entries[2].published = 2
+    entries[3].published = 3
     capture.poll(window())
     for _, timer in ipairs(capture.scheduled) do timer.callback() end
     assert(#capture.spawned == 3, "resolution cancels retries")
@@ -4480,7 +4852,9 @@ test("publication remains full when socket identity or the pane inventory is una
       local w = tab_window({
         capture.pane(18301, { published = failed ~= "empty" and 1 or nil }), capture.pane(18302),
       }, { window_id = 18030 })
-      if failed == "inventory" then wezterm.mux.all_windows = function() error("unavailable") end end
+      if failed == "inventory" then
+        wezterm.mux.all_windows = function() error("unavailable") end
+      end
       capture.poll(w, 2)
       local excluded, incarnation = publication_exclusions(capture.spawned[1])
       assert(next(excluded) == nil and incarnation == nil, failed)
@@ -4491,7 +4865,9 @@ end)
 test("a pane-count change during the socket query cannot start another selective attempt", function()
   with_publication_capture(function(_, capture)
     local entries = { capture.pane(18401, { published = 1 }), capture.pane(18402) }
-    local function window() return tab_window(entries, { window_id = 18040 }) end
+    local function window()
+      return tab_window(entries, { window_id = 18040 })
+    end
     capture.on_query = function()
       capture.on_query = nil
       entries[3] = capture.pane(18403)
@@ -4509,7 +4885,9 @@ local function with_republication(domain, socket, callback, answer)
   capture.call_after = function(delay, retry)
     capture.scheduled[#capture.scheduled + 1] = { delay = delay, callback = retry }
   end
-  function capture.pane(id, extra) return merge({ id = id, domain = domain }, extra) end
+  function capture.pane(id, extra)
+    return merge({ id = id, domain = domain }, extra)
+  end
   with_override(wezterm, "background_child_process", function(argv)
     capture.spawned[#capture.spawned + 1] = argv
     return answer == nil or answer(argv)
@@ -4654,7 +5032,8 @@ end)
 test("get_attention_view returns cached provider facts without exposing the cache table", function()
   assert(os.execute("rm -rf " .. shell_quote(test_dir .. "/v2")) == 0)
   materialize_state_case()
-  local reloaded, entry = load_test_plugin(), v2_pane(9941)
+  local reloaded = load_test_plugin()
+  local entry = v2_pane(9941)
   poll_v2(entry, nil, reloaded)
   local view = assert(pane_view(entry, reloaded), "cached view must be available")
   local binding = SAMPLES.binding
@@ -4675,7 +5054,8 @@ test("get_attention_view returns cached provider facts without exposing the cach
 end)
 
 local function bind_lifecycle_snapshot(snapshot, wire, provider)
-  snapshot.address, snapshot.launch_id = wire.address, wire.launch_id
+  snapshot.address = wire.address
+  snapshot.launch_id = wire.launch_id
   snapshot.binding_id = SAMPLES.binding.binding_id
   if provider ~= nil then snapshot.provider = provider end
   return snapshot
@@ -4686,7 +5066,10 @@ local function make_lifecycle_snapshot(fixture, wire, count, opts)
   local snapshot = bind_lifecycle_snapshot(copy_json(fixture.by_id.tool_preflight), wire,
     opts.provider or "claude")
   snapshot.kind = opts.kind or snapshot.kind
-  snapshot.pools.requests.observations, snapshot.pools.general.observations = {}, {}
+  -- Populate both pools: harness encode_json turns empty Lua tables into {},
+  -- which is invalid for an observation array.
+  snapshot.pools.requests.observations = {}
+  snapshot.pools.general.observations = {}
   local base = opts.first_id or 0
   for member = 1, count do
     for p_idx, pool in ipairs({ "requests", "general" }) do
@@ -4697,7 +5080,9 @@ local function make_lifecycle_snapshot(fixture, wire, count, opts)
       item.correlation = { tool_call_id = (opts.prefix or "") .. pool .. member }
       if opts.actor then item.actor = opts.actor end
       if pool == "requests" then
-        item.tool_name, item.tool_class, item.question_mode = "AskUserQuestion", "question", "blocking"
+        item.tool_name = "AskUserQuestion"
+        item.tool_class = "question"
+        item.question_mode = "blocking"
       end
       snapshot.pools[pool].observations[member] = item
     end
@@ -4723,7 +5108,8 @@ test("lifecycle facts reach the cached reader without changing the badge", funct
   snapshot.pools.requests.observations = fixture.by_id.approval_requested.pools.requests.observations
   local binding_dir = fixture_binding_dir(snapshot, snapshot.binding_id)
   write_json_path(binding_dir .. "/lifecycle.json", snapshot)
-  local reloaded, entry = load_test_plugin(), v2_pane(9961)
+  local reloaded = load_test_plugin()
+  local entry = v2_pane(9961)
   local window = poll_v2(entry, nil, reloaded)
   local view = assert(pane_view(entry, reloaded))
   assert(view.type == "notify" and view.lifecycle.availability == "available"
@@ -4734,6 +5120,8 @@ test("lifecycle facts reach the cached reader without changing the badge", funct
   local expected_fields = "availability,diagnostics,observations,requests,retention_floors,snapshot_id"
   assert(table.concat(fields, ",") == expected_fields,
     "the lifecycle facet holds these fields and no others, got " .. table.concat(fields, ","))
+  -- Downstream configs (e.g. prompt-cache countdown) read these fields assuming
+  -- absence means idle, so pin them here to catch silent renames.
   assert(view.provider == SAMPLES.binding.provider and view.binding_id == snapshot.binding_id
     and view.activity_type == "notify")
   for _, item in ipairs(view.lifecycle.observations) do
@@ -4747,6 +5135,7 @@ test("lifecycle facts reach the cached reader without changing the badge", funct
   assert(pane_view(entry, reloaded).lifecycle.observations[1].actor.kind == "lead")
   write_sample(binding_dir .. "/ack.json", "acknowledgement",
     { activity_event_id = SAMPLES.activity.event_id })
+  -- Reopen the ended fixture session so its children count before stopping them.
   os.remove(binding_dir .. "/end.json")
   poll_win(window, nil, reloaded)
   assert(pane_view(entry, reloaded).subagents == 2, "precondition: the set's children count")
@@ -4766,15 +5155,18 @@ test("lifecycle facts reach the cached reader without changing the badge", funct
   poll_win(window, nil, reloaded)
   local future = assert(pane_view(entry, reloaded))
   assert(future.type == "notify" and future.lifecycle.availability == "unsupported")
-  assert(#future.lifecycle.observations == 0, "successful future read must not recover cached facts")
+  assert(#future.lifecycle.observations == 0,
+    "successful future read must not recover cached facts")
   write_json_path(binding_dir .. "/lifecycle.json", snapshot)
   poll_win(window, nil, reloaded)
   assert(#pane_view(entry, reloaded).lifecycle.observations == 2)
-  local next_id, launch_dir = hex64("e"), assert(binding_dir:match("^(.*)/bindings/[^/]+$"))
+  local next_id = hex64("e")
+  local launch_dir = assert(binding_dir:match("^(.*)/bindings/[^/]+$"))
   write_sample(launch_dir .. "/bindings/" .. next_id .. "/binding.json", "binding",
     { binding_id = next_id })
   write_sample(launch_dir .. "/current-binding.json", "current_binding", { binding_id = next_id })
-  assert_poll_denied(launch_dir .. "/bindings/" .. next_id .. "/lifecycle.json", window, nil, reloaded)
+  assert_poll_denied(launch_dir .. "/bindings/" .. next_id .. "/lifecycle.json", window, nil,
+    reloaded)
   local replaced = assert(pane_view(entry, reloaded))
   assert(replaced.binding_id == next_id and replaced.lifecycle.availability == "unavailable")
   assert(#replaced.lifecycle.observations == 0, "new binding cannot recover old binding facts")
@@ -4791,7 +5183,9 @@ local function follow_up_view(extra)
     pane_presence = "present",
     lifecycle = {
       availability = "available", retention_floors = {},
-      observations = { { observation_id = "publication-1", observed_mono_ns = "00000000000000000300" } },
+      observations = {
+        { observation_id = "publication-1", observed_mono_ns = "00000000000000000300" },
+      },
       requests = { {
         kind = "question", question_mode = "nonblocking",
         publication_observation_ids = { "publication-1" }, answer_observation_ids = {},
@@ -4803,17 +5197,20 @@ end
 test("question publication, tool return, and badge dismissal stay independent", function()
   local wire = materialize_v2_fixture(9971)
   local directory = fixture_binding_dir(wire)
-  write_sample(directory .. "/binding.json", "binding", { address = wire.address, provider = "codex" })
+  write_sample(directory .. "/binding.json", "binding",
+    { address = wire.address, provider = "codex" })
   os.remove(directory .. "/end.json")
   local children = copy_json(SAMPLES.child_presence_set)
-  children.address, children.provider = wire.address, "codex"
+  children.address = wire.address
+  children.provider = "codex"
   write_child_set(directory .. "/children.json", children)
   local fixture = read_lifecycle_fixture()
   local snapshot = bind_lifecycle_snapshot(fixture.by_id["nonblocking-tool_result"], wire)
   snapshot.pools.general = fixture.by_id.prompt_submitted.pools.general
   local post = snapshot.pools.requests.observations[1]
   post.correlation = { tool_call_id = "question-q1", turn_id = "turn-1" }
-  local reloaded, entry = load_test_plugin(), v2_pane(9971, wire)
+  local reloaded = load_test_plugin()
+  local entry = v2_pane(9971, wire)
   local window = pane_window(entry)
   local function read(focused)
     write_json_path(directory .. "/lifecycle.json", snapshot)
@@ -4821,7 +5218,8 @@ test("question publication, tool return, and badge dismissal stay independent", 
     with_plugin_command(acknowledging_answer, function() poll_win(target, nil, reloaded) end)
     return assert(pane_view(entry, reloaded))
   end
-  local view, cb = read(false), follow_up_module.for_windows()
+  local view = read(false)
+  local cb = follow_up_module.for_windows()
   local scope = { address = view.address, launch_id = view.launch_id,
     target = { kind = "binding", binding_id = view.binding_id } }
   cb.on_view_change({ kind = "initial", window_id = 90001, scope = scope, view = view })
@@ -4830,8 +5228,10 @@ test("question publication, tool return, and badge dismissal stay independent", 
   assert(cb.appearance(90001, scope) == "base", "local dismissal needs no provider callback")
   cb.on_view_change({ kind = "scope_lost", window_id = 90001, previous_scope = scope })
   assert(cb.appearance(90001, scope) == "unknown")
-  local consumer, other_consumer = follow_up_module.new(), follow_up_module.new()
-  assert(consumer.appearance(view) == "follow_up" and other_consumer.appearance(view) == "follow_up")
+  local consumer = follow_up_module.new()
+  local other_consumer = follow_up_module.new()
+  assert(consumer.appearance(view) == "follow_up"
+    and other_consumer.appearance(view) == "follow_up")
   consumer.dismiss()
   assert(consumer.appearance(pane_view(entry, reloaded)) == "base")
   assert(other_consumer.appearance(pane_view(entry, reloaded)) == "follow_up")
@@ -4840,7 +5240,8 @@ test("question publication, tool return, and badge dismissal stay independent", 
     and req.publication_observation_ids[1] == post.observation_id
     and #req.relations == 0 and #req.result_observation_ids == 0)
   local pre = fixture.by_id["nonblocking-tool_preflight"].pools.requests.observations[1]
-  pre.correlation, pre.observed_mono_ns = post.correlation, "00000000000000000600"
+  pre.correlation = post.correlation
+  pre.observed_mono_ns = "00000000000000000600"
   snapshot.pools.requests.observations[2] = pre
   view = read(false)
   assert(#view.lifecycle.requests == 1 and #view.lifecycle.requests[1].request_observation_ids == 1)
@@ -4852,7 +5253,8 @@ test("question publication, tool return, and badge dismissal stay independent", 
   assert(dismissed.lifecycle.badge_acknowledgement.activity_event_id == SAMPLES.activity.event_id)
   assert(dismissed.lifecycle.badge_acknowledgement.written_at_unix_ns == "00000000020000000000",
     "the view gives the acknowledgement's write time")
-  assert(#dismissed.lifecycle.requests[1].publication_observation_ids == 1, "focus is not an answer")
+  assert(#dismissed.lifecycle.requests[1].publication_observation_ids == 1,
+    "focus is not an answer")
   assert(dismissed.address.pane_id == "9971" and dismissed.launch_id == wire.launch_id
     and dismissed.binding_health == "valid")
   dismissed.lifecycle.requests[1].publication_observation_ids[1] = "mutated"
@@ -4860,8 +5262,10 @@ test("question publication, tool return, and badge dismissal stay independent", 
   local again = pane_view(entry, reloaded)
   assert(again.address.pane_id == "9971"
     and again.lifecycle.requests[1].publication_observation_ids[1] == post.observation_id)
-  post.tool_name, post.question_mode = "request_user_input", "blocking"
-  pre.tool_name, pre.question_mode = "request_user_input", "blocking"
+  post.tool_name = "request_user_input"
+  post.question_mode = "blocking"
+  pre.tool_name = "request_user_input"
+  pre.question_mode = "blocking"
   view = read(false)
   assert(#view.lifecycle.requests[1].publication_observation_ids == 0)
   assert(view.lifecycle.requests[1].relations[1].kind == "tool_result_observed",
@@ -4910,13 +5314,15 @@ test("an answered question, or one a later prompt followed, needs no follow-up",
   assert(consumer.appearance(waiting) == "follow_up")
   assert(consumer.appearance(answered) == "base", "an answered question is still present, not lost")
   waiting.lifecycle.requests[1].publication_observation_ids = {}
-  assert(consumer.appearance(waiting) == "unknown", "a question that vanished is still evidence lost")
+  assert(consumer.appearance(waiting) == "unknown",
+    "a question that vanished is still evidence lost")
 end)
 
 test("consumer dismissal is scoped to displayed publications and never implies an answer", function()
   local view = follow_up_view({ activity_type = "thinking" })
   view.lifecycle.observations = {}
-  local first, second = follow_up_module.new(), follow_up_module.new()
+  local first = follow_up_module.new()
+  local second = follow_up_module.new()
   assert(first.appearance(view) == "follow_up" and second.appearance(view) == "follow_up")
   view.lifecycle.requests[1].publication_observation_ids[2] = "publication-2"
   first.dismiss() -- rendered before publication-2 arrived
@@ -4934,8 +5340,10 @@ test("consumer dismissal is scoped to displayed publications and never implies a
   assert(first.appearance(view) == "unknown")
   view.binding_phase = "ended"
   assert(first.appearance(view) == "unknown", "ended binding loses its tint")
-  view.binding_phase, view.binding_id = "active", hex64("d")
-  view.lifecycle.availability, view.lifecycle.retention_floors = "available", {}
+  view.binding_phase = "active"
+  view.binding_id = hex64("d")
+  view.lifecycle.availability = "available"
+  view.lifecycle.retention_floors = {}
   assert(first.appearance(view) == "follow_up", "new binding does not inherit dismissal")
   local fresh = follow_up_module.new()
   view.lifecycle.requests = {}
@@ -4946,19 +5354,28 @@ test("consumer dismissal is scoped to displayed publications and never implies a
 end)
 
 test("twenty full lifecycle panes keep polling and getter work bounded", function()
-  local fixture, entries, paths = read_lifecycle_fixture(), {}, {}
+  local fixture = read_lifecycle_fixture()
+  local entries = {}
+  local paths = {}
   for index = 1, 20 do
     local id = 11000 + index
     local wire = materialize_v2_fixture(id)
     entries[#entries + 1] = v2_pane(id, wire)
     for _, entry in ipairs(protocol_fixture.state_case.files) do
-      paths[#paths + 1] = test_dir .. "/" .. entry.path:gsub("/panes/42/", "/panes/" .. id .. "/", 1)
+      paths[#paths + 1] = test_dir .. "/"
+        .. entry.path:gsub("/panes/42/", "/panes/" .. id .. "/", 1)
     end
     write_json_path(fixture_binding_dir(wire) .. "/lifecycle.json",
       make_lifecycle_snapshot(fixture, wire, 64))
   end
-  local instance, window, old_open = load_test_plugin(), tab_window(entries), io.open
-  local reads, child_reads, writes, globs, child_lc_reads = 0, 0, 0, 0, 0
+  local instance = load_test_plugin()
+  local window = tab_window(entries)
+  local old_open = io.open
+  local reads = 0
+  local child_reads = 0
+  local writes = 0
+  local globs = 0
+  local child_lc_reads = 0
   local started = os.clock()
   with_overrides({
     { io, "open", function(path, mode)
@@ -4975,7 +5392,8 @@ test("twenty full lifecycle panes keep polling and getter work bounded", functio
         glob = function(pattern)
           globs = globs + 1
           local directory = assert(pattern:match("^(.*)/%*%.json$"))
-          assert(directory:match("/reviews$"), "children come from one file, never a directory walk")
+          assert(directory:match("/reviews$"),
+            "children come from one file, never a directory walk")
           local matches = {}
           for _, path in ipairs(paths) do
             if dirname(path) == directory then matches[#matches + 1] = path end
@@ -5007,7 +5425,8 @@ test("an unchanged record is not parsed again, and a changed one is", function()
   local snapshot = make_lifecycle_snapshot(read_lifecycle_fixture(), wire, 2)
   local binding_dir = fixture_binding_dir(wire)
   write_json_path(binding_dir .. "/lifecycle.json", snapshot)
-  local instance, pane = load_test_plugin({ renderer = "manual" }), v2_pane(11101, wire)
+  local instance = load_test_plugin({ renderer = "manual" })
+  local pane = v2_pane(11101, wire)
   local window = pane_window(pane)
   with_parse_count(function(parses, reset)
     poll_win(window, nil, instance)
@@ -5019,19 +5438,22 @@ test("an unchanged record is not parsed again, and a changed one is", function()
     assert(parses() == 0, "an unchanged tree was parsed again: " .. parses() .. " parses")
     local second = assert(pane_view(pane, instance))
     assert(#second.lifecycle.observations == #first.lifecycle.observations
-      and second.lifecycle.availability == "available", "the reused lifecycle must be the same facts")
+      and second.lifecycle.availability == "available",
+      "the reused lifecycle must be the same facts")
 
     snapshot.pools.general.observations[2] = nil
     write_json_path(binding_dir .. "/lifecycle.json", snapshot)
     poll_win(window, nil, instance)
     assert(parses() > 0, "a changed lifecycle.json must be parsed")
-    assert(#assert(pane_view(pane, instance)).lifecycle.observations < #first.lifecycle.observations,
+    assert(#assert(pane_view(pane, instance)).lifecycle.observations
+        < #first.lifecycle.observations,
       "the changed snapshot's facts must replace the old ones")
   end)
 end)
 
 test("the children's lifecycle evidence reaches the view unless lifecycle.json cannot be used", function()
-  local fixture, wire = read_lifecycle_fixture(), materialize_v2_fixture(11102)
+  local fixture = read_lifecycle_fixture()
+  local wire = materialize_v2_fixture(11102)
   local lead = make_lifecycle_snapshot(fixture, wire, 1,
     { kind = "lifecycle_snapshot", actor = { kind = "lead" }, first_id = 100, prefix = "lead" })
   local child = { kind = "child", agent_id = "child-a", agent_key = internal.sha256("child-a") }
@@ -5040,7 +5462,8 @@ test("the children's lifecycle evidence reaches the view unless lifecycle.json c
   local binding_dir = fixture_binding_dir(wire)
   write_json_path(binding_dir .. "/lifecycle.json", lead)
   write_json_path(binding_dir .. "/children-lifecycle.json", children)
-  local instance, pane = load_test_plugin({ renderer = "manual" }), v2_pane(11102, wire)
+  local instance = load_test_plugin({ renderer = "manual" })
+  local pane = v2_pane(11102, wire)
   local window = pane_window(pane)
   with_parse_count(function(parses, reset)
     poll_win(window, nil, instance)
@@ -5052,7 +5475,8 @@ test("the children's lifecycle evidence reaches the view unless lifecycle.json c
     assert(parses() == 0, "two unchanged snapshots were parsed again: " .. parses() .. " parses")
     local item = copy_json(children.pools.general.observations[1])
     item.observation_id = "00000000-0000-4000-8000-000000000299"
-    item.observed_mono_ns, item.correlation = string.format("%020d", 299), { tool_call_id = "later" }
+    item.observed_mono_ns = string.format("%020d", 299)
+    item.correlation = { tool_call_id = "later" }
     children.pools.general.observations[2] = item
     write_json_path(binding_dir .. "/children-lifecycle.json", children)
     poll_win(window, nil, instance)
@@ -5060,6 +5484,7 @@ test("the children's lifecycle evidence reaches the view unless lifecycle.json c
     assert(#second.lifecycle.observations == 5, "the children's new observation is missing")
     assert(second.lifecycle.observations[5].observation_id == item.observation_id
       and second.lifecycle.observations[5].pool == "child_general")
+    -- Unreadable files reuse their last cached copy without hiding the sibling file.
     local function unreadable_poll(path)
       os.execute("chmod 000 " .. shell_quote(path))
       local ok_poll, poll_failure = pcall(poll_win, window, nil, instance)
@@ -5073,6 +5498,7 @@ test("the children's lifecycle evidence reaches the view unless lifecycle.json c
     local children_cached = unreadable_poll(binding_dir .. "/children-lifecycle.json")
     assert(children_cached.availability == "available" and #children_cached.observations == 5
       and #children_cached.diagnostics == 1, "an unreadable children's file lost its last copy")
+    -- lifecycle.json gates the facet: corrupt or future schema hides children's evidence too.
     local function lead_poll(write)
       write(binding_dir .. "/lifecycle.json")
       poll_win(window, nil, instance)
@@ -5080,7 +5506,8 @@ test("the children's lifecycle evidence reaches the view unless lifecycle.json c
     end
     local corrupt = lead_poll(function(path) write_file(path, "{not json") end)
     assert(corrupt.availability == "invalid" and #corrupt.observations == 0
-      and #corrupt.diagnostics == 1, "children's evidence was shown beside a corrupt lifecycle.json")
+      and #corrupt.diagnostics == 1,
+      "children's evidence was shown beside a corrupt lifecycle.json")
     local newer = copy_json(lead)
     newer.schema = newer.schema + 1
     local future = lead_poll(function(path) write_json_path(path, newer) end)
@@ -5092,9 +5519,11 @@ end)
 test("a stray children's lifecycle file beside a provider without sub-agents is not read", function()
   local wire = materialize_v2_fixture(11177)
   local binding_dir = fixture_binding_dir(wire)
-  write_sample(binding_dir .. "/binding.json", "binding", { address = wire.address, provider = "pi" })
+  write_sample(binding_dir .. "/binding.json", "binding",
+    { address = wire.address, provider = "pi" })
   write_file(binding_dir .. "/children-lifecycle.json", "{not json")
-  local instance, pane = load_test_plugin({ renderer = "manual" }), v2_pane(11177, wire)
+  local instance = load_test_plugin({ renderer = "manual" })
+  local pane = v2_pane(11177, wire)
   poll_v2(pane, nil, instance)
   local lifecycle = assert(pane_view(pane, instance)).lifecycle
   assert(lifecycle.availability == "absent" and #lifecycle.diagnostics == 0,
@@ -5116,8 +5545,8 @@ test("consumer manifest classification agrees with Rust and rejects incompatible
     local class, mode = api.classify_lifecycle_tool(row[1], row[2])
     assert(class == row[3] and mode == row[4])
   end
-  local raw, incompatible = assert(read_path(repo_root .. "/protocol/v2.json")),
-    test_dir .. "/consumer-manifest.json"
+  local raw = assert(read_path(repo_root .. "/protocol/v2.json"))
+  local incompatible = test_dir .. "/consumer-manifest.json"
   local function assert_rejected(value)
     write_json_path(incompatible, value)
     local bad = load_protocol(incompatible)
@@ -5135,7 +5564,8 @@ end)
 test("lifecycle snapshot grammar agrees with the shared fixture", function()
   local api = load_protocol()
   local fixture = fixtures.lifecycle_cases(
-    assert(api.decode_json(assert(read_path(repo_root .. "/tests/fixtures/lifecycle/observations.json")))))
+    assert(api.decode_json(assert(read_path(
+      repo_root .. "/tests/fixtures/lifecycle/observations.json")))))
   for _, case in ipairs(fixture.cases) do
     local parsed, problem = api.parse_v2_record(case.value, case.value.kind)
     assert((parsed and "valid" or problem.code) == case.expected, case.id)
@@ -5156,11 +5586,13 @@ test("lifecycle snapshot grammar agrees with the shared fixture", function()
     }
   end, function()
     for _, kind in ipairs({ "lifecycle_snapshot", "child_lifecycle_snapshot" }) do
-      local ok, result, problem, status = pcall(api.read_record_file, "/synthetic/lifecycle.json", kind)
+      local ok, result, problem, status = pcall(api.read_record_file, "/synthetic/lifecycle.json",
+        kind)
       assert(ok and not result and problem.code == "record_invalid" and status == "invalid", kind)
     end
   end)
-  assert(not api.parse_v2_record_json(string.rep("[", 9) .. string.rep("]", 9), "lifecycle_snapshot"),
+  assert(not api.parse_v2_record_json(
+    string.rep("[", 9) .. string.rep("]", 9), "lifecycle_snapshot"),
     "deep lifecycle containers must reject")
 end)
 
@@ -5174,18 +5606,24 @@ test("GUI callback has per-window baselines and detached lifecycle updates", fun
     write_file(dir .. "/lifecycle.json", json)
   end
   write_snapshot()
-  local messages, options, instance = {}, fixture_poll_options(), nil
+  local messages = {}
+  local options = fixture_poll_options()
+  local instance = nil
   local w1 = pane_window({ id = 13011, domain = "mux", attention = wire }, { window_id = 13011 })
   local w2 = pane_window({ id = 13012, domain = "mux", attention = wire }, { window_id = 13012 })
   instance = load_test_plugin({
     settled_title_fallback = false,
     on_view_change = function(message)
       messages[#messages + 1] = copy_json(message)
-      if message.view then message.view.provider, message.scope.address.pane_id = "mutated", "mutated" end
+      if message.view then
+        message.view.provider = "mutated"
+        message.scope.address.pane_id = "mutated"
+      end
       instance.poll(w1, options)
     end,
   })
-  instance.apply_to_config({}, { on_view_change = function() error("replacement must be ignored") end })
+  instance.apply_to_config({},
+    { on_view_change = function() error("replacement must be ignored") end })
   instance.poll(w1, options)
   instance.poll(w2, options)
   assert(#messages == 2 and messages[1].kind == "initial" and messages[2].kind == "initial")
@@ -5229,6 +5667,8 @@ test("a workspace switch hides a window without losing its views or its tab orde
   instance.poll(shown, options)
   assert(#messages == 1 and messages[1].kind == "initial")
 
+  -- On workspace switch WezTerm reuses the GUI window for the new workspace's mux window:
+  -- the hidden window leaves gui_windows() while remaining in mux.all_windows().
   options.gui_windows = { other }
   instance.poll(other, options)
   for _, message in ipairs(messages) do
@@ -5259,7 +5699,8 @@ test("GUI callback preserves binding targets through unavailable reads and repla
   local binding_dir = launch .. "/bindings/" .. SAMPLES.binding.binding_id
   os.remove(binding_dir .. "/end.json")
   local instance, messages = load_observing_plugin()
-  local window = pane_window({ id = 13020, domain = "mux", attention = wire }, { window_id = 13020 })
+  local window = pane_window({ id = 13020, domain = "mux", attention = wire },
+    { window_id = 13020 })
   poll_win(window, nil, instance)
   assert_poll_denied(launch .. "/current-binding.json", window, nil, instance)
   assert(messages[#messages].kind == "updated"
@@ -5267,7 +5708,8 @@ test("GUI callback preserves binding targets through unavailable reads and repla
   poll_win(window, nil, instance)
   assert(messages[#messages].kind == "updated")
 
-  local next_id, count = hex64("b"), #messages
+  local next_id = hex64("b")
+  local count = #messages
   write_sample(launch .. "/current-binding.json", "current_binding",
     { address = wire.address, binding_id = next_id })
   poll_win(window, nil, instance)
@@ -5280,16 +5722,19 @@ test("GUI callback preserves binding targets through unavailable reads and repla
 
   os.remove(launch .. "/current-binding.json")
   poll_win(window, nil, instance)
-  assert(messages[#messages].kind == "initial" and messages[#messages].scope.target.kind == "launch")
+  assert(messages[#messages].kind == "initial"
+    and messages[#messages].scope.target.kind == "launch")
   write_sample(launch .. "/current-binding.json", "current_binding",
     { address = wire.address, binding_id = SAMPLES.binding.binding_id })
   poll_win(window, nil, instance)
-  assert(messages[#messages].kind == "initial" and messages[#messages].scope.target.kind == "binding")
+  assert(messages[#messages].kind == "initial"
+    and messages[#messages].scope.target.kind == "binding")
 
   write_sample(binding_dir .. "/end.json", "binding_end",
     { address = wire.address, observed_mono_ns = "00000000009000000000" })
   poll_win(window, nil, instance)
-  assert(messages[#messages].kind == "updated" and messages[#messages].view.binding_phase == "ended")
+  assert(messages[#messages].kind == "updated"
+    and messages[#messages].view.binding_phase == "ended")
   assert(messages[#messages].view.provider_session_id == SAMPLES.binding.provider_session_id
     and messages[#messages].view.transcript_path == SAMPLES.binding.transcript_path,
     "an ended binding's delivered view still names its session file")
@@ -5306,7 +5751,8 @@ test("GUI callback preserves binding targets through unavailable reads and repla
   count = #messages
   poll_win(unclaimed, nil, instance)
   assert(#messages == count, "an unclaimed pane cannot fabricate a scope")
-  assert_errors_contain(nil, 2, "only the injected pointer failure and missing new binding are expected")
+  assert_errors_contain(nil, 2,
+    "only the injected pointer failure and missing new binding are expected")
 end)
 
 test("GUI callback exceptions do not corrupt future polls and title opt-out does no work", function()
@@ -5316,13 +5762,19 @@ test("GUI callback exceptions do not corrupt future polls and title opt-out does
   instance.apply_to_config({}, {
     auto_poll = false, dir = test_dir, review_key = false, auto_clear = {},
     settled_title_fallback = false,
-    on_view_change = function() calls = calls + 1; error("synthetic callback error") end,
+    on_view_change = function()
+      calls = calls + 1
+      error("synthetic callback error")
+    end,
   })
   assert(next(instance._internal.settled_title_state) == nil)
   local wire = materialize_v2_fixture(13003, hex64("e"))
   local pane = mux_pane(13030, { domain = "mux", attention = wire })
   local titles = 0
-  pane.get_title = function() titles = titles + 1; return tostring(titles) end
+  pane.get_title = function()
+    titles = titles + 1
+    return tostring(titles)
+  end
   local window = window_double({ window_id = 13030, focused = true })
   window.mux_window = function()
     return { tabs = function() return { { panes = function() return { pane } end } } end }
@@ -5345,10 +5797,14 @@ test("GUI callback exceptions do not corrupt future polls and title opt-out does
 end)
 
 test("an on_view_change error is logged with its text, once per distinct error", function()
-  local failures, calls = { "first failure", "first failure", "second failure" }, 0
+  local failures = { "first failure", "first failure", "second failure" }
+  local calls = 0
   local instance = load_test_plugin({
     renderer = "manual",
-    on_view_change = function() calls = calls + 1; error(failures[calls] or "later failure", 0) end,
+    on_view_change = function()
+      calls = calls + 1
+      error(failures[calls] or "later failure", 0)
+    end,
   })
   for index = 1, 3 do
     local wire = materialize_v2_fixture(13070 + index, hex64("9"))
@@ -5366,16 +5822,19 @@ test("an on_view_change error is logged with its text, once per distinct error",
 end)
 
 test("scalar lookup refuses two full pane addresses", function()
-  local a, b = materialize_v2_fixture(42, hex64("a")), materialize_v2_fixture(42, hex64("b"))
+  local a = materialize_v2_fixture(42, hex64("a"))
+  local b = materialize_v2_fixture(42, hex64("b"))
   local instance = load_test_plugin()
-  local pa, pb = { id = 12001, domain = "a", attention = a }, { id = 12002, domain = "b", attention = b }
+  local pa = { id = 12001, domain = "a", attention = a }
+  local pb = { id = 12002, domain = "b", attention = b }
   poll_win(tab_window({ pa, pb }), nil, instance)
   assert(pane_view(pa, instance) and pane_view(pb, instance))
   assert(instance.get_attention(42) == nil, "scalar lookup selected a realm")
 end)
 
 test("a shared full address survives one window dropping it", function()
-  local a, b = materialize_v2_fixture(42, hex64("e")), materialize_v2_fixture(43, hex64("e"))
+  local a = materialize_v2_fixture(42, hex64("e"))
+  local b = materialize_v2_fixture(43, hex64("e"))
   local instance = load_test_plugin()
   local function poll_shared(id, wire)
     local w = pane_window({ id = id, domain = "shared", attention = wire }, { window_id = id })
@@ -5392,10 +5851,13 @@ test("a shared full address survives one window dropping it", function()
 end)
 
 test("a first observation through Alt+B participates in scalar ambiguity", function()
-  local a, b = materialize_v2_fixture(42, hex64("a")), materialize_v2_fixture(42, hex64("b"))
+  local a = materialize_v2_fixture(42, hex64("a"))
+  local b = materialize_v2_fixture(42, hex64("b"))
   local instance, config = load_key_plugin()
-  local pa, pb = { id = 12011, domain = "a", attention = a }, { id = 12012, domain = "b", attention = b }
-  local wa, wb = pane_window(pa, { window_id = 9022 }), pane_window(pb, { window_id = 9023 })
+  local pa = { id = 12011, domain = "a", attention = a }
+  local pb = { id = 12012, domain = "b", attention = b }
+  local wa = pane_window(pa, { window_id = 9022 })
+  local wb = pane_window(pb, { window_id = 9023 })
   poll_win(wa, nil, instance)
   assert(instance.get_attention(42) == "notify")
   press_flag_key(config, "b", wb, pb)
@@ -5406,7 +5868,8 @@ test("a first observation through Alt+B participates in scalar ambiguity", funct
 end)
 
 test("Alt+B replaces the same pane's earlier identity", function()
-  local id, instance, config = 12013, load_key_plugin()
+  local id = 12013
+  local instance, config = load_key_plugin()
   instance.poll(pane_window({ id = id, domain = "local" }, { window_id = 9024 }),
     { now_ms = 1000, call_after = function() end })
   local entry = { id = id, domain = "local", attention = materialize_v2_fixture(id, hex64("f")) }
@@ -5417,15 +5880,21 @@ test("Alt+B replaces the same pane's earlier identity", function()
 end)
 
 test("every v2 record has a bounded file read", function()
-  local api, original, requested = load_protocol(), io.open, nil
+  local api = load_protocol()
+  local original = io.open
+  local requested = nil
   with_override(io, "open", function(path, mode)
     if path ~= "/synthetic/claim.json" then return original(path, mode) end
     return {
-      read = function(_, count) requested = count; return "{}" end,
+      read = function(_, count)
+        requested = count
+        return "{}"
+      end,
       close = function() return true end,
     }
   end, function() assert(pcall(api.read_record_file, "/synthetic/claim.json", "claim")) end)
-  assert(requested == api.protocol.limits.max_json_bytes + 1, "unbounded read: " .. tostring(requested))
+  assert(requested == api.protocol.limits.max_json_bytes + 1,
+    "unbounded read: " .. tostring(requested))
 end)
 
 test("a retry needs a new live observation when inventory fails", function()
@@ -5460,7 +5929,9 @@ test("an unknown option or a value of the wrong kind is named, and the default u
     acknowledge_types = { "stop" }, renderer = "tabs", colors = "red", show_provider = "yes",
   })
   assert(ok, "a wrong option must not break the config: " .. tostring(instance))
-  assert_warnings_all({ "acknowledge_types", "auto_clear", "renderer", "tabs", "colors", "show_provider" },
+  assert_warnings_all({
+    "acknowledge_types", "auto_clear", "renderer", "tabs", "colors", "show_provider",
+  },
     "bad options must be named")
   assert(#handlers["format-tab-title"] == before + 1,
     "an unrecognised renderer falls back to the default tab renderer")
@@ -5470,13 +5941,16 @@ end)
 test("options that went with flat markers are named as ignored, and change nothing", function()
   for _, value in ipairs({ false, true }) do
     local before = #(handlers["format-tab-title"] or {})
-    local instance = load_test_plugin({ stale_after_ms = { thinking = 1 }, format_tab_title = value })
+    local instance = load_test_plugin({
+      stale_after_ms = { thinking = 1 }, format_tab_title = value,
+    })
     assert_warnings_all({
       "unknown option stale_after_ms is ignored; it applied only to flat marker files",
       'unknown option format_tab_title is ignored; format_tab_title = false is now '
         .. 'renderer = "manual", and true was the default',
     }, "format_tab_title = " .. tostring(value))
-    assert(#handlers["format-tab-title"] == before + 1, "format_tab_title does not choose the renderer")
+    assert(#handlers["format-tab-title"] == before + 1,
+      "format_tab_title does not choose the renderer")
     assert(instance.remove_marker == nil, "remove_marker went with the flat files it removed")
   end
 end)
@@ -5491,16 +5965,22 @@ test("a dir option the writer would refuse is named, and the default used", func
   }
   for _, case in ipairs(cases) do
     local commands, config = {}, {}
-    with_override(os, "execute", function(command) commands[#commands + 1] = command; return 0 end,
+    with_override(os, "execute", function(command)
+      commands[#commands + 1] = command
+      return 0
+    end,
       function() load_test_plugin({ renderer = "manual", dir = case[1] }, config) end)
-    local warnings, named = drain_warnings(), false
+    local warnings = drain_warnings()
+    local named = false
     for _, message in ipairs(warnings) do
       if message:find("option dir", 1, true) and message:find(case[2], 1, true)
           and not message:find("\27", 1, true) then named = true end
     end
-    assert(named, "the warning names the rule for " .. case[2] .. ": " .. table.concat(warnings, "\n"))
+    assert(named,
+      "the warning names the rule for " .. case[2] .. ": " .. table.concat(warnings, "\n"))
     local exported = config.set_environment_variables.WEZTERM_ATTENTION_DIR
-    assert(exported ~= case[1] and exported:sub(1, 1) == "/", "the refused dir must not reach panes")
+    assert(exported ~= case[1] and exported:sub(1, 1) == "/",
+      "the refused dir must not reach panes")
     assert(#commands == 1 and not commands[1]:find(case[1], 1, true),
       "the refused dir must not be created")
   end
@@ -5532,7 +6012,8 @@ test("a wrong value inside an option table is named, and its default used", func
     local text = rendered_text(rendered)
     assert(text:find(MARK.frames[1], 1, true) and rendered[1].Background.Color == "#1c1730",
       case.name .. ": the default spinner and tint are drawn, got " .. text)
-    local b, m = key_entry(config, "b"), key_entry(config, "m")
+    local b = key_entry(config, "b")
+    local m = key_entry(config, "m")
     assert(b and b.mods == "ALT", case.name .. ": the review key is Alt+B")
     assert(m and m.mods == "ALT", case.name .. ": the mute key is Alt+M")
   end
@@ -5570,8 +6051,10 @@ test("a priority or auto_clear that is not a list of attention types is named, a
       priority = case.priority, auto_clear = case.auto_clear })
     assert_warnings_all({ "option " .. case.name, case.says, "the default is used" },
       case.name .. " must be named with what was wrong")
-    local ranking, acknowledged = instance._active_priority_map, instance._active_acknowledge_set
-    assert(ranking.thinking == 1 and ranking.review == 2 and ranking.stop == 3 and ranking.notify == 4,
+    local ranking = instance._active_priority_map
+    local acknowledged = instance._active_acknowledge_set
+    assert(ranking.thinking == 1 and ranking.review == 2 and ranking.stop == 3
+        and ranking.notify == 4,
       case.name .. ": the default ranking applies")
     assert(acknowledged.stop and acknowledged.notify and not acknowledged.thinking,
       case.name .. ": the default auto_clear applies")
@@ -5583,7 +6066,8 @@ test("a title_formatter given with the manual renderer is named as unused", func
   load_test_plugin({ renderer = "manual", title_formatter = function() return "unused" end })
   assert_warnings_all({ "option title_formatter", "wrap_title_formatter" },
     "the formatter is named with where it belongs")
-  assert(#(handlers["format-tab-title"] or {}) == before, "the manual renderer registers no handler")
+  assert(#(handlers["format-tab-title"] or {}) == before,
+    "the manual renderer registers no handler")
 end)
 
 test("a second apply_to_config is named, and changes nothing", function()
@@ -5602,7 +6086,8 @@ test("a valid value for every option logs no warning, and is used as given", fun
   local instance, config = load_test_plugin({
     renderer = "tab", review_key = { key = "r", mods = "CTRL" },
     title_formatter = function() return "base" end, on_view_change = function() end,
-    request_redraw = false, show_provider = true, show_directory = false, settled_title_fallback = false,
+    request_redraw = false, show_provider = true, show_directory = false,
+    settled_title_fallback = false,
     colors = { thinking = "#000001", stop = "#000002", notify = "#000003", review = "#000004" },
     indicators = { thinking_frames = { "a ", "b " }, stop = "s ", notify = "n ", review = "r " },
     priority = { "notify", "stop", "review", "thinking" }, auto_clear = {},
@@ -5613,7 +6098,8 @@ test("a valid value for every option logs no warning, and is used as given", fun
     "the ranking is the one given")
   assert(next(instance._active_acknowledge_set) == nil, "an empty auto_clear acknowledges nothing")
   assert(instance._active_colors.review == "#000004"
-      and instance._active_indicators.thinking_frames[2] == "b ", "colors and indicators are as given")
+      and instance._active_indicators.thinking_frames[2] == "b ",
+      "colors and indicators are as given")
   assert(config.keys[1].key == "r", "the review key is the one given")
 end)
 
@@ -5632,7 +6118,10 @@ test("on Windows the directories are made with cmd.exe's mkdir", function()
   local commands = {}
   with_overrides({
     { package, "config", "\\\n;\n?\n!\n-\n" },
-    { os, "execute", function(command) commands[#commands + 1] = command; return 0 end },
+    { os, "execute", function(command)
+      commands[#commands + 1] = command
+      return 0
+    end },
   }, function() load_test_plugin({ renderer = "manual", dir = "C:/Users/someone/state" }) end)
   assert(#commands == 1, "one directory command, got " .. #commands)
   assert(not commands[1]:find("-p", 1, true) and not commands[1]:find("umask", 1, true),
@@ -5644,7 +6133,10 @@ end)
 test("the default state root follows the same order as the writer", function()
   local home_default = test_dir .. "/.local/state/wezterm-attention"
   local cases = {
-    { env = { WEZTERM_ATTENTION_DIR = test_dir .. "/explicit", XDG_STATE_HOME = test_dir .. "/xdg" },
+    { env = {
+        WEZTERM_ATTENTION_DIR = test_dir .. "/explicit",
+        XDG_STATE_HOME = test_dir .. "/xdg",
+      },
       root = test_dir .. "/explicit" },
     { env = { WEZTERM_ATTENTION_DIR = "", XDG_STATE_HOME = test_dir .. "/xdg" },
       root = test_dir .. "/xdg/wezterm-attention" },
@@ -5655,16 +6147,28 @@ test("the default state root follows the same order as the writer", function()
     { env = { WEZTERM_ATTENTION_DIR = "relative/dir" }, root = home_default, warned = true },
   }
   local limit = read_json_fixture(repo_root .. "/protocol/v2.json").limits.path_max_bytes
-  local function path_of(bytes) return ("/" .. string.rep("a", 7)):rep(bytes / 8) end
+  local function path_of(bytes)
+    return ("/" .. string.rep("a", 7)):rep(bytes / 8)
+  end
   assert(#path_of(limit) == limit, "precondition: the bound is a multiple of 8")
-  for _, unsafe in ipairs({ test_dir .. "/x\1y", test_dir .. "/x\27[31my", test_dir .. "/x\194\133y",
+  for _,
+  unsafe in ipairs({ test_dir .. "/x\1y", test_dir .. "/x\27[31my", test_dir .. "/x\194\133y",
       test_dir .. "/x\127y", path_of(limit) .. "b" }) do
     cases[#cases + 1] = { env = { XDG_STATE_HOME = unsafe }, root = home_default }
-    cases[#cases + 1] = { env = { WEZTERM_ATTENTION_DIR = unsafe }, root = home_default, warned = true }
+    cases[#cases + 1] = {
+      env = { WEZTERM_ATTENTION_DIR = unsafe }, root = home_default, warned = true,
+    }
   end
-  for _, broken in ipairs({ test_dir .. "/x\233y", test_dir .. "/x\226\130", test_dir .. "/x\192\175y" }) do
-    cases[#cases + 1] = { env = { XDG_STATE_HOME = broken }, root = home_default, warned = "XDG_STATE_HOME" }
-    cases[#cases + 1] = { env = { WEZTERM_ATTENTION_DIR = broken }, root = home_default, warned = true }
+  -- Invalid UTF-8 (lone byte, truncated sequence, overlong) fails the writer's text check.
+  for _, broken in ipairs({
+    test_dir .. "/x\233y", test_dir .. "/x\226\130", test_dir .. "/x\192\175y",
+  }) do
+    cases[#cases + 1] = {
+      env = { XDG_STATE_HOME = broken }, root = home_default, warned = "XDG_STATE_HOME",
+    }
+    cases[#cases + 1] = {
+      env = { WEZTERM_ATTENTION_DIR = broken }, root = home_default, warned = true,
+    }
   end
   cases[#cases + 1] = { env = { XDG_STATE_HOME = test_dir .. "/état" },
     root = test_dir .. "/état/wezterm-attention" }
@@ -5675,6 +6179,7 @@ test("the default state root follows the same order as the writer", function()
   for index, case in ipairs(cases) do
     local instance = load_with_environment(case.env)
     with_override(os, "execute", function(command)
+      -- A path at path_max_bytes exceeds OS mkdir limits, so stub only the shell mkdir.
       if #command > 1000 then return 0 end
       return real_execute(command)
     end, function()
@@ -5686,7 +6191,8 @@ test("the default state root follows the same order as the writer", function()
     local warnings = drain_warnings()
     if case.warned then
       local name = case.warned == true and "WEZTERM_ATTENTION_DIR" or case.warned
-      assert(#warnings == 1 and warnings[1]:find(name, 1, true) and not warnings[1]:find("[\128-\255]"),
+      assert(#warnings == 1 and warnings[1]:find(name, 1, true)
+          and not warnings[1]:find("[\128-\255]"),
         "case " .. index .. ": " .. name .. " must be named once in the log, without its bytes")
     else
       assert(#warnings == 0, "case " .. index .. " warned: " .. tostring(warnings[1]))
@@ -5697,6 +6203,7 @@ end)
 test("loading without a module path fails with directions, and an explicit path loads", function()
   local chunk = assert(loadfile(repo_root .. "/plugin/init.lua"))
   local ok, failure, explicit_ok, explicit
+  -- WezTerm's Lua omits the debug library; hide LuaJIT's so dofile cannot read its own path.
   with_override(_G, "debug", nil, function()
     ok, failure = pcall(chunk)
     explicit_ok, explicit = pcall(chunk, "wezterm-attention", repo_root .. "/plugin/init.lua")
@@ -5708,22 +6215,33 @@ test("loading without a module path fails with directions, and an explicit path 
     "a module path passed by the caller must be enough: " .. tostring(explicit))
 end)
 
+-- Mirrors a wezterm.plugin.require checkout before install-cli.sh builds the writer.
 local function unbuilt_plugin_copy()
   local root = test_dir .. "/unbuilt-copy"
   assert(os.execute("rm -rf " .. shell_quote(root) .. " && mkdir -p " .. shell_quote(root)
-    .. " && cp -R " .. shell_quote(repo_root .. "/plugin") .. " " .. shell_quote(repo_root .. "/protocol")
+    .. " && cp -R " .. shell_quote(repo_root .. "/plugin") .. " "
+      .. shell_quote(repo_root .. "/protocol")
     .. " " .. shell_quote(repo_root .. "/bin") .. " " .. shell_quote(root)) == 0)
   return root
 end
 
 test("a discovered root without the writer is named once and starts no process", function()
-  local root, started = unbuilt_plugin_copy(), 0
+  local root = unbuilt_plugin_copy()
+  local started = 0
   with_overrides({
-    { wezterm, "run_child_process", function() started = started + 1; return false, "", "" end },
-    { wezterm, "background_child_process", function() started = started + 1; return true end },
+    { wezterm, "run_child_process", function()
+      started = started + 1
+      return false, "", ""
+    end },
+    { wezterm, "background_child_process", function()
+      started = started + 1
+      return true
+    end },
   }, function()
     local instance = dofile(root .. "/plugin/init.lua")
-    local config = { unix_domains = { { name = "unbuilt", socket_path = "/tmp/attention-unbuilt.sock" } } }
+    local config = {
+      unix_domains = { { name = "unbuilt", socket_path = "/tmp/attention-unbuilt.sock" } },
+    }
     instance.apply_to_config(config, { auto_poll = false, dir = test_dir, review_key = false })
     local warnings = assert_warnings_contain(root .. "/libexec/attention-rs", 1,
       "the missing writer must be named once with the way out")
@@ -5756,6 +6274,8 @@ test("an explicit integration root is the one whose command runs", function()
   end)
 end)
 
+-- Exporting WEZTERM_ATTENTION_ROOT tells producers to invoke this checkout's shim;
+-- doing so before the writer binary exists would make every hook fail.
 test("the v2 root is exported only once the writer it selects is installed", function()
   local root = test_dir .. "/integration-root"
   mkdir_p(root .. "/bin")
@@ -5764,9 +6284,12 @@ test("the v2 root is exported only once the writer it selects is installed", fun
   drain_errors()
   local _, unbuilt_config = load_test_plugin({ integration_root = root })
   local unbuilt_env = unbuilt_config.set_environment_variables or {}
-  assert(unbuilt_env.WEZTERM_ATTENTION_ROOT == nil, "a checkout with no writer must not claim the v2 root")
-  assert(unbuilt_env.WEZTERM_ATTENTION_DIR == test_dir, "the state directory is exported all the same")
-  assert(#drain_errors() == 0, "a checkout not yet built is named as a warning, not reported as a fault")
+  assert(unbuilt_env.WEZTERM_ATTENTION_ROOT == nil,
+    "a checkout with no writer must not claim the v2 root")
+  assert(unbuilt_env.WEZTERM_ATTENTION_DIR == test_dir,
+    "the state directory is exported all the same")
+  assert(#drain_errors() == 0,
+    "a checkout not yet built is named as a warning, not reported as a fault")
 
   write_file(root .. "/libexec/attention-rs", "#!/bin/sh\nexit 0\n")
   local _, built_config = load_test_plugin({ integration_root = root })
@@ -5775,18 +6298,25 @@ test("the v2 root is exported only once the writer it selects is installed", fun
   assert(#drain_errors() == 0, "an installed writer must log nothing")
 end)
 
-local function mux_p(id, extra) return merge({ id = id, domain = "mux" }, extra) end
+local function mux_pane_spec(id, extra)
+  return merge({ id = id, domain = "mux" }, extra)
+end
 
 test("a tab that vanishes mid-poll costs neither the later tabs nor what they show", function()
   write_activity(7701, "stop")
   write_activity(7702, "notify")
-  local window, kept, racing = 7700, 61, 62
+  -- Reuse one window id across polls so the absence check compares against prior ticks.
+  local window = 7700
+  local kept = 61
+  local racing = 62
   poll_tabs(window, { mux_tab(kept, { 7701 }), mux_tab(racing, { 7702 }) })
   assert(get_attention(7701) == "stop" and get_attention(7702) == "notify",
     "both panes should be cached before the race")
 
   write_activity(7701, "notify")
-  local raced = window_double({ window_id = window, tabs = { gone_tab(racing), mux_tab(kept, { 7701 }) } })
+  local raced = window_double({
+    window_id = window, tabs = { gone_tab(racing), mux_tab(kept, { 7701 }) },
+  })
   local ok, poll_error = pcall(attention.poll, raced)
   assert(ok, "a tab closing mid-poll must not abort the poll: " .. tostring(poll_error))
   assert(get_attention(7701) == "notify",
@@ -5794,15 +6324,20 @@ test("a tab that vanishes mid-poll costs neither the later tabs nor what they sh
   assert(get_attention(7702) == "notify",
     "a pane absent only because its tab could not be read is not a closed pane")
 
+  -- Protection lasts only while the tab stays listed; once WezTerm drops it, absent panes retire.
   poll_tabs(window, { mux_tab(kept, { 7701 }) })
   assert(get_attention(7702) == nil, "a dropped tab's panes must be retired like any other")
 end)
 
+-- WezTerm tracks window tabs separately from mux drops and defers pruning during activity,
+-- so an unreadable tab can persist across ticks and could have received a moved pane.
 test("an unreadable tab defers retiring its panes, and answering releases it", function()
   write_activity(7801, "stop")
   write_activity(7802, "notify")
   write_activity(7803, "stop")
-  local window, kept, racing = 7800, 81, 82
+  local window = 7800
+  local kept = 81
+  local racing = 82
   poll_tabs(window, { mux_tab(kept, { 7801, 7803 }), mux_tab(racing, { 7802 }) })
   assert(get_attention(7803) == "stop", "the third pane starts present")
   poll_tabs(window, { gone_tab(racing), mux_tab(kept, { 7801 }) })
@@ -5813,6 +6348,7 @@ test("an unreadable tab defers retiring its panes, and answering releases it", f
   assert(get_attention(7803) == nil, "a closed pane is retired once the window can be read")
 end)
 
+-- Exercises the second tab-list walk (finding the focused pane's tab after inventory).
 test("a vanished tab does not stop the focused pane being acknowledged", function()
   write_activity(7901, "stop")
   local ok
@@ -5830,7 +6366,7 @@ test("a scope nobody could look at is not a scope that was lost", function()
   local wire = materialize_v2_fixture(13101, hex64("d"))
   local instance, messages = load_observing_plugin({ settled_title_fallback = false })
   local present = window_double({
-    window_id = 13111, tabs = { mux_tab(131, { mux_p(13101, { attention = wire }) }) },
+    window_id = 13111, tabs = { mux_tab(131, { mux_pane_spec(13101, { attention = wire }) }) },
   })
   poll_win(present, nil, instance)
   assert(#messages == 1 and messages[1].kind == "initial", "the scope should arrive once")
@@ -5858,7 +6394,9 @@ end)
 test("a remembered domain keeps what a pane showed but cannot retire it", function()
   write_activity(7601, "stop")
   write_activity(7602, "notify")
-  local window, racing, sibling = 7600, 61, 62
+  local window = 7600
+  local racing = 61
+  local sibling = 62
   poll_tabs(window, { mux_tab(racing, { 7601 }), mux_tab(sibling, { 7602 }) })
   assert(get_attention(7602) == "notify", "both panes start observed")
   poll_tabs(window, { gone_tab(racing), mux_tab(sibling, {}) })
@@ -5885,11 +6423,15 @@ end)
 test("an event published between the two reads is not the one dismissed", function()
   local wire = materialize_v2_fixture(73)
   local binding_root_path = fixture_binding_dir(wire)
-  local activity_path, ack_path = binding_root_path .. "/activity.json", binding_root_path .. "/ack.json"
-  local ack_before, pane_spec, republished = assert(read_path(ack_path)), v2_pane(9073, wire), false
+  local activity_path = binding_root_path .. "/activity.json"
+  local ack_path = binding_root_path .. "/ack.json"
+  local ack_before = assert(read_path(ack_path))
+  local pane_spec = v2_pane(9073, wire)
+  local republished = false
   local spawned = with_plugin_command(acknowledging_answer, function()
     poll_win(pane_window(pane_spec, {
       focused = true, active_pane_id = pane_spec,
+      -- is_focused() runs between inventory read and ack, matching the real producer race window.
       on_focus_check = function()
         if republished then return end
         republished = true
@@ -5907,26 +6449,35 @@ test("an event published between the two reads is not the one dismissed", functi
     "the newly published event is taken into the cache, so the next tick can show it")
 end)
 
+-- Reattached mux panes briefly appear with a fresh local id and no WEZTERM_ATTENTION;
+-- treating them as proof the domain returned would delete records (including review flags).
 test("an unresolved pane on a domain is not proof an identity there is gone", function()
   write_activity(8842, "stop")
-  local window, anchor = 4200, mux_tab(421, { { id = 900, domain = "local" } })
-  poll_tabs(window, { anchor, mux_tab(422, { mux_p(8700, { attention = seeded_wire(8842) }) }) })
-  assert(get_attention(8842) == "stop", "the remote pane is observed through its published identity")
+  local window = 4200
+  local anchor = mux_tab(421, { { id = 900, domain = "local" } })
+  poll_tabs(window,
+    { anchor, mux_tab(422, { mux_pane_spec(8700, { attention = seeded_wire(8842) }) }) })
+  assert(get_attention(8842) == "stop",
+    "the remote pane is observed through its published identity")
   poll_tabs(window, { anchor })
   assert(get_attention(8842) == "stop", "an unobserved domain decides nothing")
-  poll_tabs(window, { anchor, mux_tab(422, { mux_p(8701) }) })
-  assert(get_attention(8842) == "stop", "a pane that has not said who it is cannot say who it is not")
-  poll_tabs(window, { anchor, mux_tab(422, { mux_p(8702, { published = 8843 }) }) })
+  poll_tabs(window, { anchor, mux_tab(422, { mux_pane_spec(8701) }) })
+  assert(get_attention(8842) == "stop",
+    "a pane that has not said who it is cannot say who it is not")
+  poll_tabs(window, { anchor, mux_tab(422, { mux_pane_spec(8702, { published = 8843 }) }) })
   assert(get_attention(8842) == nil, "a fully identified domain that excludes it retires it")
 end)
 
 test("seeing no event is a reason to refuse, not a reason to skip the check", function()
   local wire = materialize_v2_fixture(74)
   local binding_root_path = fixture_binding_dir(wire)
-  local activity_path, ack_path = binding_root_path .. "/activity.json", binding_root_path .. "/ack.json"
+  local activity_path = binding_root_path .. "/activity.json"
+  local ack_path = binding_root_path .. "/ack.json"
   local activity = decode_json(assert(read_path(activity_path)))
   assert(os.remove(activity_path))
-  local ack_before, pane_spec, published = assert(read_path(ack_path)), v2_pane(9074, wire), false
+  local ack_before = assert(read_path(ack_path))
+  local pane_spec = v2_pane(9074, wire)
+  local published = false
   poll_win(pane_window(pane_spec, {
     focused = true, active_pane_id = pane_spec,
     on_focus_check = function()
@@ -5946,7 +6497,8 @@ test("a domain seen through one readable tab is not a domain reported as publish
     local waiting = mux_tab(1, { capture.pane(9940) })
     local resolved = mux_tab(2, { capture.pane(9941, { published = 9941 }) })
     capture.poll(window_double({ window_id = 8160, tabs = { waiting, resolved } }), 2)
-    assert(#capture.spawned == 1 and #capture.scheduled == 1, "the unpublished pane starts one schedule")
+    assert(#capture.spawned == 1 and #capture.scheduled == 1,
+      "the unpublished pane starts one schedule")
     capture.poll(window_double({ window_id = 8160, tabs = { gone_tab(1), resolved } }))
     capture.scheduled[1].callback()
     assert(#capture.spawned == 2, "a partial look at the domain must not retire its retry")
@@ -5957,13 +6509,15 @@ test("identity uncertainty survives the tab that raised it going quiet", functio
   write_activity(8844, "stop")
   local window = 4400
   local anchor = mux_tab(441, { { id = 910, domain = "local" } })
-  local sibling = mux_tab(443, { mux_p(703, { published = 8845 }) })
-  poll_tabs(window, { anchor, mux_tab(442, { mux_p(8704, { attention = seeded_wire(8844) }) }) })
+  local sibling = mux_tab(443, { mux_pane_spec(703, { published = 8845 }) })
+  poll_tabs(window,
+    { anchor, mux_tab(442, { mux_pane_spec(8704, { attention = seeded_wire(8844) }) }) })
   assert(get_attention(8844) == "stop", "observed through its published identity")
   poll_tabs(window, { anchor })
   assert(get_attention(8844) == "stop", "an unobserved domain decides nothing")
-  poll_tabs(window, { anchor, mux_tab(442, { mux_p(8705) }), sibling })
+  poll_tabs(window, { anchor, mux_tab(442, { mux_pane_spec(8705) }), sibling })
   assert(get_attention(8844) == "stop", "an unresolved pane blocks conclusion while enumerated")
+  -- Tab 442 stops answering while sibling keeps the domain present; uncertainty must persist.
   poll_tabs(window, { anchor, gone_tab(442), sibling })
   assert(get_attention(8844) == "stop", "a tab going quiet cannot resolve what it had not resolved")
   poll_tabs(window, { anchor, sibling })
@@ -5984,7 +6538,8 @@ test("another window's poll cannot decide what this one acknowledges", function(
     end,
   })
   assert(raced, "the test must have raced the focus query")
-  assert(#spawned == 1 and plugin_arguments(spawned[1]):find("--activity-event-id " .. seen, 1, true),
+  assert(#spawned == 1
+      and plugin_arguments(spawned[1]):find("--activity-event-id " .. seen, 1, true),
     "the command is told the publication this poll read, not the one in the shared cache")
   assert(not acknowledgement_exists(46),
     "this poll read publication one, so it has no standing to dismiss publication two")
@@ -5994,13 +6549,16 @@ test("a tab nobody has ever read bounds nothing, so it settles nothing", functio
   write_activity(48, "stop")
   local window = 4800
   local anchor = mux_tab(481, { { id = 920, domain = "local" } })
-  local sibling = mux_tab(483, { mux_p(706, { published = 49 }) })
-  poll_tabs(window, { anchor, mux_tab(482, { mux_p(707, { attention = seeded_wire(48) }) }) })
+  local sibling = mux_tab(483, { mux_pane_spec(706, { published = 49 }) })
+  poll_tabs(window,
+    { anchor, mux_tab(482, { mux_pane_spec(707, { attention = seeded_wire(48) }) }) })
   assert(get_attention(48) == "stop", "observed through its published identity")
   poll_tabs(window, { anchor })
   assert(get_attention(48) == "stop", "an unobserved domain decides nothing")
+  -- First-read failure has no prior membership to bound it, blocking absence across the window.
   poll_tabs(window, { anchor, gone_tab(484), sibling })
-  assert(get_attention(48) == "stop", "an unread tab could be holding it, and nothing says otherwise")
+  assert(get_attention(48) == "stop",
+    "an unread tab could be holding it, and nothing says otherwise")
   poll_tabs(window, { anchor, gone_tab(484), sibling })
   assert(get_attention(48) == "stop", "repeating an unanswered question does not answer it")
   poll_tabs(window, { anchor, sibling })
@@ -6017,10 +6575,13 @@ test("a pane that changes storage key keeps its records and gives up the old key
   assert(get_attention(50) == nil, "the old key is not what this pane goes by any more")
 end)
 
+-- Reading the same GUI pane under a new storage key is a direct replacement; an unrelated
+-- unreadable tab must not keep the old key alive until a reconnect severs the link.
 test("a proven replacement survives uncertainty about something else", function()
   local function upgrade_under(pane_id, unrelated_answers)
     write_activity(pane_id, "stop")
-    local window, options = 5200 + pane_id, fixture_poll_options()
+    local window = 5200 + pane_id
+    local options = fixture_poll_options()
     local anchor = mux_tab(521, { { id = 930, domain = "local" } })
     local unrelated = unrelated_answers
       and mux_tab(522, { { id = 931, domain = "local" } }) or gone_tab(522)
@@ -6038,9 +6599,9 @@ end)
 test("a live pane that has not identified itself retires no name", function()
   write_activity(58, "stop")
   local anchor = mux_tab(581, { { id = 950, domain = "local" } })
-  poll_tabs(5800, { anchor, mux_tab(582, { mux_p(810, { attention = seeded_wire(58) }) }) })
+  poll_tabs(5800, { anchor, mux_tab(582, { mux_pane_spec(810, { attention = seeded_wire(58) }) }) })
   assert(get_attention(58) == "stop", "observed under its published name")
-  poll_tabs(5800, { anchor, mux_tab(582, { mux_p(810) }) })
+  poll_tabs(5800, { anchor, mux_tab(582, { mux_pane_spec(810) }) })
   assert(get_attention(58) == "stop",
     "an unidentified pane cannot disown a name, and the reading stands")
 end)
@@ -6050,7 +6611,8 @@ test("an unreadable identity leaves a domain's publication unconcluded", functio
     local waiting = mux_tab(1, { capture.pane(9950) })
     local resolved = mux_tab(2, { capture.pane(9951, { published = 9951 }) })
     capture.poll(window_double({ window_id = 8170, tabs = { waiting, resolved } }), 2)
-    assert(#capture.spawned == 1 and #capture.scheduled == 1, "the unpublished pane starts one schedule")
+    assert(#capture.spawned == 1 and #capture.scheduled == 1,
+      "the unpublished pane starts one schedule")
     capture.poll(window_double({ window_id = 8170, tabs = {
       mux_tab(1, { capture.pane(9952, { attention = "{ not json" }) }), resolved,
     } }))
@@ -6062,19 +6624,24 @@ end)
 
 test("a domain nobody could see this tick keeps its retry", function()
   with_republication("quiet-realm", "/tmp/attention-quiet.sock", function(_, capture)
-    capture.poll(window_double({ window_id = 8180, tabs = { mux_tab(1, { capture.pane(9960) }) } }), 2)
-    assert(#capture.spawned == 1 and #capture.scheduled == 1, "the unpublished pane starts one schedule")
+    capture.poll(window_double({ window_id = 8180, tabs = { mux_tab(1, { capture.pane(9960) }) } }),
+      2)
+    assert(#capture.spawned == 1 and #capture.scheduled == 1,
+      "the unpublished pane starts one schedule")
     capture.poll(window_double({ window_id = 8180, tabs = { gone_tab(1) } }))
     capture.scheduled[1].callback()
     assert(#capture.spawned == 2, "the obligation survives a tick that could not see it")
   end)
 end)
 
+-- Unresolvable handles land in an unknown-domain bucket, leaving the old domain observed
+-- and resolved so decide_absence itself must refuse to retire the pane's old key.
 test("a pane that answers only with its id decides nothing about its old name", function()
   local target = 8870
   write_activity(target, "stop")
-  local sibling = mux_tab(888, { mux_p(8873, { published = 8874 }) })
-  poll_tabs(8871, { mux_tab(887, { mux_p(8872, { attention = seeded_wire(target) }) }), sibling })
+  local sibling = mux_tab(888, { mux_pane_spec(8873, { published = 8874 }) })
+  poll_tabs(8871,
+    { mux_tab(887, { mux_pane_spec(8872, { attention = seeded_wire(target) }) }), sibling })
   assert(get_attention(target) == "stop", "observed under its published name")
   poll_tabs(8871, { mux_tab(887, { { id = 8872, unresolvable = true } }), sibling })
   assert(get_attention(target) == "stop",
@@ -6083,12 +6650,16 @@ test("a pane that answers only with its id decides nothing about its old name", 
 end)
 
 test("a poll reads realm.json and incarnation.json once across panes in the same incarnation", function()
-  local p1, p2, p3 = 8891, 8892, 8893
+  local p1 = 8891
+  local p2 = 8892
+  local p3 = 8893
   write_activity(p1, "stop")
   write_activity(p2, "thinking")
   write_activity(p3, "notify")
   local fresh = load_test_plugin({ settled_title_fallback = false, request_redraw = false })
-  local realm_opens, inc_opens, orig_open = 0, 0, io.open
+  local realm_opens = 0
+  local inc_opens = 0
+  local orig_open = io.open
   with_override(io, "open", function(path, mode)
     if type(path) == "string" then
       if path:match("/realm%.json$") then realm_opens = realm_opens + 1 end
@@ -6112,7 +6683,8 @@ end)
 test("on_view_change stays silent on unchanged polls and delivers when activity clears on a reused lifecycle", function()
   local p = 8895
   write_activity(p, "stop")
-  local fresh, messages = load_observing_plugin({ settled_title_fallback = false, request_redraw = false })
+  local fresh,
+  messages = load_observing_plugin({ settled_title_fallback = false, request_redraw = false })
   local win = window_double({
     window_id = 8894, tabs = { mux_tab(1, { { id = 8895, attention = seeded_wire(p) } }) },
   })
@@ -6129,7 +6701,8 @@ end)
 
 test("request_tab_bar_redraw prefers window:redraw_tab_bar() over ActivateTabRelative(0)", function()
   write_activity(8898, "thinking")
-  local fresh, redraws = load_test_plugin({ settled_title_fallback = false, request_redraw = true }), 0
+  local fresh = load_test_plugin({ settled_title_fallback = false, request_redraw = true })
+  local redraws = 0
   local w = tab_window({ 8897, 8898 }, { window_id = 8896, focused = true, active_pane_id = 8897 })
   w.redraw_tab_bar = function(self)
     assert(self == w, "redraw_tab_bar must receive window as self")
@@ -6139,6 +6712,7 @@ test("request_tab_bar_redraw prefers window:redraw_tab_bar() over ActivateTabRel
   assert(redraws == 1, "expected 1 redraw_tab_bar call, got " .. tostring(redraws))
   assert(#w.actions == 0, "must not fall back to ActivateTabRelative(0) when redraw_tab_bar exists")
 
+  -- A failing redraw disables further redraw attempts on this window and logs once.
   w.redraw_tab_bar = function() error("boom") end
   write_activity(8898, "notify")
   poll_win(w, { now_ms = 10000 }, fresh)

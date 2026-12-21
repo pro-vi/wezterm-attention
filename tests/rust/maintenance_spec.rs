@@ -55,7 +55,7 @@ impl Drop for Scratch {
     }
 }
 
-fn mono(value: u64) -> String {
+fn mono_ns(value: u64) -> String {
     format!("{value:020}")
 }
 
@@ -73,10 +73,10 @@ impl MutableClock {
 }
 impl Clock for MutableClock {
     fn monotonic_ns20(&self) -> wezterm_attention::protocol::Result<String> {
-        Ok(mono(self.monotonic.load(Ordering::SeqCst)))
+        Ok(mono_ns(self.monotonic.load(Ordering::SeqCst)))
     }
     fn unix_ns20(&self) -> wezterm_attention::protocol::Result<String> {
-        Ok(mono(self.unix.load(Ordering::SeqCst)))
+        Ok(mono_ns(self.unix.load(Ordering::SeqCst)))
     }
 }
 
@@ -125,6 +125,7 @@ impl<'a> StubPanes<'a> {
             handler: Box::new(handler),
         }
     }
+    /// A pane lister whose `wezterm cli list` fails with `code`.
     fn failing(code: DiagnosticCode) -> Self {
         Self::new(move |_, _| {
             Err(AttentionError::new(
@@ -133,6 +134,7 @@ impl<'a> StubPanes<'a> {
             ))
         })
     }
+    /// A pane lister whose `wezterm cli list` fails, as against an unanswered socket.
     fn unanswered() -> Self {
         Self::failing(DiagnosticCode::RealmUnavailable)
     }
@@ -190,6 +192,8 @@ impl<'a> StubProcessProbe<'a> {
             single_looks: AtomicUsize::new(0),
         }
     }
+    /// Offers one parsed process listing and derives `available()` by taking it,
+    /// matching `SystemProcessProbe`.
     fn listed(listing: impl Into<String>) -> Self {
         Self::with_mode(ProbeMode::Listed(listing.into(), Duration::ZERO))
     }
@@ -280,6 +284,7 @@ impl StubProcesses {
             ..Self::default()
         }
     }
+    /// Delegates open-file reads to the real kernel for `files_of`, or returns `None` when absent.
     #[cfg(target_os = "macos")]
     fn with_open_files(mut self, files_of: Option<i32>) -> Self {
         self.open_files_of = files_of;
@@ -563,11 +568,14 @@ impl Setup {
         let scratch = Scratch::new();
         let socket_path = scratch.0.join(name);
         let socket = UnixListener::bind(&socket_path).expect("bind socket");
-        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let path_string = |path: &Path| path.to_string_lossy().into_owned();
         let env = BTreeMap::from([
-            ("HOME".into(), s(&scratch.0)),
-            ("WEZTERM_ATTENTION_DIR".into(), s(&scratch.0.join("state"))),
-            ("WEZTERM_UNIX_SOCKET".into(), s(&socket_path)),
+            ("HOME".into(), path_string(&scratch.0)),
+            (
+                "WEZTERM_ATTENTION_DIR".into(),
+                path_string(&scratch.0.join("state")),
+            ),
+            ("WEZTERM_UNIX_SOCKET".into(), path_string(&socket_path)),
             ("WEZTERM_PANE".into(), "42".into()),
             ("WEZTERM_ATTENTION_LAUNCH_ID".into(), DEFAULT_LAUNCH.into()),
         ]);
@@ -599,6 +607,7 @@ impl Setup {
     fn remove_socket(&self) {
         fs::remove_file(self.socket()).expect("remove socket");
     }
+    /// Closes the mux socket and leaves its file behind, as an exited server does.
     fn stop_listening(&self) {
         self.listener.lock().expect("listener lock").take();
     }
@@ -636,7 +645,7 @@ impl Setup {
         observation: u64,
     ) -> wezterm_attention::protocol::Result<LifecycleResult> {
         let event = parse_provider_event(provider, name, payload, extra_env);
-        apply_provider_event(&event, env, &mono(observation), &self.ports())
+        apply_provider_event(&event, env, &mono_ns(observation), &self.ports())
     }
 
     fn claude_event_in(
@@ -712,6 +721,7 @@ impl Setup {
         command.env_clear().envs(&self.env);
         command
     }
+    /// Installs a fixture-local WezTerm CLI and returns the directory for `PATH`.
     fn fake_wezterm(&self, directory: &str, script: &str) -> PathBuf {
         let dir = self._scratch.0.join(directory);
         let executable = dir.join("wezterm");
@@ -719,6 +729,7 @@ impl Setup {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("chmod");
         dir
     }
+    /// Installs a fake `wezterm` printing `rows` first on `PATH` so the CLI never reaches a real one.
     fn fake_wezterm_rows(&self, rows: &str) -> PathBuf {
         self.fake_wezterm("fake-bin", &format!("printf '%s\\n' '{rows}'"))
     }
@@ -728,6 +739,7 @@ impl Setup {
     fn cli_with_path(&self, path: &Path, args: &[&str]) -> (Option<i32>, Value, String) {
         run_json(self.command().env("PATH", path).args(args))
     }
+    /// Runs the CLI outside any pane with a fake `wezterm` first on `PATH` executing `script`.
     fn cli_outside_with_script(&self, script: &str, args: &[&str]) -> (Option<i32>, Value) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_attention"));
         command
@@ -772,7 +784,7 @@ impl Setup {
             json!({
                 "event_id": Uuid::new_v4().to_string(),
                 "provider": "claude", "provider_session_id": session, "start_source": start_source,
-                "observed_mono_ns": mono(300), "written_at_unix_ns": mono(1_000_000_000),
+                "observed_mono_ns": mono_ns(300), "written_at_unix_ns": mono_ns(1_000_000_000),
                 "writer_version": "1.0.0"
             }),
         );
@@ -821,14 +833,15 @@ impl Setup {
         path
     }
     fn v2_marker(&self, pane: &str) -> String {
-        let a = self.address();
-        format!("v2:{}:{}:{pane}", a.realm_id, a.incarnation_id)
+        let address = self.address();
+        format!("v2:{}:{}:{pane}", address.realm_id, address.incarnation_id)
     }
     fn incarnation_summary(&self, pane_count: usize) -> Value {
-        let a = self.address();
+        let address = self.address();
         json!([{
-            "realm_id": a.realm_id, "incarnation_id": a.incarnation_id,
-            "path": format!("v2/realms/{}/incarnations/{}", a.realm_id, a.incarnation_id),
+            "realm_id": address.realm_id,
+            "incarnation_id": address.incarnation_id,
+            "path": format!("v2/realms/{}/incarnations/{}", address.realm_id, address.incarnation_id),
             "pane_count": pane_count,
         }])
     }
@@ -894,7 +907,7 @@ impl Setup {
             &json!({
                 "kind": "absence_probe", "schema": 3, "address": self.address(),
                 "operation_id": "00000000-0000-4000-8000-000000000910",
-                "observed_mono_ns": mono(observation),
+                "observed_mono_ns": mono_ns(observation),
             }),
         )
         .expect("absence probe");
@@ -905,7 +918,8 @@ impl Setup {
     /// `agents/`, written at unix time 1 so every age sweep measures has run
     /// out, a parent clear and a retention floor. Returns their paths.
     fn seed_per_child_records(&self) -> [PathBuf; 3] {
-        let (address, launch) = (self.address(), self.launch_id());
+        let address = self.address();
+        let launch = self.launch_id();
         let bid = binding_id("claude", "session-a", launch);
         let key = wezterm_attention::protocol::sha256_hex(b"child-a");
         let dir = self.binding_dir();
@@ -914,19 +928,34 @@ impl Setup {
         [
             (
                 dir.join("agents").join(format!("{key}.json")),
-                rec("subagent_presence", json!({
-                    "provider": "claude", "agent_id": "child-a", "agent_key": key,
-                    "source": "worker", "status": "stopped", "event_id": id(),
-                    "observed_mono_ns": mono(250), "written_at_unix_ns": mono(1), "ttl_ms": 600000
-                })),
+                rec(
+                    "subagent_presence",
+                    json!({
+                        "provider": "claude",
+                        "agent_id": "child-a",
+                        "agent_key": key,
+                        "source": "worker",
+                        "status": "stopped",
+                        "event_id": id(),
+                        "observed_mono_ns": mono_ns(250),
+                        "written_at_unix_ns": mono_ns(1),
+                        "ttl_ms": 600000,
+                    }),
+                ),
             ),
             (
                 dir.join("agents-clear.json"),
-                rec("subagent_clear", json!({"event_id": id(), "observed_mono_ns": mono(240)})),
+                rec(
+                    "subagent_clear",
+                    json!({"event_id": id(), "observed_mono_ns": mono_ns(240)}),
+                ),
             ),
             (
                 dir.join("agents-floor.json"),
-                rec("subagent_retention_floor", json!({"floor_mono_ns": mono(230), "operation_id": id()})),
+                rec(
+                    "subagent_retention_floor",
+                    json!({"floor_mono_ns": mono_ns(230), "operation_id": id()}),
+                ),
             ),
         ]
         .map(|(path, record)| {
@@ -935,6 +964,7 @@ impl Setup {
         })
     }
 
+    /// Doctor as run inside this fixture's pane, whatever pane runs the tests.
     fn doctor(&self) -> (Value, Vec<Diagnostic>) {
         self.doctor_with(&self.env, &self.processes, &SystemProcessInspector)
     }
@@ -1015,12 +1045,14 @@ impl Setup {
             check(arguments[0], &response, &found);
         }
     }
+    /// Applies sweep twice, one absence interval apart, using the chosen probes.
     fn two_applies(
         &self,
         panes: &dyn PaneLister,
         processes: &dyn ProcessProbe,
     ) -> (Vec<Vec<Value>>, Vec<Diagnostic>) {
-        let (mut runs, mut diagnostics) = (Vec::new(), Vec::new());
+        let mut runs = Vec::new();
+        let mut diagnostics = Vec::new();
         for now in [1_000, 1_000 + ABSENCE_INTERVAL] {
             self.clock.set_monotonic(now);
             let (result, found) = self.sweep_with(true, panes, Some(processes));
@@ -1123,7 +1155,7 @@ fn binding_history_cap_is_calculated_per_realm() {
         (0..entries)
             .map(|i| {
                 (
-                    mono(i as u64),
+                    mono_ns(i as u64),
                     PathBuf::from(format!("{directory}/{i}")),
                     false,
                 )
@@ -1196,7 +1228,8 @@ fn each_diagnostic_code_is_published_as_its_variant_name_in_snake_case() {
 fn sweep_apply_uses_the_binding_reread_after_selection() {
     let setup = Setup::bound();
     setup.processes.set(Presence::Absent);
-    let (entered, release) = (Barrier::new(2), Barrier::new(2));
+    let entered = Barrier::new(2);
+    let release = Barrier::new(2);
     let panes = StubPanes::new(|call, _| {
         if call == 0 {
             entered.wait();
@@ -1208,7 +1241,9 @@ fn sweep_apply_uses_the_binding_reread_after_selection() {
     let (result, diagnostics) = std::thread::scope(|scope| {
         let worker = scope.spawn(|| setup.sweep_with(true, &panes, Some(&setup.processes)));
         entered.wait();
-        patch_json_atomic(&binding_path, |b| b["observed_mono_ns"] = json!(mono(999)));
+        patch_json_atomic(&binding_path, |b| {
+            b["observed_mono_ns"] = json!(mono_ns(999))
+        });
         release.wait();
         worker.join().expect("sweep worker")
     });
@@ -1259,7 +1294,7 @@ fn doctor_rejects_a_valid_record_at_the_wrong_depth() {
             "provider": "claude", "agent_id": "misplaced", "agent_key": key,
             "source": "worker", "status": "stopped",
             "event_id": "00000000-0000-4000-8000-000000000726",
-            "observed_mono_ns": mono(300), "written_at_unix_ns": mono(1_000_000_000),
+            "observed_mono_ns": mono_ns(300), "written_at_unix_ns": mono_ns(1_000_000_000),
             "ttl_ms": 600000
         }),
     );
@@ -1312,7 +1347,8 @@ fn an_old_binding_holding_per_child_records_is_pruned_whole() {
     let old_dir = setup.binding_dir();
     let per_child = setup.seed_per_child_records();
     setup.age_session_a_behind_b();
-    let (root, (_, doctor)) = (setup.root(), setup.doctor());
+    let root = setup.root();
+    let (_, doctor) = setup.doctor();
     for path in &per_child {
         assert_no_path_diagnostic(&doctor, &root, path);
     }
@@ -1392,7 +1428,7 @@ fn an_old_binding_holding_a_prompt_record_is_pruned_whole() {
             json!({
                 "latest": {
                     "observation_id": "00000000-0000-4000-8000-000000000002",
-                    "observed_mono_ns": mono(250), "written_at_unix_ns": mono(1),
+                    "observed_mono_ns": mono_ns(250), "written_at_unix_ns": mono_ns(1),
                 },
                 "answers": [],
             }),
@@ -1492,7 +1528,8 @@ fn a_current_binding_keeps_its_per_child_records() {
 #[test]
 fn a_session_resumed_in_a_new_pane_conflicts_only_while_both_panes_live() {
     let setup = Setup::bound();
-    let (address, resumed) = (setup.address(), setup.address_for("99"));
+    let address = setup.address();
+    let resumed = setup.address_for("99");
     setup.write_resumed_binding("99", "00000000-0000-4000-8000-000000000702", "session-a");
 
     setup.panes.set(vec![
@@ -1614,7 +1651,8 @@ where
 #[test]
 fn window_checks_share_exact_source_inventory_and_keep_legacy_unknown() {
     let setup = Setup::new();
-    let (root, socket) = (setup.root(), setup.socket());
+    let root = setup.root();
+    let socket = setup.socket();
     let first = write_sourced_tab_order(&root, socket, 0);
     let before = fs::read(&first).unwrap();
     write_sourced_tab_order(&root, socket, 1);
@@ -1646,7 +1684,8 @@ fn window_checks_share_exact_source_inventory_and_keep_legacy_unknown() {
 #[test]
 fn failed_window_inventory_never_means_absence_or_hides_another_source() {
     let setup = Setup::new();
-    let (root, socket) = (setup.root(), setup.socket());
+    let root = setup.root();
+    let socket = setup.socket();
     let other = setup._scratch.0.join("other.sock");
     let _other_listener = UnixListener::bind(&other).unwrap();
     write_sourced_tab_order(&root, socket, 0);
@@ -1689,7 +1728,8 @@ fn failed_window_inventory_never_means_absence_or_hides_another_source() {
 fn window_check_rejects_source_replacement_before_and_during_listing() {
     for replace_during in [false, true] {
         let setup = Setup::new();
-        let (root, socket) = (setup.root(), setup.socket());
+        let root = setup.root();
+        let socket = setup.socket();
         write_sourced_tab_order(&root, socket, 0);
         let replacement = Mutex::new(None);
         let replace = |path: &str| {

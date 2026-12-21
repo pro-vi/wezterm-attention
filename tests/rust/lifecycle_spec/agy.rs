@@ -30,10 +30,6 @@ use wezterm_attention::turn_follower::{AgyTurn, Followed, FollowedTurn, follow_t
 
 const LEAD: &str = "agy-lead-1";
 
-fn mono(n: u128) -> String {
-    format!("{n:020}")
-}
-
 #[cfg(target_os = "macos")]
 fn parse_u128(value: &Value) -> u128 {
     value.as_str().unwrap().parse().unwrap()
@@ -129,7 +125,7 @@ fn apply_agy_payload(
 ) -> LifecycleResult {
     let name = payload["hookEventName"].as_str().unwrap();
     let ev = parse_provider_event("agy", name, payload, env);
-    apply_as(setup, env, &ev, &mono(ts))
+    apply_as(setup, env, &ev, &mono_ns(ts))
 }
 
 fn available(text: &str) -> Value {
@@ -251,7 +247,7 @@ impl AgyChild<'_> {
 
     #[track_caller]
     fn apply(&self, name: &str, fields: Value, ts: u128) -> LifecycleResult {
-        self.fx.setup.apply(&self.event(name, fields), &mono(ts))
+        self.fx.setup.apply(&self.event(name, fields), &mono_ns(ts))
     }
 
     #[track_caller]
@@ -576,7 +572,7 @@ struct Ticking(AtomicU64);
 #[cfg(target_os = "macos")]
 impl Clock for Ticking {
     fn monotonic_ns20(&self) -> wezterm_attention::protocol::Result<String> {
-        Ok(mono(u128::from(self.0.fetch_add(10, Ordering::SeqCst))))
+        Ok(mono_ns(u128::from(self.0.fetch_add(10, Ordering::SeqCst))))
     }
 
     fn unix_ns20(&self) -> wezterm_attention::protocol::Result<String> {
@@ -638,7 +634,7 @@ impl PollObs<'_> {
     fn apply_hook(&self, payload: &Value, ts: u128) -> String {
         let hooks = self.hooks.expect("follow_ticking provides hook channel");
         let (done, applied) = sync_channel(0);
-        hooks.send((payload.clone(), mono(ts), done)).unwrap();
+        hooks.send((payload.clone(), mono_ns(ts), done)).unwrap();
         applied.recv().unwrap()
     }
 
@@ -753,7 +749,7 @@ impl AgyFollowerFixture {
         let parsed = parse_provider_event("agy", "SessionStart", &start, &env);
         assert_eq!(parsed.agent_id.as_deref(), Some(child));
         assert_eq!(
-            apply_as(&self.fx.setup, &env, &parsed, &mono(ts)).disposition,
+            apply_as(&self.fx.setup, &env, &parsed, &mono_ns(ts)).disposition,
             "applied"
         );
         let child_db = self.conv.with_file_name(format!("{child}.db"));
@@ -859,6 +855,9 @@ impl AgyFollowerFixture {
         state.lock().unwrap().finish(followed)
     }
 
+    /// Run the follower with a ticking clock, applying hooks sent over `hooks`
+    /// on the test thread. Because `on_read` fires both at poll top (unlocked)
+    /// and inside locked writes, callbacks must request hooks only when unlocked.
     fn follow_ticking<F>(&self, f: F) -> FollowRun
     where
         F: FnMut(&mut usize, usize, &mut PollObs<'_>) + Send + 'static,
@@ -1142,7 +1141,13 @@ fn agy_lead_turn_prompt_reply_observation_kind_and_wakeup_separation() {
     let err_stop = fx.lead(
         "Stop",
         "Next turn",
-        json!({"executionId": "exec-2", "terminationReason": "ERROR", "fullyIdle": true, "continuationActive": false, "executionNum": 0}),
+        json!({
+            "executionId": "exec-2",
+            "terminationReason": "ERROR",
+            "fullyIdle": true,
+            "continuationActive": false,
+            "executionNum": 0,
+        }),
     );
     let err_delivery = stop_probe.deliver(&fx, &err_stop);
     assert_eq!(err_delivery["observation_kind"], "attempt_outcome");
@@ -1167,7 +1172,14 @@ fn agy_hook_ended_stop_fails_only_when_its_transcript_ends_on_an_error_message()
                 "hook-ended-conv",
                 &tx,
                 "/compact",
-                json!({"executionId": "exec-1", "terminationReason": "TERMINAL_CUSTOM_HOOK", "error": "", "fullyIdle": true, "continuationActive": false, "executionNum": 0}),
+                json!({
+                    "executionId": "exec-1",
+                    "terminationReason": "TERMINAL_CUSTOM_HOOK",
+                    "error": "",
+                    "fullyIdle": true,
+                    "continuationActive": false,
+                    "executionNum": 0,
+                }),
             ),
             &agent_env,
         )
@@ -1305,7 +1317,7 @@ fn agy_quiet_checks_run_on_prompt_first_tool_and_normal_stop_only() {
         );
     }
 
-    // 3. Error Stop must NOT run quiet check (`not_applicable`).
+    // 4. Error Stop must NOT run quiet check (`not_applicable`).
     let err_out = fx.hook(
         &fx.lead(
             "Stop",
@@ -1320,7 +1332,7 @@ fn agy_quiet_checks_run_on_prompt_first_tool_and_normal_stop_only() {
         "not_applicable"
     );
 
-    // 4. Normal ResponseFinished Stop runs before_turn_end quiet check.
+    // 5. Normal ResponseFinished Stop runs before_turn_end quiet check.
     fx.hook(&fx.stop("auto prompt", 0, json!({})), &quiet_flags);
     assert_json_subset(
         &fx.activity().unwrap(),
@@ -1354,7 +1366,11 @@ fn agy_ask_question_surfaces_notify_request_and_answer_and_replayed_clear_does_n
     let fx = AgyFixture::bound();
     let (address, _) = pane_address(&fx.setup.env).unwrap();
     let launch_id = &fx.setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
-    let scope = json!({"address": address, "launch_id": launch_id, "binding_id": binding_id("agy", LEAD, launch_id)});
+    let scope = json!({
+        "address": address,
+        "launch_id": launch_id,
+        "binding_id": binding_id("agy", LEAD, launch_id),
+    });
     let observe = |cursor: Option<&str>| -> Value {
         let mut args = vec!["observe", "--scope", "-"];
         if let Some(c) = cursor {
@@ -1396,7 +1412,7 @@ fn agy_ask_question_surfaces_notify_request_and_answer_and_replayed_clear_does_n
         json!({"terminationReason": "USER_CANCELED", "fullyIdle": true, "executionId": "turn-1"}),
     );
     assert_eq!(
-        fx.setup.apply(&cancel_ev, &mono(500)).disposition,
+        fx.setup.apply(&cancel_ev, &mono_ns(500)).disposition,
         "applied"
     );
     assert!(fx.activity().is_none());
@@ -1411,7 +1427,7 @@ fn agy_ask_question_surfaces_notify_request_and_answer_and_replayed_clear_does_n
 
     // Late replay of turn-1's USER_CANCELED Stop with a newer local timestamp
     // must be skipped and MUST NOT wipe turn-2's thinking!
-    let replay_res = fx.setup.apply(&cancel_ev, &mono(700));
+    let replay_res = fx.setup.apply(&cancel_ev, &mono_ns(700));
     assert_eq!(replay_res.disposition, "skipped", "{replay_res:?}");
     fx.assert_type("thinking");
 }
@@ -1439,7 +1455,12 @@ fn agy_subagents_walk_grandchild_messages_and_handle_kill_and_reconcile() {
     let skip_res = apply_agy_payload(
         &fx.setup,
         &fx.setup.env,
-        &json!({"hookEventName": "SessionStart", "conversationId": "orphan-1", "cwd": "/tmp/project", "lastUserInput": ""}),
+        &json!({
+            "hookEventName": "SessionStart",
+            "conversationId": "orphan-1",
+            "cwd": "/tmp/project",
+            "lastUserInput": "",
+        }),
         250,
     );
     assert_eq!(skip_res.disposition, "skipped");
@@ -1460,7 +1481,7 @@ fn agy_subagents_walk_grandchild_messages_and_handle_kill_and_reconcile() {
         let ev = parse_provider_event("agy", "SessionStart", &payload, &fx.setup.env);
         assert_eq!(ev.provider_session_id.as_deref(), Some(LEAD));
         assert_eq!(ev.agent_id.as_deref(), Some(cid));
-        assert_eq!(fx.setup.apply(&ev, &mono(ts)).disposition, "applied");
+        assert_eq!(fx.setup.apply(&ev, &mono_ns(ts)).disposition, "applied");
     }
     assert_eq!(fx.live_children().len(), 2);
 
@@ -1496,7 +1517,12 @@ fn agy_subagents_walk_grandchild_messages_and_handle_kill_and_reconcile() {
     // Lead terminal Stop(fullyIdle=true) reconciles any remaining grandchild.
     fx.apply(
         "Stop",
-        json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "continuationActive": false, "executionNum": 0}),
+        json!({
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "continuationActive": false,
+            "executionNum": 0,
+        }),
         400,
     );
     assert!(fx.live_children().is_empty());
@@ -1790,8 +1816,7 @@ fn agy_turn_follower_records_no_end_from_one_idle_reading() {
     let run = f.follow_fixed(Duration::from_millis(5), move |_stage, polls, obs| {
         watch.lock().unwrap().push(obs.activity_type());
         match polls {
-            // The follower has read the turn working. One reading finds it
-            // idle, and the next working again.
+            // Poll 2 flips idle then poll 3 resumes working; poll 8 settles idle for good.
             2 | 8 => {
                 set_step(obs.conv, 1, 3, None);
                 set_summary(obs.summaries, Some(LEAD), true);
@@ -1841,7 +1866,7 @@ fn agy_turn_follower_child_resume_keeps_a_newer_child_hook() {
                 && child_entry["last_event"] == "permission"
             {
                 let marked = parse_u128(&child_entry["last_mono_ns"]);
-                let stamp = mono(marked + 5);
+                let stamp = mono_ns(marked + 5);
                 let disp = obs.apply_hook(&child_ask, marked + 5);
                 assert!(disp == "applied" || disp == "skipped", "{disp}");
                 let updated = obs.first_child().unwrap();
@@ -2112,6 +2137,7 @@ fn agy_turn_follower_retains_child_mark_when_remark_write_fails() {
         // running/thinking rather than staying stuck.
         2 => {
             let cleared = obs.child_resumed();
+            // Settle early on failure instead of waiting for the 10 s timeout.
             if cleared || polls >= 19 {
                 obs.settle_child(&child_db, 2);
                 *stage = if cleared { 3 } else { 4 };
@@ -2276,6 +2302,7 @@ fn agy_turn_follower_skipped_without_event_id_keeps_ours_for_resume() {
         // Both notify and child mark must clear back to thinking/running.
         3 => {
             let cleared = obs.child_resumed();
+            // Settle early on failure instead of waiting for the 10 s timeout.
             if cleared || polls >= 19 {
                 obs.settle_child(&child_db, 2);
                 *stage = if cleared { 4 } else { 5 };
@@ -2300,7 +2327,7 @@ fn agy_hook_outcome_reports_observation_kind() {
         json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
     );
     let outcome =
-        apply_provider_event_with_outcome(&stop, &fx.setup.env, &mono(300), &fx.setup.ports());
+        apply_provider_event_with_outcome(&stop, &fx.setup.env, &mono_ns(300), &fx.setup.ports());
     assert!(outcome.observation_id.is_some());
     assert_eq!(
         outcome.observation_kind.as_deref(),
@@ -2415,7 +2442,7 @@ fn agy_malformed_post_tool_error_generic_child_post_tool_and_grandchild_parent_i
         assert!(bad_kill.stopped_child_ids.is_empty());
         assert!(bad_kill.in_flight_task_ids.is_none());
         assert_eq!(bad_kill.action, ProviderAction::Observation);
-        fx.setup.apply(&bad_kill, &mono(320));
+        fx.setup.apply(&bad_kill, &mono_ns(320));
     }
     assert_eq!(fx.live_children().len(), 1);
 
@@ -2423,7 +2450,7 @@ fn agy_malformed_post_tool_error_generic_child_post_tool_and_grandchild_parent_i
     // preserves child Waiting state so lead PreToolUse cannot clear notify.
     let generic_child_post = c1.event("PostToolUse", post_tool("run_command", "run-1"));
     assert_eq!(generic_child_post.action, ProviderAction::Observation);
-    fx.setup.apply(&generic_child_post, &mono(340));
+    fx.setup.apply(&generic_child_post, &mono_ns(340));
     fx.apply("PreToolUse", tool_call("run_command", "lead-run"), 350);
     fx.assert_type("notify");
 
@@ -2433,7 +2460,12 @@ fn agy_malformed_post_tool_error_generic_child_post_tool_and_grandchild_parent_i
     let grand_ev = parse_provider_event(
         "agy",
         "SessionStart",
-        &json!({"hookEventName": "SessionStart", "conversationId": "leaf-grand", "artifactDirectoryPath": grand_dir, "lastUserInput": ""}),
+        &json!({
+            "hookEventName": "SessionStart",
+            "conversationId": "leaf-grand",
+            "artifactDirectoryPath": grand_dir,
+            "lastUserInput": "",
+        }),
         &fx.setup.env,
     );
     assert_eq!(grand_ev.provider_session_id.as_deref(), Some(LEAD));
@@ -2726,7 +2758,7 @@ fn agy_follower_clears_esc_during_stop_hook_continuation_without_new_observation
         &env,
     );
     assert!(pre1.observation.is_none());
-    apply_as(&f.fx.setup, &env, &pre1, &mono(500));
+    apply_as(&f.fx.setup, &env, &pre1, &mono_ns(500));
     drop(held_old);
     f.fx.assert_type("thinking");
     assert_eq!(started(), started_before + 1);
@@ -2847,7 +2879,7 @@ fn delayed_manage_subagents_kill_over_activity_clear_clears_diagnostic_and_rejec
     // PostToolUse at t=400 is covered by activity-clear.
     let interrupt = ProviderEvent::agy_turn_interrupt(LEAD);
     assert_eq!(
-        fx.setup.apply(&interrupt, &mono(500)).disposition,
+        fx.setup.apply(&interrupt, &mono_ns(500)).disposition,
         "applied"
     );
 
@@ -2863,7 +2895,7 @@ fn delayed_manage_subagents_kill_over_activity_clear_clears_diagnostic_and_rejec
     let outcome = apply_provider_event_with_outcome(
         &delayed_kill,
         &fx.setup.env,
-        &mono(400),
+        &mono_ns(400),
         &fx.setup.ports(),
     );
     let res = outcome.result.as_ref().expect("applied child cleanup");
@@ -2960,7 +2992,13 @@ fn agy_user_canceled_stop_commits_clear_but_marks_partial_and_suppresses_deliver
     let launch_id = fx.setup.env["WEZTERM_ATTENTION_LAUNCH_ID"].as_str();
     fs::write(
         fx.binding_dir.join("children.json"),
-        serde_json::to_vec(&json!({"kind": "children", "schema": 999, "binding_id": binding_id("agy", LEAD, launch_id), "live": []})).unwrap(),
+        serde_json::to_vec(&json!({
+            "kind": "children",
+            "schema": 999,
+            "binding_id": binding_id("agy", LEAD, launch_id),
+            "live": [],
+        }))
+        .unwrap(),
     )
     .unwrap();
 
@@ -2971,7 +3009,7 @@ fn agy_user_canceled_stop_commits_clear_but_marks_partial_and_suppresses_deliver
         json!({"terminationReason": "USER_CANCELED", "fullyIdle": true}),
     );
     let outcome =
-        apply_provider_event_with_outcome(&cancel, &fx.setup.env, &mono(400), &fx.setup.ports());
+        apply_provider_event_with_outcome(&cancel, &fx.setup.env, &mono_ns(400), &fx.setup.ports());
     let res = outcome.result.as_ref().expect("partial clear result");
     assert_eq!(res.disposition, "partial", "{res:?}");
     assert_eq!(
@@ -3035,7 +3073,15 @@ fn agy_quiet_continuation_wakeup_and_unseen_stop_with_checks_json() {
     let checks_path = PathBuf::from(&fx.setup.env["WEZTERM_ATTENTION_DIR"]).join("checks.json");
     let checks: Vec<Value> = ["PreInvocation", "PreToolUse", "Stop"]
         .into_iter()
-        .map(|ev| json!({"provider": "agy", "event": ev, "kind": "quiet", "name": "wezpup", "executable": checker.to_string_lossy()}))
+        .map(|ev| {
+            json!({
+                "provider": "agy",
+                "event": ev,
+                "kind": "quiet",
+                "name": "wezpup",
+                "executable": checker.to_string_lossy(),
+            })
+        })
         .collect();
     fs::write(
         &checks_path,
@@ -3118,7 +3164,12 @@ fn agy_quiet_continuation_wakeup_and_unseen_stop_with_checks_json() {
     // turn preserves quiet hold_notes and unseen_stop while stopping the children.
     for (child_id, role) in [("quiet-w1", "worker-1"), ("quiet-w2", "worker-2")] {
         let child_dir = fx.link_child(LEAD, child_id, role);
-        fx.strict(&json!({"hookEventName": "SessionStart", "conversationId": child_id, "artifactDirectoryPath": child_dir, "cwd": "/tmp/project"}));
+        fx.strict(&json!({
+            "hookEventName": "SessionStart",
+            "conversationId": child_id,
+            "artifactDirectoryPath": child_dir,
+            "cwd": "/tmp/project",
+        }));
     }
     assert_eq!(fx.live_children().len(), 2);
 
@@ -3135,7 +3186,14 @@ fn agy_quiet_continuation_wakeup_and_unseen_stop_with_checks_json() {
     let ask_done = fx.lead(
         "PostToolUse",
         "auto prompt",
-        json!({"toolCall": {"name": "ask_question", "id": "call-ask-done", "args": {"questions": []}}, "error": ""}),
+        json!({
+            "toolCall": {
+                "name": "ask_question",
+                "id": "call-ask-done",
+                "args": {"questions": []},
+            },
+            "error": "",
+        }),
     );
     assert!(parse_provider_event("agy", "PostToolUse", &kill_one, &fx.setup.env).continues_turn);
     assert!(parse_provider_event("agy", "PostToolUse", &kill_all, &fx.setup.env).continues_turn);
@@ -3192,7 +3250,12 @@ fn agy_quiet_continuation_wakeup_and_unseen_stop_with_checks_json() {
     let no_ord_stop = fx.lead(
         "Stop",
         "auto prompt",
-        json!({"executionId": "exec-no-ord", "terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "continuationActive": true}),
+        json!({
+            "executionId": "exec-no-ord",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "continuationActive": true,
+        }),
     );
     fx.strict(&no_ord_stop);
     let no_ord_id = latest_stop_id();
@@ -3391,7 +3454,7 @@ fn agy_anonymous_stop_reads_transcript_reply_and_keeps_guards() {
     let delayed_outcome = apply_provider_event_with_outcome(
         &delayed_ev,
         &fx.setup.env,
-        &mono(base_mono),
+        &mono_ns(base_mono),
         &fx.setup.ports(),
     );
     assert!(!delayed_outcome.reply_transcript_attributable);
