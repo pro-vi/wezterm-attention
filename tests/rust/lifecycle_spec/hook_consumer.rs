@@ -493,6 +493,30 @@ fn delivery_names_the_session_file_the_callback_named() {
 }
 
 #[test]
+fn the_guide_lists_the_fields_a_hook_delivery_holds() {
+    let guide = include_str!("../../../docs/consumer-guide.md");
+    let sentence = guide
+        .split_once("`HookDelivery` contains ")
+        .and_then(|(_, rest)| rest.split_once(". "))
+        .expect("consumer guide lists the delivery's fields")
+        .0;
+    let mut listed: Vec<&str> = sentence.split('`').skip(1).step_by(2).collect();
+    listed.sort_unstable();
+    // A lead turn's end with a turn id fills every optional field.
+    let fx = bound("codex");
+    let outcome = fx.outcome("Stop", json!({"turn_id": "turn-1"}), 300);
+    let delivered = delivery(&outcome, NotRequested, NotRequested).unwrap();
+    let mut held: Vec<&str> = delivered
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    held.sort_unstable();
+    assert_eq!(listed, held);
+}
+
+#[test]
 fn malformed_consumer_arguments_fail_before_native_application() {
     let fx = bound("claude");
     let input = json!({"hook_event_name": "Stop", "session_id": SESSION});

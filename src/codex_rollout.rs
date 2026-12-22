@@ -244,8 +244,8 @@ fn names_session(name: &str, session_id: &str) -> bool {
     })
 }
 
-/// Codex's name for an error: `codex_error_info` as a string, or the one key
-/// of an object, kept only when it is a safe label.
+/// Codex's name for an error: as of Codex 0.162.0, `codex_error_info` as a
+/// string or as the one key of an object, kept only when it is a safe label.
 fn error_code(info: &Value) -> Option<String> {
     let code = match info {
         Value::String(code) => code,

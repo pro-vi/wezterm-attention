@@ -978,6 +978,10 @@ error. What it cannot do:
   `WEZTERM_ATTENTION_HOST_PID`, on macOS. Elsewhere the `thinking` the hook
   wrote stays on the tab until the next turn ends, or until Codex quits and
   prompt return clears it.
+- It starts only from a hook that names a rollout file that exists. A hook with
+  no `transcript_path`, or one naming a missing file, starts none; as of Codex
+  0.162.0 a thread with no local rollout gives the hook no path
+  (`hook_transcript_path` in `core/src/session/mod.rs`).
 - A turn Codex starts by itself to continue a goal (`turn_trigger` `goal` in the
   rollout's `task_started`) runs no prompt hook. Read in the Codex source at tag
   `rust-v0.163.0`: the goal runtime (`continue_if_idle` in

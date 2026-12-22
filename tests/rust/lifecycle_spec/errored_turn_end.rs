@@ -1054,7 +1054,8 @@ mod real_follower {
         let patch = json!({"prompt":"go","turn_id":TURN,"transcript_path":rollout});
         let body = payload("codex", "UserPromptSubmit", "real", patch);
         fs::write(dir.join("prompt.json"), serde_json::to_vec(&body).unwrap()).unwrap();
-        // Prompt hook stdout is piped, so Codex proceeds only once the follower closes it.
+        // As of Codex 0.162.0 a piped hook stdout is read to EOF, so a follower that
+        // kept it would hold the hook open.
         start_follower(&mut pane, "codex", "payload.json", "prompt.json", "");
         append(&rollout, &[filler(), overloaded(TURN)]);
         let binding = binding_in(&pane, "codex");

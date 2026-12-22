@@ -2,7 +2,7 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Instant;
-use wezterm_attention::hold_check::Bypass::NotApplicable;
+use wezterm_attention::hold_check::Bypass::{InputTooLarge, NotApplicable};
 use wezterm_attention::hold_check::Stage::{
     Completed, EvidenceChanged, InvalidOutput, NotDispatched,
 };
@@ -1017,6 +1017,52 @@ fn the_guide_example_input_has_the_fields_a_hold_check_receives() {
     assert_eq!(delivered["transcript_path"], "/tmp/hold-session.jsonl");
     let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(keys(&example), keys(&delivered));
+}
+
+#[test]
+fn a_check_input_over_the_byte_bound_is_not_dispatched() {
+    let max = wezterm_attention::protocol::manifest()
+        .unwrap()
+        .limits
+        .max_json_bytes;
+    for hold in [true, false] {
+        // The small input shows that this check would otherwise run.
+        for (size, oversized) in [(1, false), (max, true)] {
+            let case = format!("hold={hold} oversized={oversized}");
+            let h = HoldHarness::new("claude");
+            h.event("UserPromptSubmit", json!({}), 300);
+            let ran = h.scratch("ran");
+            let answer = if hold { HOLD_LINE } else { QUIET_LINE };
+            let path = h.script(&format!(
+                ": > '{}'\n/bin/cat >/dev/null\nprintf '%s' '{answer}'",
+                ran.display()
+            ));
+            let spec = [format!("checker={}", path.display())];
+            let (hs, qs) = if hold {
+                (&spec[..], &[][..])
+            } else {
+                (&[][..], &spec[..])
+            };
+            let regs = validate_checks(hs, qs, DEFAULT_BUDGET).unwrap();
+            let mut body = stop_payload();
+            body["background_tasks"][0]["description"] = json!("x".repeat(size));
+            let stop = parse_provider_event("claude", "Stop", &body, &h.setup.env);
+            let outcome = h.stop_checks(&h.setup.env, &stop, &body, &regs, 400);
+            assert_eq!(ran.exists(), !oversized, "{case}");
+            let check = &outcome.hold_checks[0];
+            let (stage, reason) = if oversized {
+                (NotDispatched, Some(InputTooLarge))
+            } else {
+                (Completed, None)
+            };
+            assert_eq!((check.stage, check.reason), (stage, reason), "{case}");
+            if oversized {
+                let (_, snapshot) = h.records();
+                let recorded = &last_end(&snapshot)["turn_end"]["hold_checks"][0];
+                assert_eq!(recorded["reason"], "input_too_large", "{case}");
+            }
+        }
+    }
 }
 
 #[test]

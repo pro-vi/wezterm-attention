@@ -124,3 +124,28 @@ fn an_unknown_native_enum_value_keeps_the_observation() {
     );
     assert!(foreign.observation_diagnostic.is_some());
 }
+
+#[test]
+fn a_transcript_path_over_the_path_bound_is_dropped() {
+    let max = wezterm_attention::protocol::manifest()
+        .unwrap()
+        .limits
+        .path_max_bytes;
+    for (length, kept) in [(max, true), (max + 1, false)] {
+        let path = format!("/{}", "a".repeat(length - 1));
+        let stop = event(
+            "codex",
+            "Stop",
+            "metadata",
+            json!({"transcript_path":path,"stop_hook_active":false}),
+        );
+        assert_eq!(stop.action, ProviderAction::ParentStop);
+        assert_eq!(stop.transcript_path, kept.then_some(path), "{length} bytes");
+        assert_eq!(
+            stop.diagnostic
+                .map(|item| item.context["dropped_fields"].clone()),
+            (!kept).then(|| json!(["transcript_path"])),
+            "{length} bytes"
+        );
+    }
+}
