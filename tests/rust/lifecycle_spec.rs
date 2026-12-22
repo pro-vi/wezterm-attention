@@ -899,12 +899,12 @@ fn run_with_json(command: &mut Command, value: &Value) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn command with JSON input");
-    child
+    // A command that refuses its arguments exits without reading its input.
+    let _ = child
         .stdin
         .take()
         .unwrap()
-        .write_all(value.to_string().as_bytes())
-        .unwrap();
+        .write_all(value.to_string().as_bytes());
     child.wait_with_output().expect("wait for command")
 }
 
