@@ -38,11 +38,11 @@ pub trait TtyWriter: Send + Sync {
 pub trait PaneLister: Send + Sync {
     fn list(&self, socket_path: &str) -> Result<Vec<PaneRow>>;
 
-    /// Whether the server says it has no pane `pane_id`. A listing names only
-    /// panes in a tab, so a pane it leaves out may still run. False shows
-    /// nothing: the server may have the pane, or may not have answered.
-    fn lacks(&self, _socket_path: &str, _pane_id: &str) -> bool {
-        false
+    /// Whether the server says it has no pane `pane_id`; None when it did not
+    /// answer in time. A listing names only panes in a tab, so a pane it leaves
+    /// out may still run. Only `Some(true)` shows one gone.
+    fn lacks(&self, _socket_path: &str, _pane_id: &str) -> Option<bool> {
+        None
     }
 
     /// A failed listing may need independent listener evidence. Invocation
@@ -1168,10 +1168,8 @@ impl PaneLister for WeztermPaneLister {
         parse_pane_rows(&list_wezterm_inventory(socket_path)?)
     }
 
-    fn lacks(&self, socket_path: &str, pane_id: &str) -> bool {
-        let Ok(executable) = wezterm_executable() else {
-            return false;
-        };
+    fn lacks(&self, socket_path: &str, pane_id: &str) -> Option<bool> {
+        let executable = wezterm_executable().ok()?;
         // The shell drops the pane's text and hands over the error text alone.
         let mut command = Command::new("/bin/sh");
         command
@@ -1184,9 +1182,9 @@ impl PaneLister for WeztermPaneLister {
         let ChildStop::Exited { status, stdout, .. } =
             run_child(command, MAX_ERROR_TEXT, CHILD_DEADLINE)
         else {
-            return false;
+            return None;
         };
-        !status.success() && names_missing_pane(&String::from_utf8_lossy(&stdout), pane_id)
+        Some(!status.success() && names_missing_pane(&String::from_utf8_lossy(&stdout), pane_id))
     }
 }
 

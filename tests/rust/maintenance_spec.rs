@@ -1274,14 +1274,17 @@ fn sweep_never_follows_a_symlinked_binding_tree_outside_the_state_root() {
 
 #[test]
 fn retention_preserves_unknown_files_inside_an_old_binding() {
-    let setup = Setup::bound();
-    let old_dir = setup.binding_dir();
-    setup.age_session_a_behind_b();
-    let unknown = old_dir.join("unknown.state");
-    write_bytes(&unknown, b"preserve");
-    let (_, diagnostics) = setup.run_sweep_apply();
-    assert!(old_dir.exists() && unknown.exists());
-    assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
+    for name in ["unknown.state", "agents/unknown.state"] {
+        let setup = Setup::bound();
+        let old_dir = setup.binding_dir();
+        setup.age_session_a_behind_b();
+        let unknown = old_dir.join(name);
+        fs::create_dir_all(unknown.parent().unwrap()).unwrap();
+        write_bytes(&unknown, b"preserve");
+        let (_, diagnostics) = setup.run_sweep_apply();
+        assert!(old_dir.exists() && unknown.exists(), "{name}");
+        assert_diagnostic(&diagnostics, DiagnosticCode::RecordInvalid);
+    }
 }
 
 /// Binds session-a, records one of its sub-agents in its child set, and ends

@@ -94,4 +94,4 @@ and `each_files_floor_is_named_for_its_file` in the Rust lifecycle suite;
 every two-file case of `two_file_cases` through the Rust and the installed Lua
 reader; and the fixture cases `children-snapshot` and
 `lead-in-children-snapshot` in `tests/fixtures/lifecycle/observations.json`,
-which the Rust, Lua and Python validators all run.
+which the Rust and Lua validators both run.

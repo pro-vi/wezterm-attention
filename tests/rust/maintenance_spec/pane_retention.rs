@@ -378,12 +378,12 @@ fn an_unlisted_pane_a_process_carries_is_absent_only_when_the_server_lacks_it() 
 
 /// A pane lister that lists nothing and says which panes the server lacks.
 struct Lacking {
-    lacks: bool,
+    lacks: Option<bool>,
     asked: std::sync::atomic::AtomicUsize,
 }
 
 impl Lacking {
-    fn new(lacks: bool) -> Self {
+    fn new(lacks: Option<bool>) -> Self {
         let asked = std::sync::atomic::AtomicUsize::new(0);
         Self { lacks, asked }
     }
@@ -396,7 +396,7 @@ impl PaneLister for Lacking {
     fn list(&self, _: &str) -> wezterm_attention::protocol::Result<Vec<PaneRow>> {
         Ok(Vec::new())
     }
-    fn lacks(&self, _: &str, _: &str) -> bool {
+    fn lacks(&self, _: &str, _: &str) -> Option<bool> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.lacks
     }
@@ -408,7 +408,7 @@ fn a_read_asks_once_per_pane_and_only_for_one_a_process_carries() {
     setup.write_resumed_binding("42", "00000000-0000-4000-8000-0000000000aa", "session-b");
     for (carried, want) in [(Presence::Present, 1), (Presence::Absent, 0)] {
         setup.processes.set(carried);
-        let panes = Lacking::new(true);
+        let panes = Lacking::new(Some(true));
         let (rows, _) = setup.bindings_with(&panes, &setup.processes);
         assert_eq!(rows.len(), 2, "{carried:?}");
         assert!(
@@ -421,13 +421,35 @@ fn a_read_asks_once_per_pane_and_only_for_one_a_process_carries() {
 }
 
 #[test]
+fn a_server_that_does_not_answer_is_asked_about_one_pane_only() {
+    let setup = Setup::bound();
+    for pane in ["98", "99"] {
+        setup.write_resumed_binding(pane, "00000000-0000-4000-8000-0000000000aa", pane);
+    }
+    setup.processes.set(Presence::Present);
+    let panes = Lacking::new(None);
+    let (rows, _) = setup.bindings_with(&panes, &setup.processes);
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|row| row.pane_presence == PanePresence::Present),
+        "{rows:?}"
+    );
+    assert_eq!(panes.asked(), 1);
+}
+
+#[test]
 fn sweep_ends_a_carried_pane_after_two_sightings_that_the_server_lacks_it() {
-    for (lacks, ended) in [(true, Some(json!("sweep_absent"))), (false, None)] {
+    for (lacks, ended) in [
+        (Some(true), Some(json!("sweep_absent"))),
+        (Some(false), None),
+        (None, None),
+    ] {
         let setup = Setup::bound();
         setup.processes.set(Presence::Present);
         let panes = Lacking::new(lacks);
         setup.two_applies(&panes, &setup.processes);
-        assert_eq!(end_reason(&setup.binding_dir()), ended, "lacks: {lacks}");
+        assert_eq!(end_reason(&setup.binding_dir()), ended, "lacks: {lacks:?}");
         assert!(panes.asked() >= 2, "each sighting asks the server again");
     }
 }

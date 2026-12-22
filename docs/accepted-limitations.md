@@ -161,7 +161,7 @@ trees under the retention rules in the
 [record contract](record-contract.md#trust-boundary), with their session index
 entries; and exited GUIs' tab-order files the record contract lists as collected.
 Those rules keep sweep from removing state it cannot prove abandoned, and they
-mean five kinds of leftover stay on disk:
+mean six kinds of leftover stay on disk:
 
 - **An exited GUI's tab-order files that name mux panes, or no pane.** A file
   is removed only when it names no tab, or when it names at least one pane and
@@ -194,6 +194,12 @@ mean five kinds of leftover stay on disk:
   never visited, and nothing removes a realm or incarnation folder, empty or
   not. A GUI's realm comes from its `gui-sock-<pid>` path, so each GUI launch
   adds one.
+- **Bindings and panes that hold the per-child files of builds before 1.0.0.**
+  Development builds wrote `agents/`, `agents-clear.json` and
+  `agents-floor.json` in a binding's directory before `children.json` replaced
+  them. Sweep no longer knows them, so it keeps such a binding or closed pane
+  as it keeps any with a file it does not know, and `doctor` reports the files.
+  Remove those three by hand and the next sweeps collect the rest.
 - **A binding a new claim replaced before it ended.** Sweep ends only a pane's
   current binding. A binding whose pane was claimed again while it was still
   active is no longer current, so it never ends, and `attention bindings` lists

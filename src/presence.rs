@@ -372,7 +372,7 @@ pub(crate) fn presence_at_socket(
         // only the server can tell the two apart.
         Ok(_) => {
             return match processes.map(|probe| probe.presence(socket_path, pane_id)) {
-                Some(Presence::Present) if panes.lacks(socket_path, pane_id) => {
+                Some(Presence::Present) if panes.lacks(socket_path, pane_id) == Some(true) => {
                     observed(PanePresence::VerifiedAbsent)
                 }
                 Some(Presence::Present) => observed(PanePresence::Present),
@@ -465,6 +465,8 @@ pub(crate) struct ListOncePerSocket<'a> {
     inner: &'a dyn PaneLister,
     cache_ok: bool,
     listed: Mutex<BTreeMap<String, Result<Vec<crate::wezterm::PaneRow>>>>,
+    /// Sockets whose server did not answer about a single pane.
+    silent: Mutex<BTreeSet<String>>,
     spent: Mutex<Duration>,
     listeners: ListenerAnswers,
 }
@@ -479,6 +481,7 @@ impl<'a> ListOncePerSocket<'a> {
             inner,
             cache_ok,
             listed: Mutex::new(BTreeMap::new()),
+            silent: Mutex::new(BTreeSet::new()),
             spent: Mutex::new(Duration::ZERO),
             listeners: Mutex::new(BTreeMap::new()),
         }
@@ -525,8 +528,18 @@ impl PaneLister for ListOncePerSocket<'_> {
         listener_refuses_once(&self.listeners, self.inner, socket_path)
     }
 
-    fn lacks(&self, socket_path: &str, pane_id: &str) -> bool {
-        record_spent(&self.spent, || self.inner.lacks(socket_path, pane_id))
+    /// A server that did not answer about one pane is not asked about the
+    /// next: each ask would wait out its deadline.
+    fn lacks(&self, socket_path: &str, pane_id: &str) -> Option<bool> {
+        let mut silent = self.silent.lock().ok()?;
+        if silent.contains(socket_path) {
+            return None;
+        }
+        let answer = record_spent(&self.spent, || self.inner.lacks(socket_path, pane_id));
+        if answer.is_none() {
+            silent.insert(socket_path.to_owned());
+        }
+        answer
     }
 
     fn list(&self, socket_path: &str) -> Result<Vec<crate::wezterm::PaneRow>> {
@@ -644,7 +657,7 @@ impl PaneLister for FailedListingOncePerSocket<'_> {
         self.0.listener_refuses(socket_path)
     }
 
-    fn lacks(&self, socket_path: &str, pane_id: &str) -> bool {
+    fn lacks(&self, socket_path: &str, pane_id: &str) -> Option<bool> {
         self.0.lacks(socket_path, pane_id)
     }
 

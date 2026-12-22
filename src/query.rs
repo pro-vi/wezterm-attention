@@ -10,10 +10,11 @@ use crate::children::{ChildPresenceSet, ChildStatus, EndMark};
 use crate::host::{HostCheckPorts, HostFacet, HostRefusal, check_host};
 use crate::identity::{PaneAddress, marker_address, socket_identity};
 use crate::launch::owner_proven_gone;
+use crate::lifecycle::{has_note, uncleared};
 use crate::observations::{LeadPrompts, LifecycleAvailability, LifecycleSnapshot, LifecycleView};
 use crate::presence::{
     AssemblyListings, PaneEvidence, RecordedServer, ServerState, SocketChange, SpawnSpend,
-    presence_at_socket, reader_presence, recorded_server, server_state,
+    kept_history_code, presence_at_socket, reader_presence, recorded_server, server_state,
 };
 // `presence` owns it, since the absence rule reads it too; re-exported here
 // because a row is where a reader looks for it.
@@ -1297,6 +1298,9 @@ pub struct LastActivity {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub written_at_unix_ns: String,
+    /// The time limit the mark was written with, whether or not it has passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
     pub held: bool,
     pub quiet: bool,
     /// The user acknowledged it.
@@ -1315,7 +1319,7 @@ pub struct BindingRef {
 }
 
 impl LeftBehind {
-    fn read(root: &Path, row: &BindingRow) -> Result<Self> {
+    fn read(root: &Path, row: &BindingRow, sessions: &SessionBindings) -> Result<Self> {
         let identity = RecordIdentity::binding(&row.address, &row.launch_id, &row.binding_id);
         let read = |kind: &str| -> Result<Option<Value>> {
             let path = identity.path(root, kind)?;
@@ -1327,7 +1331,7 @@ impl LeftBehind {
             last_activity: read("activity")?
                 .map(|activity| LastActivity::of(&activity, clear.as_ref(), ack.as_ref())),
             user_review: crate::lifecycle::user_review(root, &row.address)?,
-            resumed_by: resumed_by(root, row, read("binding")?.as_ref())?,
+            resumed_by: sessions.resumed(row),
         })
     }
 }
@@ -1335,64 +1339,84 @@ impl LeftBehind {
 impl LastActivity {
     fn of(activity: &Value, clear: Option<&Value>, ack: Option<&Value>) -> Self {
         let field = |name: &str| string(activity, name).unwrap_or_default();
-        let noted = |flag: &str| {
-            activity["hold_notes"]
-                .as_object()
-                .is_some_and(|notes| notes.values().any(|note| note[flag] == true))
-        };
         let acknowledged = |event: &Value| {
             ack.is_some_and(|ack| {
                 ack["target"] == activity["target"] && &ack["activity_event_id"] == event
             })
         };
-        let earlier = &activity["unseen_stop"]["event_id"];
+        let seen = acknowledged(&activity["event_id"]);
+        let earlier = &activity["unseen_stop"];
         Self {
             kind: field("type"),
             source: field("source"),
             label: string(activity, "label"),
             written_at_unix_ns: field("written_at_unix_ns"),
-            held: noted("hold"),
-            quiet: noted("quiet"),
-            seen: acknowledged(&activity["event_id"]),
-            cleared: clear.is_some_and(|clear| {
-                activity["observed_mono_ns"].as_str() <= clear["observed_mono_ns"].as_str()
-            }),
-            unseen_stop: earlier.is_string() && !acknowledged(earlier),
+            ttl_ms: activity["ttl_ms"].as_u64(),
+            held: has_note(activity, "hold"),
+            quiet: has_note(activity, "quiet"),
+            seen,
+            cleared: !uncleared(activity, clear),
+            unseen_stop: earlier.is_object()
+                && !seen
+                && uncleared(earlier, clear)
+                && !acknowledged(&earlier["event_id"]),
         }
     }
 }
 
-/// The newest binding of `row`'s provider session written after `binding`, the
-/// row's own record.
-fn resumed_by(
-    root: &Path,
-    row: &BindingRow,
-    binding: Option<&Value>,
-) -> Result<Option<BindingRef>> {
-    let written = |binding: &Value| string(binding, "written_at_unix_ns").unwrap_or_default();
-    let session = (row.provider.clone(), row.provider_session_id.clone());
-    let mut newest = binding.map(written).unwrap_or_default();
-    let mut found = None;
-    for path in session_candidates(root, &BTreeSet::from([session.clone()])) {
-        let identity = RecordIdentity::from_state_path(root, &path, "binding")?;
-        let Some(other) = read_record(&path, Some("binding"), &identity)
-            .map_err(|error| naming_record(root, &path, error))?
-            .filter(|other| session_key(other) == session)
-        else {
-            continue;
-        };
-        if let Some(address) = identity.address()
-            && written(&other) > newest
-        {
-            newest = written(&other);
-            found = Some(BindingRef {
-                address: address.clone(),
-                launch_id: string(&other, "launch_id").unwrap_or_default(),
-                binding_id: string(&other, "binding_id").unwrap_or_default(),
-            });
+/// Every binding of some provider sessions, each with its write time.
+struct SessionBindings(BTreeMap<(String, String), Vec<(String, BindingRef)>>);
+
+impl SessionBindings {
+    /// Read once for all of `sessions`: without a complete session index the
+    /// look walks the whole store. A record that cannot be read may belong to
+    /// any of them, so it is reported and hides no other.
+    fn read(root: &Path, sessions: &Sessions, diagnostics: &mut Vec<Diagnostic>) -> Self {
+        let mut found: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for path in session_candidates(root, sessions, diagnostics) {
+            let Ok(identity) = RecordIdentity::from_state_path(root, &path, "binding") else {
+                continue;
+            };
+            let binding = match read_record(&path, Some("binding"), &identity) {
+                Ok(Some(binding)) => binding,
+                Ok(None) => continue,
+                Err(error) => {
+                    diagnostics.push(naming_record(root, &path, error).diagnostic);
+                    continue;
+                }
+            };
+            let session = session_key(&binding);
+            if let Some(address) = identity.address()
+                && sessions.contains(&session)
+            {
+                let field = |name: &str| string(&binding, name).unwrap_or_default();
+                let named = BindingRef {
+                    address: address.clone(),
+                    launch_id: field("launch_id"),
+                    binding_id: field("binding_id"),
+                };
+                let written = field("written_at_unix_ns");
+                found.entry(session).or_default().push((written, named));
+            }
         }
+        Self(found)
     }
-    Ok(found)
+
+    /// The newest binding of `row`'s session written after the row's own.
+    fn resumed(&self, row: &BindingRow) -> Option<BindingRef> {
+        let session = (row.provider.clone(), row.provider_session_id.clone());
+        let bindings = self.0.get(&session)?;
+        let (own, _) = bindings.iter().find(|(_, named)| {
+            named.address == row.address
+                && named.launch_id == row.launch_id
+                && named.binding_id == row.binding_id
+        })?;
+        bindings
+            .iter()
+            .filter(|(written, _)| written > own)
+            .max_by(|(left, _), (right, _)| left.cmp(right))
+            .map(|(_, named)| named.clone())
+    }
 }
 
 /// What a reader found about a binding, beside the binding record itself.
@@ -1554,8 +1578,6 @@ fn untraversed_symlink(root: &Path, path: &Path) -> Diagnostic {
     item
 }
 
-/// The binding records below one server's incarnation. A directory or entry
-/// that cannot be read is reported as the realm-wide walk reports it.
 /// The binding files below one server's directory, or below the directories of
 /// `pane_ids` alone: a server that has run for weeks holds a thousand closed
 /// panes, and walking them costs a query most of its time. The whole walk
@@ -1586,6 +1608,8 @@ fn collect_server_binding_files(
     }
 }
 
+/// The binding records below one server's incarnation. A directory or entry
+/// that cannot be read is reported as the realm-wide walk reports it.
 fn collect_selected_binding_files(
     root: &Path,
     path: &Path,
@@ -1641,10 +1665,14 @@ fn collect_selected_binding_files(
 /// session index's entries for them, or every binding in the store where
 /// the index cannot answer for one of them. Whether the index is complete is
 /// read once for all of them.
-fn session_candidates(root: &Path, sessions: &Sessions) -> Vec<PathBuf> {
-    let every = || {
+fn session_candidates(
+    root: &Path,
+    sessions: &Sessions,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<PathBuf> {
+    let mut every = || {
         let mut every = Vec::new();
-        collect_binding_files(root, &mut every, &mut Vec::new());
+        collect_binding_files(root, &mut every, diagnostics);
         every
     };
     if sessions.is_empty() {
@@ -1675,7 +1703,8 @@ pub fn read_bindings(root: &Path) -> Result<(Vec<BindingRow>, Vec<Diagnostic>)> 
 ///
 /// A query that took seconds either waited on a subprocess or read a lot of
 /// files, and a caller's own clock cannot tell those apart. `pane_list` is the
-/// wall time spent waiting on `wezterm cli list`; sockets asked together count
+/// wall time spent waiting on `wezterm cli`: its listings, and its answers about
+/// single panes no listing names. Sockets asked together count
 /// once, for as long as the slowest took. `process_list`
 /// is the time inside the process listing that answers for panes the mux no
 /// longer lists. `records` is everything else: finding and reading the binding
@@ -1736,7 +1765,7 @@ fn session_held_elsewhere(
 ) -> HeldElsewhere {
     let mut held = HeldElsewhere::Nowhere;
     let sessions = BTreeSet::from([(provider.to_owned(), session.to_owned())]);
-    for path in session_candidates(root, &sessions) {
+    for path in session_candidates(root, &sessions, &mut Vec::new()) {
         let Ok(identity) = RecordIdentity::from_state_path(root, &path, "binding") else {
             continue;
         };
@@ -1869,7 +1898,6 @@ pub fn read_server_bindings_timed(
         let panes = filter.pane_ids.as_ref();
         collect_server_binding_files(root, &server, panes, &mut files, &mut diagnostics);
     }
-    let mut complete = diagnostics.is_empty();
     let filter = BindingFilter {
         incarnation_id: Some(incarnation_id.to_owned()),
         ..filter.clone()
@@ -1877,15 +1905,20 @@ pub fn read_server_bindings_timed(
     let (mut rows, mut read_diagnostics, spawns) =
         assemble_bindings(root, files, &filter, panes, processes, inspector, true)?;
     diagnostics.append(&mut read_diagnostics);
+    let sessions = rows
+        .iter()
+        .map(|row| (row.provider.clone(), row.provider_session_id.clone()))
+        .collect();
+    let sessions = SessionBindings::read(root, &sessions, &mut diagnostics);
     for row in &mut rows {
-        match LeftBehind::read(root, row) {
+        match LeftBehind::read(root, row, &sessions) {
             Ok(left) => row.left = Some(left),
-            Err(error) => {
-                complete = false;
-                diagnostics.push(error.diagnostic);
-            }
+            Err(error) => diagnostics.push(error.diagnostic),
         }
     }
+    // That the server is gone is an answer here; anything else reported is a
+    // record or a probe this one lacks.
+    let complete = diagnostics.iter().all(|item| kept_history_code(item.code));
     Ok(RealmBindings {
         rows,
         diagnostics,
@@ -2030,7 +2063,7 @@ fn assemble_bindings(
         .map(|candidate| session_key(&candidate.binding))
         .collect();
     if socket_scoped {
-        let mut elsewhere = session_candidates(root, &sessions);
+        let mut elsewhere = session_candidates(root, &sessions, &mut Vec::new());
         elsewhere.sort();
         elsewhere.dedup();
         // The first walk provided candidates in path order.

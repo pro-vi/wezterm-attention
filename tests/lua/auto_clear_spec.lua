@@ -3818,7 +3818,7 @@ test("text checks refuse C1 controls the way Rust's char::is_control does", func
     "an escaped C1 must make the record invalid")
 end)
 
-test("Lua decides every shared binding end row as Rust and Python do", function()
+test("Lua decides every shared binding end row as Rust does", function()
   local results = fixtures.fixture_ends_binding_cases(protocol_fixture)
   assert(#results == #protocol_fixture.ends_binding_cases and #results > 0,
     "every binding end row must run")

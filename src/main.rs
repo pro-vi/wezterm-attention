@@ -320,7 +320,7 @@ impl BindingField {
 
 fn bindings_help() -> String {
     format!(
-        "Example: attention bindings --fields address,provider,current\nFields: {}\ncurrent is true for the binding the pane's claim and current-binding record name, also after it ended or its pane is gone; for live agents also require binding_phase=active and pane_presence=present.\nEvery matching row is returned unless --limit caps them.\ncomplete is false when --limit truncated the rows or a state directory could not be read, and with --socket on any diagnostic but state_root_missing: a probe that did not answer, a selected record that could not be read, a binding_conflict. Exit 0 when complete, 1 when not, 2 for a usage error.\nresult.timing_ms says where the call's time went: pane_list (wezterm cli list), process_list (the process probe), records (the file walk).\nIf truncated, narrow with --provider, or raise or drop --limit.\n--socket queries prevent WezTerm auto-start; --realm selects a recorded realm ID.\n--pane 3,7 with --socket reads only those panes' records, so once the session index is complete the call costs what those panes hold, not what every pane the server ever had holds; diagnostics and complete then cover their rows, and a binding_conflict with another pane still shows.\n--incarnation takes address.incarnation_id from an earlier row and reads that server's records whether or not it still runs. Its rows alone carry last_activity, user_review and resumed_by; a row without them has a record that could not be read, and complete is then false. For what a dead server was running, keep current rows with binding_phase=active, and pass --pane where the open panes are known: a pane closed before sweep ended its binding is still active here.",
+        "Example: attention bindings --fields address,provider,current\nFields: {}\ncurrent is true for the binding the pane's claim and current-binding record name, also after it ended or its pane is gone; for live agents also require binding_phase=active and pane_presence=present.\nEvery matching row is returned unless --limit caps them.\ncomplete is false when --limit truncated the rows or a state directory could not be read, and with --socket on any diagnostic but state_root_missing: a probe that did not answer, a selected record that could not be read, a binding_conflict. Exit 0 when complete, 1 when not, 2 for a usage error.\nresult.timing_ms says where the call's time went: pane_list (wezterm cli), process_list (the process probe), records (the file walk).\nIf truncated, narrow with --provider, or raise or drop --limit.\n--socket queries prevent WezTerm auto-start; --realm selects a recorded realm ID.\n--pane 3,7 with --socket reads only those panes' records, so once the session index is complete the call costs what those panes hold, not what every pane the server ever had holds; diagnostics and complete then cover their rows, and a binding_conflict with another pane still shows.\n--incarnation takes address.incarnation_id from an earlier row and reads that server's records whether or not it still runs. Its rows alone carry last_activity, user_review and resumed_by; a row without them has a record that could not be read. complete is false on any diagnostic that does not just say the server is gone. For what a dead server was running, keep current rows with binding_phase=active, and pass --pane where the open panes are known: a pane closed before sweep ended its binding is still active here.",
         BindingField::value_variants()
             .iter()
             .map(|field| field.name())
@@ -329,7 +329,7 @@ fn bindings_help() -> String {
     )
 }
 
-/// A `--realm` value: a realm id, never a socket path.
+/// A `--realm` or `--incarnation` value, never a socket path.
 fn server_id(value: &str) -> Result<String, String> {
     if wezterm_attention::protocol::hex64_text(value) {
         Ok(value.to_owned())
@@ -408,7 +408,7 @@ struct BindingsArgs {
     #[arg(long, conflicts_with = "realm")]
     socket: Option<String>,
     /// One recorded server's rows, running or gone, with last_activity, user_review and resumed_by.
-    #[arg(long, conflicts_with = "socket", value_parser = server_id)]
+    #[arg(long, value_parser = server_id)]
     incarnation: Option<String>,
     /// With --socket or --incarnation, read only these comma-separated pane IDs' bindings.
     #[arg(long, requires = "server", value_parser = pane_ids)]

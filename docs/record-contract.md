@@ -647,7 +647,7 @@ a pane whose shell still runs. A binding with no recorded host (the `none_record
 cannot be read, still competes.
 
 JSON responses contain `schema`, `command`, `status`, `complete`, `result`, and `diagnostics`.
-`bindings` also reports where its time went, in `result.timing_ms`: `pane_list` (inside `wezterm cli list`), `process_list` (inside the process probe) and `records` (the rest: finding and reading the records). It is on every answer, without a flag or threshold, so a slow call names its phase.
+`bindings` also reports where its time went, in `result.timing_ms`: `pane_list` (inside `wezterm cli`), `process_list` (inside the process probe) and `records` (the rest: finding and reading the records). It is on every answer, without a flag or threshold, so a slow call names its phase.
 `bindings` returns every matching row unless `--limit` caps them. Every command lists every diagnostic it raises, and `sweep` every detail; the lifecycle facet of `inspect` alone bounds its own, as the [consumer guide](consumer-guide.md) says.
 
 
@@ -739,7 +739,9 @@ the count; that can only delay an end. Every other diagnostic of sweep's absence
 steps carries the `realm_id`, `incarnation_id`, `pane_id` and `binding_id` it is about, and
 appears once per pane per run. Process-probe failure is unavailable evidence, not absence. One failed process listing answers
 every pane of that query as unavailable; it is not retried pane by pane, so a query waits on at
-most one pane listing per mux socket and one process listing. A realm-wide `bindings` asks its
+most one pane listing per mux socket, one process listing, and one question for each unlisted
+pane that a process still carries. A server that does not answer one such question in time is asked
+no other. A realm-wide `bindings` asks its
 sockets in parallel, so it waits about as long as the slowest one, bounded by the per-listing
 deadline. A sweep preview and `doctor` do the same. A sweep apply looks again for each pane it
 decides on, and probes it before taking that pane's locks, so hooks are not held up behind a slow

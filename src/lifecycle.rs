@@ -1288,7 +1288,7 @@ fn acknowledged(root: &Path, identity: &RecordIdentity, existing: &Value) -> boo
         .is_some_and(|id| ack["target"] == existing["target"] && ack["activity_event_id"] == id)
 }
 
-fn has_note(activity: &Value, flag: &str) -> bool {
+pub(crate) fn has_note(activity: &Value, flag: &str) -> bool {
     activity["hold_notes"]
         .as_object()
         .is_some_and(|notes| notes.values().any(|n| n[flag] == true))
@@ -1352,7 +1352,7 @@ fn covered_by_clear(observation: &str, clear: Option<&Value>) -> bool {
 }
 
 /// Whether `activity` is newer than the clear watermark `clear` of its slot.
-fn uncleared(activity: &Value, clear: Option<&Value>) -> bool {
+pub(crate) fn uncleared(activity: &Value, clear: Option<&Value>) -> bool {
     !covered_by_clear(mono_order(activity), clear)
 }
 

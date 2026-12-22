@@ -44,7 +44,7 @@ rollout by a follower process the prompt hook starts.
   record. `attention doctor`'s `claude_status` probe reports such a file with
   the Claude Code version it names.
 - **A follower's source is a manifest turn-end source no hook declares**
-  (`FOLLOWER_SOURCES`), so a hook cannot claim it, and the Rust, Lua and Python
+  (`FOLLOWER_SOURCES`), so a hook cannot claim it, and the Rust and Lua
   validators read it from `protocol/v2.json` alone.
 
 ## Rationale

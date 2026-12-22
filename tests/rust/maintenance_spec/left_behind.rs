@@ -75,6 +75,18 @@ fn a_gone_servers_row_says_what_became_of_its_last_mark() {
             json!({"type": "stop", "seen": true, "cleared": false, "quiet": true, "held": false}),
         ),
         (
+            "a seen quiet stop over an earlier one",
+            |s| {
+                let stop = json!({"hold_notes": {"wezpup": {"answer": "lane", "quiet": true}},
+                    "unseen_stop": {"event_id": EARLIER, "source": "claude",
+                        "observed_mono_ns": mono_ns(400),
+                        "written_at_unix_ns": "01796195737929493000"}});
+                write_mark(s, "activity.json", activity(stop));
+                acknowledge(s, STOP);
+            },
+            json!({"type": "stop", "seen": true, "unseen_stop": false}),
+        ),
+        (
             "work over an unseen stop",
             |s| {
                 let work = json!({"type": "thinking", "event_id": EARLIER,
@@ -89,7 +101,10 @@ fn a_gone_servers_row_says_what_became_of_its_last_mark() {
         (
             "cleared at the prompt",
             |s| {
-                write_mark(s, "activity.json", activity(json!({"type": "thinking"})));
+                let work = json!({"type": "thinking", "unseen_stop": {"event_id": STOP,
+                    "source": "claude", "observed_mono_ns": mono_ns(400),
+                    "written_at_unix_ns": "01796195737929493000"}, "event_id": EARLIER});
+                write_mark(s, "activity.json", activity(work));
                 let binding = read_json(&s.binding_dir().join("binding.json"));
                 write_bytes(
                     &s.binding_dir().join("activity-clear.json"),
@@ -102,7 +117,7 @@ fn a_gone_servers_row_says_what_became_of_its_last_mark() {
                     .unwrap(),
                 );
             },
-            json!({"type": "thinking", "cleared": true}),
+            json!({"type": "thinking", "cleared": true, "unseen_stop": false}),
         ),
     ];
     for (name, prep, want) in cases {
@@ -183,6 +198,72 @@ fn a_record_that_cannot_be_read_is_not_reported_as_nothing_there() {
             .is_some_and(|path| path.ends_with("activity.json"))
     });
     assert!(named, "{response}");
+}
+
+/// Without the index marker the search for a resume walks the whole store, so
+/// a broken record of another session must not take the facts of this one.
+#[test]
+fn a_broken_record_elsewhere_leaves_the_rows_whole() {
+    let setup = Setup::bound();
+    write_mark(&setup, "activity.json", activity(json!({})));
+    let other = setup.write_resumed_binding("99", RESUMED, "session-b");
+    let path = pane_dir(
+        &setup.root(),
+        &PaneAddress {
+            pane_id: "99".into(),
+            ..setup.address()
+        },
+    )
+    .join(format!("launches/{RESUMED}/bindings"))
+    .join(other["binding_id"].as_str().unwrap())
+    .join("binding.json");
+    write_bytes(&path, "{");
+    fs::remove_file(wezterm_attention::records::session_index_path(
+        &setup.root(),
+    ))
+    .unwrap();
+    let (code, response) = query(&setup, &["--pane", "42"]);
+    assert_eq!(code, Some(1), "{response}");
+    assert_eq!(
+        response["result"]["rows"][0]["last_activity"]["type"],
+        "stop"
+    );
+}
+
+/// `current` and `binding_phase` decide which rows a consumer keeps, so an
+/// answer that could not read what decides them is not complete.
+#[test]
+fn an_unreadable_claim_end_or_binding_makes_the_answer_incomplete() {
+    for name in ["claim", "end", "binding"] {
+        let setup = Setup::bound();
+        let path = match name {
+            "claim" => setup.pane_dir().join("claim.json"),
+            "end" => setup.binding_dir().join("end.json"),
+            _ => setup.binding_dir().join("binding.json"),
+        };
+        write_bytes(&path, "{");
+        setup.remove_socket();
+        let (code, response) = query(&setup, &[]);
+        assert_eq!(code, Some(1), "{name}: {response}");
+        assert_eq!(response["complete"], false, "{name}");
+    }
+}
+
+/// The search for a resume walks the store when the index is not complete, and
+/// a directory that walk could not open may hold the resume.
+#[test]
+fn a_directory_the_search_could_not_open_makes_the_answer_incomplete() {
+    let setup = Setup::bound();
+    let (_, whole) = query(&setup, &["--pane", "42"]);
+    assert_eq!(whole["complete"], true, "{whole}");
+    setup.write_resumed_binding("99", RESUMED, "session-b");
+    let index = wezterm_attention::records::session_index_path(&setup.root());
+    fs::remove_file(index).unwrap();
+    let hidden = setup.pane_dir().parent().unwrap().join("99");
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    let (code, response) = query(&setup, &["--pane", "42"]);
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!((code, &response["complete"]), (Some(1), &json!(false)));
 }
 
 #[test]
