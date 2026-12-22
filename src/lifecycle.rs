@@ -829,8 +829,7 @@ fn resume_review_source(
     if address == resolved.address {
         return Ok(None);
     }
-    let review = review_slot(root, &address, USER_REVIEW_OWNER)?;
-    if read_record(&review.path, Some("review"), &review.identity)?.is_none() {
+    if !user_review(root, &address)? {
         return Ok(None);
     }
     let Some(socket) = recorded_socket(root, &address.realm_id, &address.incarnation_id)? else {
@@ -3118,6 +3117,14 @@ pub fn set_user_mute(
 /// Unmutes the pane at `address` regardless of claim.
 pub fn clear_user_mute(root: &Path, address: &PaneAddress) -> Result<LifecycleResult> {
     PaneFlag::Mute.commit(root, address, FlagChange::Withdraw, PluginClaim::Any)
+}
+
+/// Whether the pane carries the user's own review flag.
+pub(crate) fn user_review(root: &Path, address: &PaneAddress) -> Result<bool> {
+    let slot = review_slot(root, address, USER_REVIEW_OWNER)?;
+    Ok(read_record(&slot.path, Some("review"), &slot.identity)
+        .map_err(|error| crate::records::naming_record(root, &slot.path, error))?
+        .is_some())
 }
 
 /// Whether the pane carries the user's mute; unreadable counts as unmuted.

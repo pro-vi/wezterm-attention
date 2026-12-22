@@ -194,6 +194,28 @@ that wrote the binding record named it. It is absent when that start named none 
 malformed one, and Attention does not check that the file exists. It is not a path
 under the state root.
 
+## Read what a server's sessions left behind
+
+```sh
+attention bindings --incarnation <64-character incarnation ID> --json
+attention bindings --incarnation <ID> --pane 3,7 --json
+```
+
+`--incarnation` returns the bindings of one recorded server, running or gone. Take the ID from `address.incarnation_id` of an earlier row, or from a `--socket` answer's `result.scope`. It conflicts with `--socket`; `--pane`, `--provider`, `--limit` and `--fields` work as they do there. Only its rows carry these fields:
+
+| Field | Meaning |
+|---|---|
+| `last_activity` | The binding's newest activity, however old, or null when none was recorded: `type`, `source`, `label` when it has one, `written_at_unix_ns`, and the flags below |
+| `last_activity.seen`, `.cleared` | You acknowledged it; a later clear, such as the shell's prompt return, took it off the tab |
+| `last_activity.held`, `.quiet` | A hold check held the turn end; a quiet check proved the turn an application's |
+| `last_activity.unseen_stop` | A turn end from before this activity that you had not seen |
+| `user_review` | The binding's pane carries your own review flag |
+| `resumed_by` | The newest binding of the same provider session written after this one (`address`, `launch_id`, `binding_id`), or null |
+
+A row without these fields has a record that could not be read: the diagnostic names it, and `complete` is false. Null and false are read answers. `inspect` still withholds a gone server's facts, because it vouches for a live scope.
+
+For what a dead server was running, keep the rows with `current` true and `binding_phase` `active`. The records do not say which panes were open when the server ended, and a pane that closed while its agent recorded no end leaves an active row. `attention sweep --apply`, run regularly while a server runs, ends those after two runs; without it, pass the panes you know were open with `--pane`. On one server that had run 51 days unswept, 664 rows were active and 124 of them were on open panes.
+
 ## Read the drawn tab order
 
 ```sh

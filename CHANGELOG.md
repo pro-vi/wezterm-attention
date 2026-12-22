@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`attention bindings --incarnation <ID>` says what a server's sessions left behind, even after the server is gone.** Each row adds `last_activity` (its type, and whether you had seen it, it was cleared, held or an application's), `user_review`, and `resumed_by`, the later binding that resumed the session. After a mux server dies, a restore can then say which agents were cut off mid-turn and which were waiting on you. `--pane` now works with it too. No other query changes. See [Read what a server's sessions left behind](docs/consumer-guide.md#read-what-a-servers-sessions-left-behind).
+
 ### Fixed
 
 - **A closed pane no longer reads `present` because a process outlived it.** A shell helper such as powerlevel10k's `gitstatusd` can keep running after its pane closes, still carrying the pane's number. `bindings`, `inspect` and `sweep` took that as the pane being open, so an ended agent could look live and `sweep --apply` never ended its binding. They now ask the mux server about such a pane and read `verified_absent` when it says it has no such pane. A pane the server still has, or an answer that settles nothing, reads `present` as before. A read runs one more short `wezterm cli` command for each unlisted pane that a process still carries.

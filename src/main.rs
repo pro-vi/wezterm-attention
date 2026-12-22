@@ -300,6 +300,9 @@ enum BindingField {
     ConfigDir,
     Model,
     StartSource,
+    LastActivity,
+    UserReview,
+    ResumedBy,
 }
 
 impl BindingField {
@@ -317,7 +320,7 @@ impl BindingField {
 
 fn bindings_help() -> String {
     format!(
-        "Example: attention bindings --fields address,provider,current\nFields: {}\ncurrent is true for the binding the pane's claim and current-binding record name, also after it ended or its pane is gone; for live agents also require binding_phase=active and pane_presence=present.\nEvery matching row is returned unless --limit caps them.\ncomplete is false when --limit truncated the rows or a state directory could not be read, and with --socket on any diagnostic but state_root_missing: a probe that did not answer, a selected record that could not be read, a binding_conflict. Exit 0 when complete, 1 when not, 2 for a usage error.\nresult.timing_ms says where the call's time went: pane_list (wezterm cli list), process_list (the process probe), records (the file walk).\nIf truncated, narrow with --provider, or raise or drop --limit.\n--socket queries prevent WezTerm auto-start; --realm selects a recorded realm ID.\n--pane 3,7 with --socket reads only those panes' records, so once the session index is complete the call costs what those panes hold, not what every pane the server ever had holds; diagnostics and complete then cover their rows, and a binding_conflict with another pane still shows.",
+        "Example: attention bindings --fields address,provider,current\nFields: {}\ncurrent is true for the binding the pane's claim and current-binding record name, also after it ended or its pane is gone; for live agents also require binding_phase=active and pane_presence=present.\nEvery matching row is returned unless --limit caps them.\ncomplete is false when --limit truncated the rows or a state directory could not be read, and with --socket on any diagnostic but state_root_missing: a probe that did not answer, a selected record that could not be read, a binding_conflict. Exit 0 when complete, 1 when not, 2 for a usage error.\nresult.timing_ms says where the call's time went: pane_list (wezterm cli list), process_list (the process probe), records (the file walk).\nIf truncated, narrow with --provider, or raise or drop --limit.\n--socket queries prevent WezTerm auto-start; --realm selects a recorded realm ID.\n--pane 3,7 with --socket reads only those panes' records, so once the session index is complete the call costs what those panes hold, not what every pane the server ever had holds; diagnostics and complete then cover their rows, and a binding_conflict with another pane still shows.\n--incarnation takes address.incarnation_id from an earlier row and reads that server's records whether or not it still runs. Its rows alone carry last_activity, user_review and resumed_by; a row without them has a record that could not be read, and complete is then false. For what a dead server was running, keep current rows with binding_phase=active, and pass --pane where the open panes are known: a pane closed before sweep ended its binding is still active here.",
         BindingField::value_variants()
             .iter()
             .map(|field| field.name())
@@ -327,11 +330,11 @@ fn bindings_help() -> String {
 }
 
 /// A `--realm` value: a realm id, never a socket path.
-fn realm_id(value: &str) -> Result<String, String> {
+fn server_id(value: &str) -> Result<String, String> {
     if wezterm_attention::protocol::hex64_text(value) {
         Ok(value.to_owned())
     } else {
-        Err("--realm must be 64 lowercase hex characters".to_owned())
+        Err("a realm or incarnation ID is 64 lowercase hex characters".to_owned())
     }
 }
 
@@ -390,19 +393,25 @@ fn parse_binding_fields(value: &str) -> Result<Vec<String>, AttentionError> {
 }
 
 #[derive(Clone, Debug, Args)]
-#[command(after_help = bindings_help())]
+#[command(
+    after_help = bindings_help(),
+    group = clap::ArgGroup::new("server").args(["socket", "incarnation"])
+)]
 struct BindingsArgs {
     /// Return the JSON envelope (also the default).
     #[arg(long)]
     json: bool,
     /// Filter by a 64-character lowercase hex realm ID, not a socket path.
-    #[arg(long, value_parser = realm_id)]
+    #[arg(long, value_parser = server_id)]
     realm: Option<String>,
     /// Restrict discovery to this existing socket's exact incarnation.
     #[arg(long, conflicts_with = "realm")]
     socket: Option<String>,
-    /// With --socket, read only these comma-separated pane IDs' bindings.
-    #[arg(long, requires = "socket", value_parser = pane_ids)]
+    /// One recorded server's rows, running or gone, with last_activity, user_review and resumed_by.
+    #[arg(long, conflicts_with = "socket", value_parser = server_id)]
+    incarnation: Option<String>,
+    /// With --socket or --incarnation, read only these comma-separated pane IDs' bindings.
+    #[arg(long, requires = "server", value_parser = pane_ids)]
     pane: Option<BTreeSet<String>>,
     /// Filter by a supported provider; see hooks event --help.
     #[arg(long, value_parser = supported_provider)]
@@ -1227,9 +1236,9 @@ fn run_bindings(
         wezterm_attention::query::validate_socket_selector(socket)?;
     }
     let root = wezterm_attention::records::state_root(environment)?;
-    // A socket answer reports an unreadable directory as a diagnostic,
-    // and any diagnostic already makes it incomplete.
-    let mut walked_every_directory = true;
+    // A socket answer reports what it could not read as a diagnostic, and
+    // any diagnostic already makes it incomplete.
+    let mut read_everything = true;
     let (scope, mut rows, mut diagnostics, timing) = if let Some(socket) = &args.socket {
         let read = wezterm_attention::query::read_bindings_for_socket_timed(
             &root,
@@ -1257,17 +1266,30 @@ fn run_bindings(
         // provider left out costs no pane listing.
         let filter = wezterm_attention::query::BindingFilter {
             realm_id: args.realm.clone(),
+            pane_ids: args.pane.clone(),
             provider: args.provider.clone(),
             ..Default::default()
         };
-        let answer = read_bindings_timed(
-            &root,
-            &filter,
-            Some(&WeztermPaneLister),
-            Some(&SystemProcessProbe),
-            Some(&SystemProcessInspector),
-        )?;
-        walked_every_directory = answer.walked_every_directory;
+        let (panes, processes) = (&WeztermPaneLister, &SystemProcessProbe);
+        let inspector = &SystemProcessInspector;
+        let answer = match &args.incarnation {
+            Some(server) => wezterm_attention::query::read_server_bindings_timed(
+                &root,
+                server,
+                &filter,
+                Some(panes),
+                Some(processes),
+                Some(inspector),
+            ),
+            None => read_bindings_timed(
+                &root,
+                &filter,
+                Some(panes),
+                Some(processes),
+                Some(inspector),
+            ),
+        }?;
+        read_everything = answer.complete;
         (None, answer.rows, answer.diagnostics, answer.timing)
     };
     let scanned = rows.len();
@@ -1319,8 +1341,9 @@ fn run_bindings(
     // diagnostics, because on a machine where panes outlive mux
     // incarnations they never run out, and a flag that is always false
     // says nothing about the rows. A directory that could not be read
-    // may hold rows, so it does.
-    let complete = !truncated && walked_every_directory && (!socket_mode || diagnostics.is_empty());
+    // may hold rows, and a row without a fact it was asked for is not whole,
+    // so those do.
+    let complete = !truncated && read_everything && (!socket_mode || diagnostics.is_empty());
     // After `complete`, which it does not change: a machine where no agent
     // has run yet has no state root either.
     diagnostics.extend(wezterm_attention::records::missing_state_root(
@@ -1693,7 +1716,9 @@ mod binding_field_tests {
     use super::*;
     use std::collections::BTreeSet;
     use wezterm_attention::identity::PaneAddress;
-    use wezterm_attention::query::{BindingHealth, BindingRow, PanePresence, ReaderConfidence};
+    use wezterm_attention::query::{
+        BindingHealth, BindingRow, LeftBehind, PanePresence, ReaderConfidence,
+    };
 
     #[test]
     fn binding_fields_match_serialized_row_keys() {
@@ -1717,6 +1742,11 @@ mod binding_field_tests {
             config_dir: Some("/test/config".into()),
             model: Some("model".into()),
             start_source: Some("startup".into()),
+            left: Some(LeftBehind {
+                last_activity: None,
+                user_review: false,
+                resumed_by: None,
+            }),
         };
         let value = serde_json::to_value(row).unwrap();
         let keys: BTreeSet<_> = value.as_object().unwrap().keys().cloned().collect();

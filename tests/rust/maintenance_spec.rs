@@ -1845,6 +1845,8 @@ mod destructive_guards;
 mod diagnostic_context;
 #[path = "maintenance_spec/doctor_probes.rs"]
 mod doctor_probes;
+#[path = "maintenance_spec/left_behind.rs"]
+mod left_behind;
 #[path = "maintenance_spec/lock_scope.rs"]
 mod lock_scope;
 #[path = "maintenance_spec/missing_root.rs"]

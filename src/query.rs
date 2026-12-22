@@ -26,7 +26,8 @@ use crate::records::{
     BINDING_FILE, BindingState, FileRecords, RecordIdentity, RecordRead, RecordReader,
     binding_ended, collect_binding_files, ends_binding, incarnation_dir,
     indexed_session_binding_files, name_address, name_path, naming_record, read_record,
-    read_record_typed, read_record_typed_at, reviews_dir, session_index_complete, unreadable_state,
+    read_record_typed, read_record_typed_at, realms_dir, reviews_dir, session_index_complete,
+    unreadable_state,
 };
 use crate::wezterm::{Clock, GuiWindowLister, PaneLister, ProcessInspector, ProcessProbe};
 
@@ -1271,6 +1272,127 @@ pub struct BindingRow {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_source: Option<String>,
+    #[serde(flatten)]
+    pub left: Option<LeftBehind>,
+}
+
+/// What a binding's records say of the work it held, which only a query for
+/// one recorded server adds: `inspect` vouches for a live scope
+/// and withholds it once the server is gone. Null means nothing was recorded.
+#[derive(Clone, Debug, Serialize)]
+pub struct LeftBehind {
+    pub last_activity: Option<LastActivity>,
+    /// Whether the binding's pane carries the user's own review flag.
+    pub user_review: bool,
+    /// The newest binding of the same provider session written after this one.
+    pub resumed_by: Option<BindingRef>,
+}
+
+/// A binding's newest activity, however old, and what became of its mark.
+#[derive(Clone, Debug, Serialize)]
+pub struct LastActivity {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub written_at_unix_ns: String,
+    pub held: bool,
+    pub quiet: bool,
+    /// The user acknowledged it.
+    pub seen: bool,
+    /// A later clear, such as the shell's prompt return, took it off the tab.
+    pub cleared: bool,
+    /// The user had not seen the turn end that stood when this one began.
+    pub unseen_stop: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct BindingRef {
+    pub address: PaneAddress,
+    pub launch_id: String,
+    pub binding_id: String,
+}
+
+impl LeftBehind {
+    fn read(root: &Path, row: &BindingRow) -> Result<Self> {
+        let identity = RecordIdentity::binding(&row.address, &row.launch_id, &row.binding_id);
+        let read = |kind: &str| -> Result<Option<Value>> {
+            let path = identity.path(root, kind)?;
+            read_record(&path, Some(kind), &identity)
+                .map_err(|error| naming_record(root, &path, error))
+        };
+        let (clear, ack) = (read("activity_clear")?, read("acknowledgement")?);
+        Ok(Self {
+            last_activity: read("activity")?
+                .map(|activity| LastActivity::of(&activity, clear.as_ref(), ack.as_ref())),
+            user_review: crate::lifecycle::user_review(root, &row.address)?,
+            resumed_by: resumed_by(root, row, read("binding")?.as_ref())?,
+        })
+    }
+}
+
+impl LastActivity {
+    fn of(activity: &Value, clear: Option<&Value>, ack: Option<&Value>) -> Self {
+        let field = |name: &str| string(activity, name).unwrap_or_default();
+        let noted = |flag: &str| {
+            activity["hold_notes"]
+                .as_object()
+                .is_some_and(|notes| notes.values().any(|note| note[flag] == true))
+        };
+        let acknowledged = |event: &Value| {
+            ack.is_some_and(|ack| {
+                ack["target"] == activity["target"] && &ack["activity_event_id"] == event
+            })
+        };
+        let earlier = &activity["unseen_stop"]["event_id"];
+        Self {
+            kind: field("type"),
+            source: field("source"),
+            label: string(activity, "label"),
+            written_at_unix_ns: field("written_at_unix_ns"),
+            held: noted("hold"),
+            quiet: noted("quiet"),
+            seen: acknowledged(&activity["event_id"]),
+            cleared: clear.is_some_and(|clear| {
+                activity["observed_mono_ns"].as_str() <= clear["observed_mono_ns"].as_str()
+            }),
+            unseen_stop: earlier.is_string() && !acknowledged(earlier),
+        }
+    }
+}
+
+/// The newest binding of `row`'s provider session written after `binding`, the
+/// row's own record.
+fn resumed_by(
+    root: &Path,
+    row: &BindingRow,
+    binding: Option<&Value>,
+) -> Result<Option<BindingRef>> {
+    let written = |binding: &Value| string(binding, "written_at_unix_ns").unwrap_or_default();
+    let session = (row.provider.clone(), row.provider_session_id.clone());
+    let mut newest = binding.map(written).unwrap_or_default();
+    let mut found = None;
+    for path in session_candidates(root, &BTreeSet::from([session.clone()])) {
+        let identity = RecordIdentity::from_state_path(root, &path, "binding")?;
+        let Some(other) = read_record(&path, Some("binding"), &identity)
+            .map_err(|error| naming_record(root, &path, error))?
+            .filter(|other| session_key(other) == session)
+        else {
+            continue;
+        };
+        if let Some(address) = identity.address()
+            && written(&other) > newest
+        {
+            newest = written(&other);
+            found = Some(BindingRef {
+                address: address.clone(),
+                launch_id: string(&other, "launch_id").unwrap_or_default(),
+                binding_id: string(&other, "binding_id").unwrap_or_default(),
+            });
+        }
+    }
+    Ok(found)
 }
 
 /// What a reader found about a binding, beside the binding record itself.
@@ -1312,6 +1434,7 @@ impl BindingRow {
             config_dir: field("config_dir"),
             model: field("model"),
             start_source: field("start_source"),
+            left: None,
         }
     }
 }
@@ -1375,35 +1498,7 @@ pub fn read_bindings_for_socket_timed(
     let server = incarnation_dir(root, &scope.realm_id, &scope.incarnation_id);
     let mut files = Vec::new();
     let mut diagnostics = Vec::new();
-    // Only the selected panes' directories are walked: a server that has run
-    // for weeks holds a thousand closed panes, and walking them costs the
-    // query most of its time. The whole-server walk follows no symlink below
-    // the server's directory, so neither does this one at `panes` or at a
-    // pane's directory.
-    match pane_ids {
-        None => collect_selected_binding_files(root, &server, &mut files, &mut diagnostics, true),
-        Some(ids) => {
-            let panes_dir = server.join("panes");
-            if panes_dir.is_symlink() {
-                diagnostics.push(untraversed_symlink(root, &panes_dir));
-            } else {
-                for id in ids {
-                    let pane_dir = panes_dir.join(id);
-                    if pane_dir.is_symlink() {
-                        diagnostics.push(untraversed_symlink(root, &pane_dir));
-                    } else {
-                        collect_selected_binding_files(
-                            root,
-                            &pane_dir,
-                            &mut files,
-                            &mut diagnostics,
-                            true,
-                        );
-                    }
-                }
-            }
-        }
-    }
+    collect_server_binding_files(root, &server, pane_ids, &mut files, &mut diagnostics);
     let filter = BindingFilter {
         realm_id: Some(scope.realm_id.clone()),
         incarnation_id: Some(scope.incarnation_id.clone()),
@@ -1461,6 +1556,36 @@ fn untraversed_symlink(root: &Path, path: &Path) -> Diagnostic {
 
 /// The binding records below one server's incarnation. A directory or entry
 /// that cannot be read is reported as the realm-wide walk reports it.
+/// The binding files below one server's directory, or below the directories of
+/// `pane_ids` alone: a server that has run for weeks holds a thousand closed
+/// panes, and walking them costs a query most of its time. The whole walk
+/// follows no symlink below the server's directory, so neither does the other
+/// at `panes` or at a pane's directory.
+fn collect_server_binding_files(
+    root: &Path,
+    server: &Path,
+    pane_ids: Option<&BTreeSet<String>>,
+    output: &mut Vec<PathBuf>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(ids) = pane_ids else {
+        return collect_selected_binding_files(root, server, output, diagnostics, true);
+    };
+    let panes = server.join("panes");
+    if panes.is_symlink() {
+        diagnostics.push(untraversed_symlink(root, &panes));
+        return;
+    }
+    for id in ids {
+        let pane = panes.join(id);
+        if pane.is_symlink() {
+            diagnostics.push(untraversed_symlink(root, &pane));
+        } else {
+            collect_selected_binding_files(root, &pane, output, diagnostics, true);
+        }
+    }
+}
+
 fn collect_selected_binding_files(
     root: &Path,
     path: &Path,
@@ -1669,9 +1794,10 @@ pub struct RealmBindings {
     pub diagnostics: Vec<Diagnostic>,
     pub timing: BindingTiming,
     /// False when a directory in the state tree could not be read, so rows
-    /// below it may be missing. An unreadable binding record is not counted:
-    /// it is reported, and it is not a row.
-    pub walked_every_directory: bool,
+    /// below it may be missing, or when a row lacks a fact the query adds. An
+    /// unreadable binding record is not counted: it is reported, and it is not
+    /// a row.
+    pub complete: bool,
 }
 
 /// The realm-wide query with where its time went, which the CLI prints and
@@ -1689,7 +1815,7 @@ pub fn read_bindings_timed(
     let mut files = Vec::new();
     let mut diagnostics = Vec::new();
     collect_binding_files(root, &mut files, &mut diagnostics);
-    let walked_every_directory = diagnostics.is_empty();
+    let complete = diagnostics.is_empty();
     let (rows, mut read_diagnostics, spawns) =
         assemble_bindings(root, files, filter, panes, processes, inspector, false)?;
     diagnostics.append(&mut read_diagnostics);
@@ -1697,7 +1823,74 @@ pub fn read_bindings_timed(
         rows,
         diagnostics,
         timing: BindingTiming::from_wall(started, spawns),
-        walked_every_directory,
+        complete,
+    })
+}
+
+/// The realm directories in the state tree. An incarnation ID says nothing of
+/// the realm that recorded it.
+fn recorded_realms(root: &Path, diagnostics: &mut Vec<Diagnostic>) -> Vec<String> {
+    let directory = realms_dir(root);
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => {
+            diagnostics.push(unreadable_state(root, &directory));
+            return Vec::new();
+        }
+    };
+    let mut realms = Vec::new();
+    for entry in entries {
+        match entry.and_then(|entry| Ok((entry.file_type()?, entry.file_name()))) {
+            Ok((kind, name)) if kind.is_dir() => realms.extend(name.into_string()),
+            Ok(_) => {}
+            Err(_) => diagnostics.push(unreadable_state(root, &directory)),
+        }
+    }
+    realms
+}
+
+/// The bindings of the one recorded server `incarnation_id` names, running or
+/// gone, each with what it left behind. A row one of whose records could not
+/// be read carries none of it. `filter` narrows as in [`read_bindings_timed`].
+pub fn read_server_bindings_timed(
+    root: &Path,
+    incarnation_id: &str,
+    filter: &BindingFilter,
+    panes: Option<&dyn PaneLister>,
+    processes: Option<&dyn ProcessProbe>,
+    inspector: Option<&dyn ProcessInspector>,
+) -> Result<RealmBindings> {
+    let started = Instant::now();
+    let mut files = Vec::new();
+    let mut diagnostics = Vec::new();
+    for realm in recorded_realms(root, &mut diagnostics) {
+        let server = incarnation_dir(root, &realm, incarnation_id);
+        let panes = filter.pane_ids.as_ref();
+        collect_server_binding_files(root, &server, panes, &mut files, &mut diagnostics);
+    }
+    let mut complete = diagnostics.is_empty();
+    let filter = BindingFilter {
+        incarnation_id: Some(incarnation_id.to_owned()),
+        ..filter.clone()
+    };
+    let (mut rows, mut read_diagnostics, spawns) =
+        assemble_bindings(root, files, &filter, panes, processes, inspector, true)?;
+    diagnostics.append(&mut read_diagnostics);
+    for row in &mut rows {
+        match LeftBehind::read(root, row) {
+            Ok(left) => row.left = Some(left),
+            Err(error) => {
+                complete = false;
+                diagnostics.push(error.diagnostic);
+            }
+        }
+    }
+    Ok(RealmBindings {
+        rows,
+        diagnostics,
+        timing: BindingTiming::from_wall(started, spawns),
+        complete,
     })
 }
 
