@@ -1331,7 +1331,7 @@ impl LeftBehind {
             last_activity: read("activity")?
                 .map(|activity| LastActivity::of(&activity, clear.as_ref(), ack.as_ref())),
             user_review: crate::lifecycle::user_review(root, &row.address)?,
-            resumed_by: sessions.resumed(row),
+            resumed_by: sessions.resumed(row, read("binding")?.as_ref()),
         })
     }
 }
@@ -1381,7 +1381,11 @@ impl SessionBindings {
                 Ok(Some(binding)) => binding,
                 Ok(None) => continue,
                 Err(error) => {
-                    diagnostics.push(naming_record(root, &path, error).diagnostic);
+                    let item = naming_record(root, &path, error).diagnostic;
+                    // The walk for the rows may have met the same record.
+                    if !diagnostics.contains(&item) {
+                        diagnostics.push(item);
+                    }
                     continue;
                 }
             };
@@ -1402,18 +1406,15 @@ impl SessionBindings {
         Self(found)
     }
 
-    /// The newest binding of `row`'s session written after the row's own.
-    fn resumed(&self, row: &BindingRow) -> Option<BindingRef> {
+    /// The newest binding of `row`'s session written after `own`, the row's own
+    /// record, which an older writer may have left out of the session index.
+    fn resumed(&self, row: &BindingRow, own: Option<&Value>) -> Option<BindingRef> {
         let session = (row.provider.clone(), row.provider_session_id.clone());
-        let bindings = self.0.get(&session)?;
-        let (own, _) = bindings.iter().find(|(_, named)| {
-            named.address == row.address
-                && named.launch_id == row.launch_id
-                && named.binding_id == row.binding_id
-        })?;
-        bindings
+        let own = own?["written_at_unix_ns"].as_str()?;
+        self.0
+            .get(&session)?
             .iter()
-            .filter(|(written, _)| written > own)
+            .filter(|(written, _)| written.as_str() > own)
             .max_by(|(left, _), (right, _)| left.cmp(right))
             .map(|(_, named)| named.clone())
     }
@@ -1822,10 +1823,10 @@ pub struct RealmBindings {
     pub rows: Vec<BindingRow>,
     pub diagnostics: Vec<Diagnostic>,
     pub timing: BindingTiming,
-    /// False when a directory in the state tree could not be read, so rows
-    /// below it may be missing, or when a row lacks a fact the query adds. An
-    /// unreadable binding record is not counted: it is reported, and it is not
-    /// a row.
+    /// False when something could not be read. For the rows of every server
+    /// that is a directory in the state tree, whose rows may be missing: an
+    /// unreadable binding record is reported and not counted. For one server's
+    /// rows it is any record or probe the answer rests on.
     pub complete: bool,
 }
 
@@ -1872,6 +1873,9 @@ fn recorded_realms(root: &Path, diagnostics: &mut Vec<Diagnostic>) -> Vec<String
     for entry in entries {
         match entry.and_then(|entry| Ok((entry.file_type()?, entry.file_name()))) {
             Ok((kind, name)) if kind.is_dir() => realms.extend(name.into_string()),
+            Ok((kind, name)) if kind.is_symlink() => {
+                diagnostics.push(untraversed_symlink(root, &directory.join(name)));
+            }
             Ok(_) => {}
             Err(_) => diagnostics.push(unreadable_state(root, &directory)),
         }
@@ -1916,9 +1920,11 @@ pub fn read_server_bindings_timed(
             Err(error) => diagnostics.push(error.diagnostic),
         }
     }
-    // That the server is gone is an answer here; anything else reported is a
-    // record or a probe this one lacks.
-    let complete = diagnostics.iter().all(|item| kept_history_code(item.code));
+    // A server that may be gone, and a session bound in two places, are answers
+    // here; anything else reported is a record or a probe this one lacks.
+    let complete = diagnostics
+        .iter()
+        .all(|item| kept_history_code(item.code) || item.code == DiagnosticCode::BindingConflict);
     Ok(RealmBindings {
         rows,
         diagnostics,

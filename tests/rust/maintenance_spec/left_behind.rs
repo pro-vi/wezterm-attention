@@ -62,8 +62,8 @@ fn a_gone_servers_row_says_what_became_of_its_last_mark() {
         ("nothing recorded", |_| {}, Value::Null),
         (
             "an unseen stop",
-            |s| write_mark(s, "activity.json", activity(json!({}))),
-            json!({"type": "stop", "seen": false, "cleared": false, "quiet": false, "held": false, "unseen_stop": false}),
+            |s| write_mark(s, "activity.json", activity(json!({"ttl_ms": 5}))),
+            json!({"type": "stop", "ttl_ms": 5, "seen": false, "cleared": false, "quiet": false, "held": false, "unseen_stop": false}),
         ),
         (
             "a seen quiet stop",
@@ -200,6 +200,33 @@ fn a_record_that_cannot_be_read_is_not_reported_as_nothing_there() {
     assert!(named, "{response}");
 }
 
+/// An older writer leaves its binding out of the session index. The row is still
+/// found, and so must be the binding that resumed it.
+#[test]
+fn a_row_the_index_does_not_name_still_finds_its_resume() {
+    let setup = Setup::bound();
+    let old = setup.binding_dir().join("binding.json");
+    let session = read_json(&old)["provider_session_id"].clone();
+    let session = session.as_str().unwrap();
+    let entry = wezterm_attention::records::session_entry_path(
+        &setup.root(),
+        "claude",
+        session,
+        &setup.address(),
+        setup.launch_id(),
+        &binding_id("claude", session, setup.launch_id()),
+    );
+    setup.set_pane_ids(&["42", "99"]);
+    setup.claim_and_bind_in(&setup.env_for("99", RESUMED), session, "resume", 600);
+    patch_json(&old, |b| {
+        b["written_at_unix_ns"] = json!("00000000000000000001")
+    });
+    fs::remove_file(&entry).unwrap();
+    let (_, response) = query(&setup, &["--pane", "42"]);
+    let row = &response["result"]["rows"][0];
+    assert_eq!(row["resumed_by"]["address"]["pane_id"], "99", "{response}");
+}
+
 /// Without the index marker the search for a resume walks the whole store, so
 /// a broken record of another session must not take the facts of this one.
 #[test]
@@ -228,6 +255,10 @@ fn a_broken_record_elsewhere_leaves_the_rows_whole() {
         response["result"]["rows"][0]["last_activity"]["type"],
         "stop"
     );
+    let (_, whole) = query(&setup, &[]);
+    let invalid = |d: &&Value| d["code"] == "record_invalid";
+    let named = whole["diagnostics"].as_array().unwrap().iter();
+    assert_eq!(named.filter(invalid).count(), 1, "{whole}");
 }
 
 /// `current` and `binding_phase` decide which rows a consumer keeps, so an
