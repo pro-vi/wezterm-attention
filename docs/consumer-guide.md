@@ -201,7 +201,7 @@ attention bindings --incarnation <64-character incarnation ID> --json
 attention bindings --incarnation <ID> --pane 3,7 --json
 ```
 
-`--incarnation` returns the bindings of one recorded server, running or gone. Take the ID from `address.incarnation_id` of an earlier row, or from a `--socket` answer's `result.scope`. It conflicts with `--socket`; `--pane`, `--provider`, `--limit` and `--fields` work as they do there. Only its rows carry these fields:
+`--incarnation`, new in 1.22.0, returns the bindings of one recorded server, running or gone. Take the ID from `address.incarnation_id` of an earlier row, or from a `--socket` answer's `result.scope`. It conflicts with `--socket`; `--pane`, `--provider`, `--limit` and `--fields` work as they do there. Only its rows carry these fields:
 
 | Field | Meaning |
 |---|---|
