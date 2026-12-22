@@ -2202,6 +2202,31 @@ test("the spinner's frame does not rewrite the published tab order", function()
   assert(writes == 1, "four seconds of spinning wrote the tab order " .. writes .. " times")
 end)
 
+test("a tab order whose write failed is written by the next draw of the same bar", function()
+  local path = tab_order_path(9881)
+  local real_open = io.open
+  local refused, writes = false, 0
+  local function draw(title) draw_single(9881, 9882, { 9880 }, { tab_title = title }) end
+  with_override(io, "open", function(target, mode)
+    if mode == "w" and target:sub(1, #path) == path then
+      if refused then return nil, "refused" end
+      writes = writes + 1
+    end
+    return real_open(target, mode)
+  end, function()
+    draw("before")
+    refused = true
+    draw("after")
+    assert(read_tab_order(9881).tabs[1].text:find("before", 1, true), "the write was refused")
+    refused = false
+    draw("after")
+    assert(read_tab_order(9881).tabs[1].text:find("after", 1, true), "the retry was skipped")
+    draw("after")
+  end)
+  assert(writes == 2, "an unchanged bar wrote again: " .. writes)
+  assert(#drain_errors() == 1, "the refused write is reported once")
+end)
+
 test("redraw-induced polls terminate inside the current frame bucket", function()
   write_activity(873, "thinking")
   local reentries, current_now = 0, 1000

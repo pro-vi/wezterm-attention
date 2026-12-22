@@ -170,12 +170,15 @@ return function(context)
     local window_key = dir .. "/tabs/" .. integer(window_id)
     local path = published_path_by_window[window_key]
     local held = path and published_tab_lists[path]
-    if held and dirty == false then return false end
+    if held and dirty == false and not held.stale then return false end
     local rows = {}
     for index, entry in ipairs(tabs) do rows[index] = encode_tab(entry) end
     local list = "[" .. table.concat(rows, ",") .. "]"
     if held then
-      if held.list == list then return false end
+      if held.list == list then
+        held.stale = nil
+        return false
+      end
       source = held.source or nil
     else
       path = dir .. "/tabs/"
@@ -188,7 +191,11 @@ return function(context)
       ',"tabs":', list,
       ',"window_id":', integer(window_id), "}",
     })
-    if not replace_file(path, body, "publish-tabs") then return false end
+    if not replace_file(path, body, "publish-tabs") then
+      -- The drawn list no longer reads as changed, so the next draw is told.
+      if held then held.stale = true end
+      return false
+    end
     published_tab_lists[path] = {
       list = list, body = body .. "\n", window_id = tostring(window_id), window_key = window_key,
       source = source or false,
