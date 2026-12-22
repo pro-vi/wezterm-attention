@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::hook_process::{ChildSpec, ChildStop};
 use crate::identity::{
     PaneAddress, effective_uid, monotonic_ns20, tty_fingerprint, tty_fingerprint_from_metadata,
 };
@@ -36,6 +37,13 @@ pub trait TtyWriter: Send + Sync {
 
 pub trait PaneLister: Send + Sync {
     fn list(&self, socket_path: &str) -> Result<Vec<PaneRow>>;
+
+    /// Whether the server says it has no pane `pane_id`. A listing names only
+    /// panes in a tab, so a pane it leaves out may still run. False shows
+    /// nothing: the server may have the pane, or may not have answered.
+    fn lacks(&self, _socket_path: &str, _pane_id: &str) -> bool {
+        false
+    }
 
     /// A failed listing may need independent listener evidence. Invocation
     /// wrappers cache this operation as well as the listing: connecting is
@@ -1159,6 +1167,40 @@ impl PaneLister for WeztermPaneLister {
     fn list(&self, socket_path: &str) -> Result<Vec<PaneRow>> {
         parse_pane_rows(&list_wezterm_inventory(socket_path)?)
     }
+
+    fn lacks(&self, socket_path: &str, pane_id: &str) -> bool {
+        let Ok(executable) = wezterm_executable() else {
+            return false;
+        };
+        // The shell drops the pane's text and hands over the error text alone.
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "exec \"$0\" \"$@\" 2>&1 >/dev/null"])
+            .arg(executable)
+            .args(["--skip-config", "cli", "--prefer-mux", "--no-auto-start"])
+            .args(["get-text", "--pane-id", pane_id])
+            .env_clear()
+            .env("WEZTERM_UNIX_SOCKET", socket_path);
+        match run_child(command, MAX_ERROR_TEXT, CHILD_DEADLINE) {
+            ChildStop::Exited { status, stdout, .. } if !status.success() => {
+                names_missing_pane(&String::from_utf8_lossy(&stdout), pane_id)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// How much error text `get-text` may write before its answer is not read.
+const MAX_ERROR_TEXT: usize = 64 * 1024;
+
+/// Whether WezTerm's error text says the server has no pane `pane_id`, as of
+/// WezTerm 20260905-195314-b99b1ca2. A failure to connect says something else.
+fn names_missing_pane(error: &str, pane_id: &str) -> bool {
+    let sentence = format!("no such pane {pane_id}");
+    error
+        .split(sentence.as_str())
+        .skip(1)
+        .any(|rest| !rest.starts_with(|next: char| next.is_ascii_digit()))
 }
 
 /// Whether the socket file at `socket_path` refuses a connection now. That
@@ -1338,24 +1380,26 @@ fn run_bounded(
     maximum: usize,
     limit: Duration,
 ) -> std::result::Result<Vec<u8>, RunFailure> {
-    match crate::hook_process::run_child(crate::hook_process::ChildSpec {
+    match run_child(command, maximum, limit) {
+        ChildStop::Exited { status, stdout, .. } if status.success() => Ok(stdout),
+        ChildStop::Exited { status, .. } => Err(RunFailure::Exited(status)),
+        ChildStop::NotStarted => Err(RunFailure::NotStarted),
+        ChildStop::TimedOut { .. } => Err(RunFailure::TimedOut(limit)),
+        ChildStop::OutputTooLarge { .. } => Err(RunFailure::TooLarge),
+        ChildStop::StdinFailed { .. }
+        | ChildStop::StdoutFailed { .. }
+        | ChildStop::Failed { .. } => Err(RunFailure::Unreadable),
+    }
+}
+
+fn run_child(command: Command, maximum: usize, limit: Duration) -> ChildStop {
+    crate::hook_process::run_child(ChildSpec {
         command,
         process_group: true,
         input: None,
         stdout_limit: Some(maximum),
         deadline: Instant::now() + limit,
-    }) {
-        crate::hook_process::ChildStop::Exited { status, stdout, .. } if status.success() => {
-            Ok(stdout)
-        }
-        crate::hook_process::ChildStop::Exited { status, .. } => Err(RunFailure::Exited(status)),
-        crate::hook_process::ChildStop::NotStarted => Err(RunFailure::NotStarted),
-        crate::hook_process::ChildStop::TimedOut { .. } => Err(RunFailure::TimedOut(limit)),
-        crate::hook_process::ChildStop::OutputTooLarge { .. } => Err(RunFailure::TooLarge),
-        crate::hook_process::ChildStop::StdinFailed { .. }
-        | crate::hook_process::ChildStop::StdoutFailed { .. }
-        | crate::hook_process::ChildStop::Failed { .. } => Err(RunFailure::Unreadable),
-    }
+    })
 }
 
 impl ProcessProbe for SystemProcessProbe {

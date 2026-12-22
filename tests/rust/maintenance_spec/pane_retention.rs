@@ -319,6 +319,119 @@ fn a_process_naming_the_socket_through_a_symlinked_directory_keeps_its_pane() {
     assert_eq!(end_reason(&setup.binding_dir()), None);
 }
 
+/// A process that carries an unlisted pane may run in a pane of no tab, or have
+/// outlived the pane. Only the server saying it has no such pane shows the
+/// pane gone; any other answer leaves it present.
+#[test]
+fn an_unlisted_pane_a_process_carries_is_absent_only_when_the_server_lacks_it() {
+    let setup = Setup::bound();
+    let socket = fs::canonicalize(setup.socket()).expect("socket path");
+    let spelled = socket.to_str().expect("UTF-8 socket");
+    let _leftover = Carrier::spawn(
+        Path::new(env!("CARGO_BIN_EXE_attention")),
+        &["hooks", "event", "claude", "Stop"],
+        &[("WEZTERM_UNIX_SOCKET", spelled), ("WEZTERM_PANE", "42")],
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while SystemProcessProbe.presence(spelled, "42") != Presence::Present {
+        assert!(std::time::Instant::now() < deadline, "no carrier");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let asked = setup._scratch.0.join("asked");
+    let missing = |pane: &str| {
+        format!(
+            "printf '%s\\n' 'ERROR wezterm > unexpected response Ok(ErrorResponse(ErrorResponse \
+             {{ reason: \"Error: no such pane {pane}\" }})); terminating' >&2; exit 1"
+        )
+    };
+    for (name, answer, want) in [
+        ("lacks it", missing("42"), "verified_absent"),
+        ("lacks a longer id", missing("421"), "present"),
+        ("holds it", "printf 'no such pane 42'".into(), "present"),
+        (
+            "shows that text and fails",
+            "printf 'no such pane 42'; exit 1".into(),
+            "present",
+        ),
+        (
+            "cannot connect",
+            "echo 'failed to connect' >&2; exit 1".into(),
+            "present",
+        ),
+        ("says nothing", "exit 1".into(), "present"),
+    ] {
+        write_bytes(&asked, "");
+        let script = format!(
+            "case \"$*\" in *' list '*) printf '[]\\n' ;; *) printf '%s\\n' \"$*\" >> '{}'; {answer} ;; esac",
+            asked.display()
+        );
+        let (_, response) = setup.cli_outside_with_script(&script, &["bindings", "--json"]);
+        let row = &response["result"]["rows"][0];
+        assert_eq!(row["pane_presence"], want, "{name}: {response}");
+        assert_eq!(
+            fs::read_to_string(&asked).unwrap(),
+            "--skip-config cli --prefer-mux --no-auto-start get-text --pane-id 42\n",
+            "{name}"
+        );
+    }
+}
+
+/// A pane lister that lists nothing and says which panes the server lacks.
+struct Lacking {
+    lacks: bool,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl Lacking {
+    fn new(lacks: bool) -> Self {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        Self { lacks, asked }
+    }
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+impl PaneLister for Lacking {
+    fn list(&self, _: &str) -> wezterm_attention::protocol::Result<Vec<PaneRow>> {
+        Ok(Vec::new())
+    }
+    fn lacks(&self, _: &str, _: &str) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.lacks
+    }
+}
+
+#[test]
+fn a_read_asks_once_per_pane_and_only_for_one_a_process_carries() {
+    let setup = Setup::bound();
+    setup.write_resumed_binding("42", "00000000-0000-4000-8000-0000000000aa", "session-b");
+    for (carried, want) in [(Presence::Present, 1), (Presence::Absent, 0)] {
+        setup.processes.set(carried);
+        let panes = Lacking::new(true);
+        let (rows, _) = setup.bindings_with(&panes, &setup.processes);
+        assert_eq!(rows.len(), 2, "{carried:?}");
+        assert!(
+            rows.iter()
+                .all(|row| row.pane_presence == PanePresence::VerifiedAbsent),
+            "{carried:?}: {rows:?}"
+        );
+        assert_eq!(panes.asked(), want, "{carried:?}");
+    }
+}
+
+#[test]
+fn sweep_ends_a_carried_pane_after_two_sightings_that_the_server_lacks_it() {
+    for (lacks, ended) in [(true, Some(json!("sweep_absent"))), (false, None)] {
+        let setup = Setup::bound();
+        setup.processes.set(Presence::Present);
+        let panes = Lacking::new(lacks);
+        setup.two_applies(&panes, &setup.processes);
+        assert_eq!(end_reason(&setup.binding_dir()), ended, "lacks: {lacks}");
+        assert!(panes.asked() >= 2, "each sighting asks the server again");
+    }
+}
+
 /// A socket file that is gone, with nothing to show its server gone, keeps
 /// its panes' records. That is the recorded history, not a probe that failed
 /// to answer, so doctor and sweep still give a complete answer and exit 0,

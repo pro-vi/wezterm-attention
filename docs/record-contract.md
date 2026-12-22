@@ -684,10 +684,15 @@ inside a historical launch cannot make its binding current or confirmed. Doctor 
 records in its file and version scope even when a pane has no binding.
 
 Destructive absence needs two sightings of absence, taken by two `sweep --apply` runs at least 60
-monotonic seconds apart. A sighting is a pane-list negative plus an identity-scoped process
-negative for the full socket path and pane ID. There the mux answered and does not list the pane,
+monotonic seconds apart. A sighting is a pane-list negative plus either an identity-scoped
+process negative for the full socket path and pane ID, or the server saying it has no such pane.
+There the mux answered and does not list the pane,
 which is what shows it gone; the process probe is asked only whether a process still carries the
-pane, so a process it could not read does not stop the sighting. Socket paths are compared after
+pane, so a process it could not read does not stop the sighting. A process that carries it may
+run in a pane of no tab, which no listing names, or may have outlived the pane, so then the
+server is asked about that one pane with `wezterm cli get-text --pane-id`. Only its answer "no
+such pane" (as of WezTerm 20260905-195314-b99b1ca2) shows the pane gone; a pane it has, any other
+failure and a timeout read `present`. Every reader decides an unlisted pane by the same rule. Socket paths are compared after
 resolving their directory, because the realm record keeps the path resolved and a process keeps
 it as WezTerm was configured to spell it, through `/tmp` on macOS or a symlinked home; the socket
 file itself need not exist.

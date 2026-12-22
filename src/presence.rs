@@ -367,9 +367,14 @@ pub(crate) fn presence_at_socket(
         // it gone; the process listing is asked only whether a process still
         // carries it. One that could not read every process has still read
         // all it could, so a pair it did not see counts here as it does not
-        // where the process listing is the only evidence.
+        // where the process listing is the only evidence. A process that
+        // carries it may run in a pane of no tab, or have outlived the pane;
+        // only the server can tell the two apart.
         Ok(_) => {
             return match processes.map(|probe| probe.presence(socket_path, pane_id)) {
+                Some(Presence::Present) if panes.lacks(socket_path, pane_id) => {
+                    observed(PanePresence::VerifiedAbsent)
+                }
                 Some(Presence::Present) => observed(PanePresence::Present),
                 Some(Presence::Absent | Presence::Unseen) => observed(PanePresence::VerifiedAbsent),
                 None | Some(Presence::Unavailable) => {
@@ -520,6 +525,10 @@ impl PaneLister for ListOncePerSocket<'_> {
         listener_refuses_once(&self.listeners, self.inner, socket_path)
     }
 
+    fn lacks(&self, socket_path: &str, pane_id: &str) -> bool {
+        record_spent(&self.spent, || self.inner.lacks(socket_path, pane_id))
+    }
+
     fn list(&self, socket_path: &str) -> Result<Vec<crate::wezterm::PaneRow>> {
         // A poisoned lock falls back to the uncached path rather than panicking.
         if let Some(cached) = self
@@ -633,6 +642,10 @@ impl<'a> FailedListingOncePerSocket<'a> {
 impl PaneLister for FailedListingOncePerSocket<'_> {
     fn listener_refuses(&self, socket_path: &str) -> bool {
         self.0.listener_refuses(socket_path)
+    }
+
+    fn lacks(&self, socket_path: &str, pane_id: &str) -> bool {
+        self.0.lacks(socket_path, pane_id)
     }
 
     fn list(&self, socket_path: &str) -> Result<Vec<crate::wezterm::PaneRow>> {
