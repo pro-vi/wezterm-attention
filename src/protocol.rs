@@ -771,20 +771,20 @@ fn validate_field(
     match field_type {
         FieldType::HoldNote => {
             fits_lifecycle_shape("hold_note", value, protocol)
-                && crate::hold_check::TurnEndNote::deserialize(value).is_ok_and(|note| note.valid())
+                && crate::check_chain::CheckNote::deserialize(value).is_ok_and(|note| note.valid())
         }
         FieldType::HoldNotes => value.as_object().is_some_and(|notes| {
             !notes.is_empty()
                 && notes.iter().all(|(name, note)| {
                     name.len() <= limits.safe_label_max_bytes
-                        && crate::hold_check::valid_name(name)
+                        && crate::check_chain::valid_name(name)
                         && validate_field(FieldType::HoldNote, note, protocol, None)
                 })
         }),
         FieldType::HoldCheckArray => value.as_array().is_some_and(|checks| {
             checks.iter().all(|check| {
                 fits_lifecycle_shape("hold_check_outcome", check, protocol)
-                    && crate::hold_check::HoldCheckOutcome::deserialize(check)
+                    && crate::check_chain::CheckOutcome::deserialize(check)
                         .is_ok_and(|check| check.valid())
             })
         }),

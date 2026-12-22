@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::hold_check::{self, Purpose, Registration};
+use crate::check_chain::{self, Purpose, Registration};
 use crate::protocol::{
     AttentionError, Diagnostic, DiagnosticCode, HookRegistration, Result, manifest,
 };
@@ -268,7 +268,7 @@ fn read_entries(path: &Path) -> Result<Option<Vec<Entry>>> {
 fn validate(entries: &[Entry]) -> Result<()> {
     if let Some(entry) = entries
         .iter()
-        .find(|entry| !hold_check::valid_name(&entry.name))
+        .find(|entry| !check_chain::valid_name(&entry.name))
     {
         return Err(AttentionError::invalid_record(format!(
             "checks.json names a check {:?}; a name is lowercase letters, digits, `_` and `-`, starting with a letter",
@@ -292,10 +292,10 @@ fn validate(entries: &[Entry]) -> Result<()> {
             )));
         }
         let (holds, quiets) = flag_values(entries, provider, event);
-        hold_check::validate_checks(
+        check_chain::validate_checks(
             &holds,
             &quiets,
-            Duration::from_millis(hold_check::MAX_BUDGET_MS),
+            Duration::from_millis(check_chain::MAX_BUDGET_MS),
         ).map_err(|error| {
             AttentionError::invalid_record(format!(
                     "checks.json registers checks for {provider} {event} that a hook line could not: {}",
@@ -349,7 +349,7 @@ pub fn with_line_checks(
         return (line, None);
     }
     let joined = |line: &[String], file: Vec<String>| [line, &file].concat();
-    match hold_check::validate_checks(
+    match check_chain::validate_checks(
         &joined(line_holds, holds),
         &joined(line_quiets, quiets),
         budget,

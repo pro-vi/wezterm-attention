@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::hold_check::HoldCheckOutcome;
+use crate::check_chain::CheckOutcome;
 
 use crate::identity::PaneAddress;
 use crate::protocol::{AttentionError, DiagnosticCode, Provider, Result, manifest, vocabulary};
@@ -153,7 +153,7 @@ pub struct TurnEnd {
     pub status: TurnEndStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<bool>,
-    pub hold_checks: Vec<HoldCheckOutcome>,
+    pub hold_checks: Vec<CheckOutcome>,
 }
 
 impl TurnEnd {

@@ -89,12 +89,12 @@ pub struct QuietNote {
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(untagged)]
-pub enum TurnEndNote {
+pub enum CheckNote {
     Hold(HoldNote),
     Quiet(QuietNote),
 }
 
-impl TurnEndNote {
+impl CheckNote {
     pub fn holds(&self) -> bool {
         matches!(self, Self::Hold(_))
     }
@@ -168,7 +168,7 @@ pub enum Bypass {
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct HoldCheckOutcome {
+pub struct CheckOutcome {
     pub name: String,
     pub executable: String,
     pub stage: Stage,
@@ -180,10 +180,10 @@ pub struct HoldCheckOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Bypass>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub note: Option<TurnEndNote>,
+    pub note: Option<CheckNote>,
 }
 
-impl HoldCheckOutcome {
+impl CheckOutcome {
     pub fn valid(&self) -> bool {
         let Ok(m) = manifest() else { return false };
         token(&self.name, true)
@@ -207,8 +207,8 @@ impl HoldCheckOutcome {
     }
 }
 
-fn initial(registration: &Registration) -> HoldCheckOutcome {
-    HoldCheckOutcome {
+fn initial(registration: &Registration) -> CheckOutcome {
+    CheckOutcome {
         name: registration.name.clone(),
         executable: registration.executable.clone(),
         stage: Stage::NotDispatched,
@@ -220,7 +220,7 @@ fn initial(registration: &Registration) -> HoldCheckOutcome {
     }
 }
 
-pub fn bypass(registrations: &[Registration], reason: Bypass) -> Vec<HoldCheckOutcome> {
+pub fn bypass(registrations: &[Registration], reason: Bypass) -> Vec<CheckOutcome> {
     registrations
         .iter()
         .map(|r| {
@@ -231,7 +231,7 @@ pub fn bypass(registrations: &[Registration], reason: Bypass) -> Vec<HoldCheckOu
         .collect()
 }
 
-pub fn notes(outcomes: &[HoldCheckOutcome]) -> BTreeMap<String, TurnEndNote> {
+pub fn notes(outcomes: &[CheckOutcome]) -> BTreeMap<String, CheckNote> {
     outcomes
         .iter()
         .filter_map(|result| {
@@ -243,7 +243,7 @@ pub fn notes(outcomes: &[HoldCheckOutcome]) -> BTreeMap<String, TurnEndNote> {
         .collect()
 }
 
-pub fn failed(outcomes: &[HoldCheckOutcome]) -> bool {
+pub fn failed(outcomes: &[CheckOutcome]) -> bool {
     outcomes.iter().any(|o| match o.stage {
         Stage::Completed => false,
         Stage::EvidenceChanged => false,
@@ -345,13 +345,13 @@ pub fn validate_checks(
     // fields or replace these short discriminants with shorter spellings.
     let reservation: Vec<_> = registrations
         .iter()
-        .map(|r| HoldCheckOutcome {
+        .map(|r| CheckOutcome {
             stage: Stage::OutputTooLarge,
             elapsed_ms: u64::MAX,
             check_id: Some("ffffffff-ffff-4fff-bfff-ffffffffffff".into()),
             exit_code: Some(i32::MIN),
             reason: Some(Bypass::HistoryUnavailable),
-            note: Some(TurnEndNote::Quiet(QuietNote {
+            note: Some(CheckNote::Quiet(QuietNote {
                 quiet: true,
                 answer: "a".repeat(limits.safe_label_max_bytes),
             })),
@@ -387,7 +387,7 @@ fn declared_time(flag: &str, text: &str, budget: Duration) -> Result<Duration> {
 }
 
 #[derive(Serialize)]
-pub struct HoldCheckInput<'a> {
+pub struct CheckInput<'a> {
     pub schema: u8,
     pub phase: Phase,
     pub check_id: &'a str,
@@ -436,7 +436,7 @@ pub fn run(
     registrations: &[Registration],
     budget: Duration,
     input: impl FnMut(&Registration, &str, &str) -> Option<Vec<u8>>,
-) -> Vec<HoldCheckOutcome> {
+) -> Vec<CheckOutcome> {
     // `observed_mono_ns` reads this clock too, through `SystemClock`.
     let published_start = crate::identity::monotonic_raw_ns().ok();
     run_from(registrations, budget, published_start, input)
@@ -455,7 +455,7 @@ fn run_from(
     budget: Duration,
     published_start: Option<u128>,
     mut input: impl FnMut(&Registration, &str, &str) -> Option<Vec<u8>>,
-) -> Vec<HoldCheckOutcome> {
+) -> Vec<CheckOutcome> {
     let start = Instant::now();
     registrations
         .iter()
@@ -491,9 +491,9 @@ fn dispatch(
     id: &str,
     bytes: &[u8],
     deadline: Instant,
-) -> HoldCheckOutcome {
+) -> CheckOutcome {
     let began = Instant::now();
-    let mut result = HoldCheckOutcome {
+    let mut result = CheckOutcome {
         stage: Stage::NotStarted,
         check_id: Some(id.into()),
         ..initial(registration)
@@ -531,7 +531,7 @@ fn dispatch(
                 } else if stdout.iter().all(u8::is_ascii_whitespace) {
                     result.stage = Stage::Completed;
                 } else {
-                    match serde_json::from_slice::<TurnEndNote>(&stdout) {
+                    match serde_json::from_slice::<CheckNote>(&stdout) {
                         Ok(note)
                             if note.valid()
                                 && note.holds() == (registration.purpose == Purpose::Hold) =>
@@ -704,7 +704,7 @@ mod tests {
             ]
         );
         assert_eq!(notes(&outcomes).len(), 1);
-        assert!(outcomes.iter().all(HoldCheckOutcome::valid));
+        assert!(outcomes.iter().all(CheckOutcome::valid));
         for root in [first_root, second_root, third_root, fourth_root] {
             fs::remove_dir_all(root).unwrap();
         }
@@ -729,7 +729,7 @@ mod tests {
         registrations: &[Registration],
         budget: Duration,
         first_input_delay: Duration,
-    ) -> (Vec<HoldCheckOutcome>, Vec<(String, String)>) {
+    ) -> (Vec<CheckOutcome>, Vec<(String, String)>) {
         let mut told = Vec::new();
         let outcomes = run_from(registrations, budget, Some(START_NS), |r, _, deadline| {
             told.push((r.name.clone(), deadline.to_owned()));
@@ -785,7 +785,7 @@ mod tests {
             "{told:?}"
         );
         assert_eq!(outcomes[1].stage, Stage::TimedOut, "{:?}", outcomes[1]);
-        assert!(outcomes.iter().all(HoldCheckOutcome::valid));
+        assert!(outcomes.iter().all(CheckOutcome::valid));
         for root in [first_root, hung_root] {
             fs::remove_dir_all(root).unwrap();
         }
@@ -831,7 +831,7 @@ mod tests {
         assert_eq!(outcomes[0].reason, Some(Bypass::TotalDeadline));
         assert_eq!(outcomes[1].stage, Stage::Completed);
         assert_eq!(told[1], ("second".into(), after_start(budget)));
-        assert!(outcomes.iter().all(HoldCheckOutcome::valid));
+        assert!(outcomes.iter().all(CheckOutcome::valid));
         for root in [first_root, second_root] {
             fs::remove_dir_all(root).unwrap();
         }

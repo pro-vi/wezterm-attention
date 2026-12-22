@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::check_chain::{self, Bypass, CheckInput, CheckOutcome, Phase, Purpose, Stage};
 use crate::children::{ChildPresenceSet, ChildTransition, EndMark};
-use crate::hold_check::{self, Bypass, HoldCheckInput, HoldCheckOutcome, Phase, Purpose, Stage};
 use crate::hook_content::HookContent;
 use crate::identity::{PaneAddress, canonical_uuid, pane_address};
 use crate::launch::{
@@ -60,7 +60,7 @@ pub struct HookOutcome {
     pub observation_id: Option<String>,
     pub observation_kind: Option<String>,
     pub turn_end: Option<TurnEnd>,
-    pub hold_checks: Vec<HoldCheckOutcome>,
+    pub hold_checks: Vec<CheckOutcome>,
     /// Whether the admitted pane carried the user's mute once the hook's
     /// writes were done; false when no pane was admitted.
     pub muted: bool,
@@ -91,14 +91,14 @@ struct HookEvidence {
     turn_end: Option<TurnEnd>,
     pending_reply_transcript_attributable: bool,
     reply_transcript_attributable: bool,
-    hold_checks: Vec<HoldCheckOutcome>,
+    hold_checks: Vec<CheckOutcome>,
     /// The lifecycle snapshot id a quiet check read, `Some(None)` when the
     /// binding had recorded none yet; checked again under the writer locks.
     quiet_snapshot: Option<Option<String>>,
 }
 
 impl HookEvidence {
-    fn new(event: &ProviderEvent, request: Option<&hold_check::Request<'_>>) -> Self {
+    fn new(event: &ProviderEvent, request: Option<&check_chain::Request<'_>>) -> Self {
         let requested = |yes| {
             if yes {
                 Persistence::Unconfirmed
@@ -127,7 +127,7 @@ impl HookEvidence {
                 } else {
                     Bypass::NotApplicable
                 };
-                hold_check::bypass(r.registrations, reason)
+                check_chain::bypass(r.registrations, reason)
             }),
             persistence: HookPersistence {
                 native_state: requested(!matches!(
@@ -1253,7 +1253,7 @@ fn activity_base(
         value["label"] = json!(label);
     }
     if let Some(evidence) = &resolved.evidence {
-        let notes = hold_check::notes(&evidence.borrow().hold_checks);
+        let notes = check_chain::notes(&evidence.borrow().hold_checks);
         if !notes.is_empty() {
             value["hold_notes"] =
                 serde_json::to_value(notes).map_err(AttentionError::record_json)?;
@@ -3561,7 +3561,7 @@ pub fn apply_provider_event_with_checks(
     env: &BTreeMap<String, String>,
     observation: &str,
     ports: &RuntimePorts<'_>,
-    request: &hold_check::Request<'_>,
+    request: &check_chain::Request<'_>,
 ) -> HookOutcome {
     apply_provider_event_with_request(event, env, observation, ports, Some(request))
 }
@@ -3571,7 +3571,7 @@ fn apply_provider_event_with_request(
     env: &BTreeMap<String, String>,
     observation: &str,
     ports: &RuntimePorts<'_>,
-    request: Option<&hold_check::Request<'_>>,
+    request: Option<&check_chain::Request<'_>>,
 ) -> HookOutcome {
     let cell = Rc::new(RefCell::new(HookEvidence::new(event, request)));
     let result =
@@ -3654,7 +3654,7 @@ fn apply_provider_event_inner(
     observation: &str,
     ports: &RuntimePorts<'_>,
     evidence: Option<Rc<RefCell<HookEvidence>>>,
-    request: Option<&hold_check::Request<'_>>,
+    request: Option<&check_chain::Request<'_>>,
 ) -> Result<LifecycleResult> {
     if event.action == ProviderAction::Ignored {
         return Ok(LifecycleResult {
@@ -5003,9 +5003,9 @@ fn obtain_hold_notes(
     event: &ProviderEvent,
     observation: &str,
     now: &str,
-    request: &hold_check::Request<'_>,
-) -> Vec<HoldCheckOutcome> {
-    let mut outcomes = hold_check::bypass(request.registrations, Bypass::NotApplicable);
+    request: &check_chain::Request<'_>,
+) -> Vec<CheckOutcome> {
+    let mut outcomes = check_chain::bypass(request.registrations, Bypass::NotApplicable);
     let Some(phase) = check_phase(event, request) else {
         return outcomes;
     };
@@ -5022,7 +5022,7 @@ fn obtain_hold_notes(
         prompts,
     })) = prepare_hold_scope(resolved, event)
     else {
-        return hold_check::bypass(request.registrations, Bypass::NoCurrentScope);
+        return check_chain::bypass(request.registrations, Bypass::NoCurrentScope);
     };
     let BindingTarget::Binding { binding_id } = &scope.target;
     if !before_thinking
@@ -5030,7 +5030,7 @@ fn obtain_hold_notes(
             set.waits_through_stop(end, observation, event.in_flight_task_ids.as_deref())
         })
     {
-        return hold_check::bypass(request.registrations, Bypass::ChildWaiting);
+        return check_chain::bypass(request.registrations, Bypass::ChildWaiting);
     }
     let snapshot = readable(&history);
     let lifecycle = snapshot.map(|s| {
@@ -5098,9 +5098,9 @@ fn obtain_hold_notes(
             None => eligible.push(reg.clone()),
         }
     }
-    let completed = hold_check::run(&eligible, request.budget, |reg, id, deadline| {
+    let completed = check_chain::run(&eligible, request.budget, |reg, id, deadline| {
         let quiet = reg.purpose == Purpose::Quiet;
-        let input = HoldCheckInput {
+        let input = CheckInput {
             schema: 1,
             phase,
             check_id: id,
@@ -5181,7 +5181,7 @@ fn notify_held_by_child(
         })
 }
 
-fn hold_applies(event: &ProviderEvent, request: &hold_check::Request<'_>) -> bool {
+fn hold_applies(event: &ProviderEvent, request: &check_chain::Request<'_>) -> bool {
     event.provider == Some(Provider::Claude)
         && event.source_event == "Stop"
         && event.agent_id.is_none()
@@ -5190,11 +5190,11 @@ fn hold_applies(event: &ProviderEvent, request: &hold_check::Request<'_>) -> boo
             .is_some_and(|tasks| !tasks.is_empty())
 }
 
-fn check_phase(event: &ProviderEvent, request: &hold_check::Request<'_>) -> Option<Phase> {
+fn check_phase(event: &ProviderEvent, request: &check_chain::Request<'_>) -> Option<Phase> {
     if event.agent_id.is_some() || !event.provider.is_some_and(Provider::supports_quiet_notes) {
         return None;
     }
-    let quiet = hold_check::has_quiet(request.registrations);
+    let quiet = check_chain::has_quiet(request.registrations);
     if event.source_event == "Stop"
         && event.activity_type.as_deref() == Some("stop")
         && (quiet || hold_applies(event, request))
@@ -5234,15 +5234,15 @@ mod lifecycle_write_tests {
             pending_turn_end: Some(TurnEnd {
                 status: TurnEndStatus::Recorded,
                 held: Some(true),
-                hold_checks: vec![HoldCheckOutcome {
+                hold_checks: vec![CheckOutcome {
                     name: "jev".into(),
                     executable: "/opt/example/check".into(),
-                    stage: hold_check::Stage::Completed,
+                    stage: check_chain::Stage::Completed,
                     elapsed_ms: 240,
                     check_id: Some("22222222-2222-4222-8222-222222222222".into()),
                     exit_code: Some(0),
                     reason: None,
-                    note: Some(hold_check::TurnEndNote::Hold(hold_check::HoldNote {
+                    note: Some(check_chain::CheckNote::Hold(check_chain::HoldNote {
                         hold: true,
                         answer: "waiting_on_own_work".into(),
                     })),

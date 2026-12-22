@@ -2,11 +2,11 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Instant;
-use wezterm_attention::hold_check::Bypass::{InputTooLarge, NotApplicable};
-use wezterm_attention::hold_check::Stage::{
+use wezterm_attention::check_chain::Bypass::{InputTooLarge, NotApplicable};
+use wezterm_attention::check_chain::Stage::{
     Completed, EvidenceChanged, InvalidOutput, NotDispatched,
 };
-use wezterm_attention::hold_check::{
+use wezterm_attention::check_chain::{
     self, DEFAULT_BUDGET, Registration, Request, Stage, validate_checks,
 };
 use wezterm_attention::hook_content::HookContent::{self, NotRequested};
@@ -315,7 +315,7 @@ impl HoldHarness {
     ) -> HookOutcome {
         self.paused(HOLD_LINE, update, |path| {
             let spec = [format!("jev={}", path.display())];
-            let regs = hold_check::validate_registrations(&spec).unwrap();
+            let regs = check_chain::validate_registrations(&spec).unwrap();
             let body = stop_payload();
             let stop = parse_provider_event("claude", "Stop", &body, env);
             self.stop_checks(env, &stop, &body, &regs, 400)
@@ -737,7 +737,7 @@ fn hold_audit_reservation_preserves_large_native_observation() {
     let specs: Vec<_> = (0..3)
         .map(|n| format!("program{n}=/{}", "p".repeat(3800)))
         .collect();
-    let regs = hold_check::validate_registrations(&specs).unwrap();
+    let regs = check_chain::validate_registrations(&specs).unwrap();
     let result = h.stop_checks(&h.setup.env, &stop, &body, &regs, 300);
     assert_eq!(result.persistence.lifecycle, Confirmed);
     let (_, snapshot) = h.records();

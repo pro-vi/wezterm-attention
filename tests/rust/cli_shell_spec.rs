@@ -1730,7 +1730,7 @@ fn checks_add_and_remove_change_one_entry_and_refuse_the_rest() {
     refused("add", &rel, "bad_usage");
 
     // Exhausting the event budget leaves no room for a second check, which would disable all checks.
-    let max_ms = wezterm_attention::hold_check::MAX_BUDGET_MS;
+    let max_ms = wezterm_attention::check_chain::MAX_BUDGET_MS;
     let whole = check_entry("UserPromptSubmit", "whole", Some(max_ms));
     changed("remove", &prompt, true, &[&tool, &other]);
     changed("add", &whole, true, &[&tool, &other, &whole]);

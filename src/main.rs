@@ -117,7 +117,7 @@ struct CheckArgs {
     #[arg(long)]
     name: String,
     /// The time the check declares, as NAME:300ms=… does on a hook line.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=wezterm_attention::hold_check::MAX_BUDGET_MS))]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=wezterm_attention::check_chain::MAX_BUDGET_MS))]
     time_ms: Option<u64>,
     /// The check's absolute executable, without arguments.
     #[arg(long)]
@@ -178,7 +178,7 @@ struct EventArgs {
     #[arg(long)]
     quiet_check: Vec<String>,
     /// Milliseconds the hold and quiet checks share, from the start of the chain (1..=86400000).
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=wezterm_attention::hold_check::MAX_BUDGET_MS))]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=wezterm_attention::check_chain::MAX_BUDGET_MS))]
     check_budget_ms: Option<u64>,
 }
 
@@ -902,9 +902,9 @@ fn run_checks(
         provider: args.provider.clone(),
         event: args.event.clone(),
         kind: if args.kind == "hold" {
-            wezterm_attention::hold_check::Purpose::Hold
+            wezterm_attention::check_chain::Purpose::Hold
         } else {
-            wezterm_attention::hold_check::Purpose::Quiet
+            wezterm_attention::check_chain::Purpose::Quiet
         },
         name: args.name.clone(),
         time_ms: args.time_ms,
@@ -1031,10 +1031,10 @@ fn run_hooks_event(
 ) -> Result<ExitCode, AttentionError> {
     let ports = system_ports();
     let check_budget = args.check_budget_ms.map_or(
-        wezterm_attention::hold_check::DEFAULT_BUDGET,
+        wezterm_attention::check_chain::DEFAULT_BUDGET,
         std::time::Duration::from_millis,
     );
-    let line_checks = wezterm_attention::hold_check::validate_checks(
+    let line_checks = wezterm_attention::check_chain::validate_checks(
         &args.hold_check,
         &args.quiet_check,
         check_budget,
@@ -1132,9 +1132,9 @@ fn run_hooks_event(
         let check_prompt = wezterm_attention::providers::prompt_content(
             &event,
             &payload,
-            wezterm_attention::hold_check::has_quiet(&hold_checks),
+            wezterm_attention::check_chain::has_quiet(&hold_checks),
         );
-        let request = wezterm_attention::hold_check::Request {
+        let request = wezterm_attention::check_chain::Request {
             registrations: &hold_checks,
             reply: &check_reply,
             background_tasks,
@@ -1175,7 +1175,7 @@ fn run_hooks_event(
         // An event skipped on purpose admits no scope, so it owes its
         // consumers no delivery.
         let skipped_on_purpose = event.skip_reason.is_some();
-        let check_failed = wezterm_attention::hold_check::failed(&outcome.hold_checks);
+        let check_failed = wezterm_attention::check_chain::failed(&outcome.hold_checks);
         let failed = outcome.result.as_ref().map_or(true, native_failed)
             || check_failed
             || (!skipped_on_purpose

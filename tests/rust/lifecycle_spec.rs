@@ -40,8 +40,8 @@ mod snapshot_fixtures;
 #[path = "lifecycle_spec/hook_consumer.rs"]
 mod hook_consumer;
 
-#[path = "lifecycle_spec/hold_check.rs"]
-mod hold_check;
+#[path = "lifecycle_spec/check_chain.rs"]
+mod check_chain;
 
 #[path = "lifecycle_spec/pane_facts.rs"]
 mod pane_facts;

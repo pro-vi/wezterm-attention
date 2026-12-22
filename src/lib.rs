@@ -33,12 +33,12 @@
 mod snapshot_fixtures;
 
 pub mod agy_status;
+pub mod check_chain;
 pub mod check_file;
 pub mod children;
 pub mod claude_status;
 pub mod codex_rollout;
 pub mod consumer;
-pub mod hold_check;
 pub mod hook_content;
 mod hook_process;
 pub mod host;
