@@ -841,8 +841,9 @@ end
 local function pane_view(entry, instance)
   return (instance or attention).get_attention_view(pane_from_entry(entry))
 end
+local gui_objects = dofile(repo_root .. "/tests/lua/support/format_tab_title_objects.lua")
 local function gui_pane(pane_id)
-  return { pane_id = pane_id, title = "pane-" .. pane_id }
+  return gui_objects.pane_information({ pane_id = pane_id, title = "pane-" .. pane_id })
 end
 local function mux_tab(tab_id, panes)
   return { tab_id = tab_id, panes = panes }
@@ -1000,10 +1001,10 @@ end
 local function tab(active_pane_id, sibling_pane_id, is_active)
   local active_pane = gui_pane(active_pane_id)
   local sibling_pane = gui_pane(sibling_pane_id)
-  return {
+  return gui_objects.tab_information({
     active_pane = active_pane, is_active = is_active,
     panes = { active_pane, sibling_pane }, tab_index = 0,
-  }
+  })
 end
 
 local function formatter_attention(active_pane_id, sibling_pane_id)
@@ -1261,21 +1262,12 @@ end)
 
 test("a pane that raises on its missing progress field still gets its title", function()
   -- As of WezTerm 20240203-110809-5046fc22, format-tab-title gets a pane object
-  -- that raises on a field it does not have, where a table gives nil.
-  local raising = tab(769, 770, false)
-  local fields = raising.active_pane
-  local pane = newproxy(true) -- userdata, as WezTerm's pane object is
-  getmetatable(pane).__index = function(_, key)
-    if key == "progress" then error("attempt to get an unknown field 'progress'", 2) end
-    return fields[key]
-  end
-  raising.active_pane = pane
-  local plain = tab(769, 770, false)
-  assert(format_tab_title(raising) == format_tab_title(plain),
-    "the title is the one a pane with no progress gets")
+  -- that has no progress field and raises on the read.
+  local drawn = tab(769, 770, false)
+  assert(not pcall(function() return drawn.active_pane.progress end), "the double must raise")
+  assert(format_tab_title(drawn) == " 1: pane-769 ", "the title is drawn without a gauge")
   local base = function() return "base" end
-  assert(attention.wrap_title_formatter(base)(raising)
-      == attention.wrap_title_formatter(base)(plain),
+  assert(attention.wrap_title_formatter(base)(drawn) == " 1: base ",
     "a manual renderer keeps its title too")
 end)
 
@@ -1309,15 +1301,6 @@ end)
 
 -- ── Publishing the drawn tab order ─────────────────────────────────────────
 
--- WezTerm passes TabInformation as userdata, not a table; LuaJIT's newproxy
--- reproduces type() == "userdata" with __index field reads.
-local function as_userdata(fields)
-  assert(newproxy, "the harness needs newproxy to stand in for TabInformation")
-  local proxy = newproxy(true)
-  getmetatable(proxy).__index = fields
-  return proxy
-end
-
 -- GUI tab double carrying WezTerm's window_id and tab_id alongside the drawn
 -- tab_index, which diverge when tabs are reordered or closed.
 local function gui_tab(spec, tab_id, pane_ids, extra)
@@ -1326,7 +1309,7 @@ local function gui_tab(spec, tab_id, pane_ids, extra)
   end
   local panes = {}
   for index, pane_id in ipairs(spec.panes) do panes[index] = gui_pane(pane_id) end
-  local tab_obj = as_userdata({
+  local tab_obj = gui_objects.tab_information({
     tab_id = spec.tab_id, window_id = spec.window_id, tab_index = spec.tab_index or 0,
     is_active = spec.is_active == true, active_pane = panes[1], panes = panes,
     tab_title = spec.tab_title,
@@ -3360,6 +3343,13 @@ test_cases({
       { tab_title = "tab-name", contains = { "tab-name" }, excludes = { "settled-pane" } },
       { dir = "/tmp/project-dir", contains = { "project-dir" }, excludes = { "settled-pane" } },
     } },
+  -- The minimum release passes the directory as a URL string, "" when unknown.
+  { name = "a directory passed as a URL string names the tab",
+    pane = 17651, checks = {
+      { cwd = "file://host/Users/x/project-dir/", ctx = { directory = "project-dir" },
+        contains = { ": project-dir " } },
+      { cwd = "", ctx = { directory = ABSENT }, contains = { ": pane-17651 " } },
+    } },
   { name = "a title formatter reads the tab's own title as ctx.tab_title",
     pane = 17643, checks = {
       { tab_title = "named-tab", ctx = { tab_title = "named-tab", server_title = ABSENT } },
@@ -3392,6 +3382,7 @@ test_cases({
     local drawn = tab(case.pane, case.pane + 1, false)
     if check.tab_title ~= nil then drawn.tab_title = check.tab_title end
     if check.dir then drawn.active_pane.current_working_dir = { file_path = check.dir } end
+    if check.cwd then drawn.active_pane.current_working_dir = check.cwd end
     if check.pane_title then drawn.active_pane.title = check.pane_title end
     if check.contains or check.excludes or check.no_control then
       local rendered = rendered_text(format_tab_title(drawn))

@@ -162,11 +162,12 @@ assert(padded and #padded == 20 and padded:match("^%d+$"),
   })
 assert(visible.indicator == "+2 " and visible.type == nil and visible.color == nil,
   "installed formatter gave count-only state a marker tint")
-  local tab = {
+  local gui_objects = dofile(root .. "/tests/lua/support/format_tab_title_objects.lua")
+  local tab = gui_objects.tab_information({
     tab_index = 0,
-    active_pane = { title = "pane", current_working_dir = nil },
-    panes = { { pane_id = 9001 } },
-  }
+    active_pane = gui_objects.pane_information({ title = "pane" }),
+    panes = { gui_objects.pane_information({ pane_id = 9001 }) },
+  })
   local manual_context
   local rendered = attention.wrap_title_formatter(function(_, context)
     manual_context = context
