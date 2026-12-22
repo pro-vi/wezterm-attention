@@ -1181,12 +1181,12 @@ impl PaneLister for WeztermPaneLister {
             .args(["get-text", "--pane-id", pane_id])
             .env_clear()
             .env("WEZTERM_UNIX_SOCKET", socket_path);
-        match run_child(command, MAX_ERROR_TEXT, CHILD_DEADLINE) {
-            ChildStop::Exited { status, stdout, .. } if !status.success() => {
-                names_missing_pane(&String::from_utf8_lossy(&stdout), pane_id)
-            }
-            _ => false,
-        }
+        let ChildStop::Exited { status, stdout, .. } =
+            run_child(command, MAX_ERROR_TEXT, CHILD_DEADLINE)
+        else {
+            return false;
+        };
+        !status.success() && names_missing_pane(&String::from_utf8_lossy(&stdout), pane_id)
     }
 }
 
