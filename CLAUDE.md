@@ -4,8 +4,10 @@
 
 ## Releasing
 
-Cut a release only when the maintainer asks for one. This repository has no CI,
-so `tests/gate.sh` is the only check, and nothing runs it for you.
+Cut a release only when the maintainer asks for one. When you push a change
+without a release, say in your readout that it is not released yet, so the
+maintainer can ask for one. This repository has no CI, so `tests/gate.sh` is
+the only check, and nothing runs it for you.
 
 Before picking the version, look for work that already names it:
 `git worktree list`, `gh pr list`, and each open branch's `CHANGELOG.md` and
