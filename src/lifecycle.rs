@@ -42,9 +42,9 @@ use crate::records::{
     collect_binding_files, commit, commit_waiting, ends_binding, launch_lock, pane_dir, read_claim,
     read_lifecycle_record_typed, read_record, read_record_at, read_record_typed,
     read_record_typed_at, removal_confined, remove_file_durable, review_lock, reviews_dir,
-    session_binding_files, session_entry, session_entry_path, session_index_marker,
-    session_index_path, session_registration_lock, state_root, turn_follower_lock, with_lock,
-    within_read_bound,
+    session_binding_files, session_entry, session_entry_path, session_index_complete,
+    session_index_marker, session_index_path, session_registration_lock, state_root,
+    turn_follower_lock, with_lock, within_read_bound,
 };
 use crate::turn_follower::{
     AgyTurn, ClaudeTurn, CodexTurn, FOLLOWER_SOURCES, FollowRequest, FollowedTurn, followed_key,
@@ -735,14 +735,12 @@ fn binding_mutation(
         &session_registration_lock(&resolved.root, provider.as_str(), session),
         LOCK_TIMEOUT,
         || {
-            let (prior, diagnostic) = if event.start_source.as_deref() == Some("resume") {
-                match resume_review_source(resolved, provider.as_str(), session) {
+            let reported_resume = event.start_source.as_deref() == Some("resume");
+            let (prior, diagnostic) =
+                match resume_review_source(resolved, provider.as_str(), session, reported_resume) {
                     Ok(prior) => (prior, None),
                     Err(error) => (None, Some(error.diagnostic.with("facet", "review_carry"))),
-                }
-            } else {
-                (None, None)
-            };
+                };
             let mut result = binding_mutation_for_session(
                 resolved,
                 event,
@@ -768,14 +766,23 @@ struct ResumeReview {
     socket: String,
 }
 
+/// The binding whose `user` review this registration may carry: the session's
+/// newest retained one, when it sits at another pane of a server that is gone.
+/// That binding is what shows a resume, because a provider need not report one:
+/// as of Pi 1.9.0 `pi --session <id>` starts with `startup`, and as of agy
+/// 1.5.16 `agy --resume` runs no session start. Without a complete session
+/// index, only a start that reports `resume` pays for the walk of every binding.
+/// A pane that holds no flag is no source, so its locks are never waited on.
 fn resume_review_source(
     resolved: &ResolvedLaunch,
     provider: &str,
     session: &str,
+    reported_resume: bool,
 ) -> Result<Option<ResumeReview>> {
     let root = &resolved.root;
     let files = match session_binding_files(root, provider, session) {
         Some(files) => files,
+        None if !reported_resume && !session_index_complete(root) => return Ok(None),
         None => {
             let (mut files, mut diagnostics) = (Vec::new(), Vec::new());
             collect_binding_files(root, &mut files, &mut diagnostics);
@@ -820,6 +827,10 @@ fn resume_review_source(
     let address: PaneAddress =
         serde_json::from_value(binding["address"].clone()).map_err(AttentionError::record_json)?;
     if address == resolved.address {
+        return Ok(None);
+    }
+    let review = review_slot(root, &address, USER_REVIEW_OWNER)?;
+    if read_record(&review.path, Some("review"), &review.identity)?.is_none() {
         return Ok(None);
     }
     let Some(socket) = recorded_socket(root, &address.realm_id, &address.incarnation_id)? else {
@@ -3623,8 +3634,8 @@ fn ensure_lazy_binding(
     let result =
         binding_mutation(&binding_resolved, &binding_event, observation, &written_at)?.result;
     Ok(if accepted(&result) {
-        let diag = record_host(&binding_resolved, &binding_event, &written_at);
-        LazyBind::Bound(written_at, diag)
+        let host_diagnostic = record_host(&binding_resolved, &binding_event, &written_at);
+        LazyBind::Bound(written_at, result.diagnostic.or(host_diagnostic))
     } else {
         LazyBind::Refused(result)
     })

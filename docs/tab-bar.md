@@ -107,10 +107,11 @@ A review is withdrawn only by its owner. A review another source published —
 `attention mark review --source NAME`, or Pi's bus as `pi-bus` — also shows
 the bookmark, and `Alt+B` leaves it; `attention mark clear --source NAME` withdraws it.
 
-For an agent session, Attention carries your flag when the session registers
-with `resume` in a new pane after its old socket is removed or replaced, or
-after its GUI is proven gone. Closing a pane on a live server does not carry
-it. Only your `user` flag moves; other review owners and activity stay behind.
+For an agent session, Attention carries your flag when a session it has
+already recorded registers in a new pane after its old socket is removed or
+replaced, or after its GUI is proven gone. A resumed `agy` session registers at
+its first prompt, so its flag appears then. Closing a pane on a live server
+does not carry it. Only your `user` flag moves; other review owners and activity stay behind.
 The newest prior binding must still be selected by its old pane. A newer retained,
 unflagged binding prevents an older flag from returning.
 

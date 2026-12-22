@@ -69,7 +69,8 @@ store writes that record; a store with bindings from before the index gets it fr
 `sweep --apply` without `--realm` that reads every binding and gives each one its entry. A binding
 written into a store marked complete by an `attention` binary older than the index has no entry,
 so it is not found as a rival until the next `sweep --apply` without `--realm`. Without that
-record, readers walk every binding as before. Retention removes an entry with the binding or pane
+record, readers walk every binding as before, except the review carry, which then walks only for
+a reported `resume`. Retention removes an entry with the binding or pane
 tree it names; the session's directory in the index stays, empty, once its last entry is gone.
 
 State that is not addressed by a pane lives outside that tree and outside this manifest. The tab bar publishes the order it draws at `tabs/<incarnation id>-<window id>.json`, one file per identified GUI source and window; it names no pane address, carries no pane execution fence and no TTL, so it carries its own `schema` (currently 2) and is versioned separately from `record_schema`. That is the rule for any published fact with no address to validate against: a local schema field, not a manifest entry, because a record-tree change must not refuse a file that has nothing to do with it. `attention tabs` reads them. The process that wrote a file withdraws it when its window closes, and only its own files; a file whose writer has exited is collected by `attention sweep` when it names no tab at all, or when it names at least one pane and every pane it names is verified absent. See the [consumer guide](consumer-guide.md) for what the order does and does not promise.
@@ -513,7 +514,7 @@ and returns unavailable (`nil`) when the scalar ID is observed at multiple full 
 review flag and the pane's other public facts. Controller ownership is not an Attention fact.
 
 The plugin's writes go through a hidden command, `attention plugin`, which is not a public
-interface. Binding registration can also carry the `user` review under the resume rule below. The plugin is not a process in the pane, so every
+interface. Binding registration can also carry the `user` review under the review-carry rule below. The plugin is not a process in the pane, so every
 call names the pane by `--realm-id`, `--incarnation-id` and `--pane-id`, and the launch the pane
 published by `--launch-id` (optional on `set-review` and `clear-review` for unclaimed panes). When `--launch-id` is supplied on a write other than a withdrawal, the write refuses with `claim_stale` unless the
 pane's claim names that launch, whichever kind of claim it is, and none replaces or removes a
@@ -586,10 +587,13 @@ A held Claude Stop retains native activity `type=stop` and stores validated `hol
 Its native lead lifecycle observation retains the original event/actor/time and gains Attention-owned `turn_end` applicability, held state and per-program execution facts. This is written after native effects, not an application claim. Audit is excluded from native replay equality. The native-only observation allowance remains 2048 bytes; a separate 16384-byte allowance includes the annotation field's encoding overhead, for a total 18432-byte item limit. Exact nested notes require depth 9. Pool count/byte and snapshot limits remain unchanged. Registration reserves worst-case escaped audit bytes before native application so optional audit cannot displace native fields. The transient task array and reply are not stored here.
 
 
-An incoming resume registration can move the user review from its newest
-validated previous session binding to a different pane after the old socket
-is gone or replaced by another socket object, or its GUI is proven gone.
-A current server's closed pane, a failed listing, or a ctime-only socket
+A registration whose provider session already has a retained binding can move
+the user review from the newest validated one to a different pane, whatever
+`start_source` it reports, after the old socket is gone or replaced by another
+socket object, or its GUI is proven gone. While the session index is not marked
+complete, only a registration that reports `resume` walks every binding to find
+one; any other carries nothing. A current server's closed pane, a failed
+listing, or a ctime-only socket
 metadata change does not qualify. The source claim and current-binding
 pointer must still select that session. Missing or unsupported records and
 ambiguous prior ordering leave the flag unchanged and do not create one.

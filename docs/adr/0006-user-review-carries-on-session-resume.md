@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-04
+- **Amended:** 2026-12-22 — a retained binding of the same session, not the reported start source, shows a resume.
 
 ## Context
 
@@ -12,10 +13,11 @@ a single current-session pointer.
 
 ## Decision
 
-Allow binding registration to carry the `user` review on an incoming `resume`
-to a different pane address. The plugin's review key and this checked carry
-are the two writers of that slot. Public producer commands still cannot use
-the `user` owner.
+Allow binding registration to carry the `user` review when a session resumes
+at a different pane address. A resume is a registration whose provider session
+already has a retained binding, whatever start source the provider reports.
+The plugin's review key and this checked carry are the two writers of that
+slot. Public producer commands still cannot use the `user` owner.
 
 Select the newest validated retained binding for that provider/session by wall time,
 before checking its review or server. An ambiguous newest binding, a newer
@@ -38,6 +40,15 @@ After the destination binding is written, durably remove the source user flag,
 then write the destination flag. Preserve a user flag already at the
 destination. Confirmed registration never retries the transfer, so a later
 user clear is not undone. Other owners' reviews and activity are not carried.
+
+The trigger was first a reported `resume`. Two providers do not report one: as
+of Pi 1.9.0 `pi --session <id>` reports `startup`, and as of agy 1.5.16
+`agy --resume` runs no session start, so the binding made at its first prompt
+reads `unspecified`. After a mux server died on 2026-12-09, four flags on agy
+panes stayed behind for that reason. While the session index is not marked
+complete, only a reported `resume` searches every binding, so an ordinary
+start never pays for that walk; a resume reported any other way then carries
+nothing.
 
 ## Consequences
 

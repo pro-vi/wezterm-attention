@@ -1,6 +1,7 @@
 use super::*;
 use wezterm_attention::identity::PaneAddress;
 use wezterm_attention::lifecycle::{clear_user_review, set_user_review};
+use wezterm_attention::records::session_index_path;
 
 const SESSION: &str = "resumed-review";
 
@@ -15,6 +16,10 @@ fn start(provider: &str, source: &str) -> ProviderEvent {
     } else {
         event(provider, "SessionStart", SESSION, json!({"source": source}))
     }
+}
+
+fn agy_first_prompt() -> ProviderEvent {
+    event("agy", "PreInvocation", SESSION, json!({"invocationNum": 0}))
 }
 
 fn review_for(root: &Path, address: &PaneAddress, owner: &str) -> PathBuf {
@@ -60,28 +65,35 @@ fn end_server(source: &mut Setup) {
 
 #[test]
 fn a_resumed_session_carries_only_the_user_review_after_server_loss() {
-    for provider in ["claude", "codex", "pi"] {
+    let cases = [
+        ("claude", "claude", start("claude", "resume")),
+        ("codex", "codex", start("codex", "resume")),
+        ("pi resume", "pi", start("pi", "resume")),
+        ("pi startup", "pi", start("pi", "startup")),
+        ("agy", "agy", agy_first_prompt()),
+    ];
+    for (name, provider, resume) in cases {
         let (mut source, old_address) = bound_source(provider);
         apply_mark_review(&source.env, "another-owner").unwrap();
         let dst = destination(&source);
         let root = state_root(&source.env).unwrap();
         end_server(&mut source);
-        let resumed = dst.apply(&start(provider, "resume"), &mono_ns(300));
-        assert_eq!(resumed.disposition, "applied", "{provider}");
+        let resumed = dst.apply(&resume, &mono_ns(300));
+        assert_eq!(resumed.disposition, "applied", "{name}");
         let new_address = pane_address(&dst.env).unwrap().0;
-        assert!(!user_review(&root, &old_address).exists(), "{provider}");
-        assert!(user_review(&root, &new_address).is_file(), "{provider}");
+        assert!(!user_review(&root, &old_address).exists(), "{name}");
+        assert!(user_review(&root, &new_address).is_file(), "{name}");
         assert!(
             review_for(&root, &old_address, "another-owner").is_file(),
-            "{provider}"
+            "{name}"
         );
         let answer = mark_clear::plugin_reader_answer(&dst, "user_review");
-        assert_eq!(answer, "user_review=true", "{provider}");
+        assert_eq!(answer, "user_review=true", "{name}");
         clear_user_review(&root, &new_address).unwrap();
-        dst.apply(&start(provider, "resume"), &mono_ns(400));
+        dst.apply(&resume, &mono_ns(400));
         assert!(
             !user_review(&root, &new_address).exists(),
-            "{provider}: clear must survive retry"
+            "{name}: clear must survive retry"
         );
     }
 }
@@ -91,14 +103,27 @@ fn resume_does_not_carry_user_review_when_preconditions_fail() {
     use std::os::unix::fs::PermissionsExt;
     type Prep = fn(&mut Setup, &PaneAddress, &Path);
     let noop: Prep = |_, _, _| {};
-    let cases: [(&str, &str, bool, Prep); _] = [
-        ("live server", "resume", false, noop),
-        ("same address", "resume", false, noop),
-        ("startup not resume", "startup", true, noop),
-        ("missing history", "resume", true, |_, old, root| {
+    let resume = || start("claude", "resume");
+    let other_session = event(
+        "claude",
+        "SessionStart",
+        "another-session",
+        json!({"source": "startup"}),
+    );
+    let cases: [(&str, ProviderEvent, bool, Prep); _] = [
+        ("live server", resume(), false, noop),
+        ("same address", resume(), false, noop),
+        ("another session", other_session, true, noop),
+        (
+            "startup without a complete index",
+            start("claude", "startup"),
+            true,
+            |_, _, root| fs::remove_file(session_index_path(root)).unwrap(),
+        ),
+        ("missing history", resume(), true, |_, old, root| {
             fs::remove_dir_all(pane_dir(root, old)).unwrap();
         }),
-        ("changed selection", "resume", true, |s, _, _| {
+        ("changed selection", resume(), true, |s, _, _| {
             let ev = event(
                 "claude",
                 "SessionStart",
@@ -107,23 +132,23 @@ fn resume_does_not_carry_user_review_when_preconditions_fail() {
             );
             s.apply(&ev, &mono_ns(300));
         }),
-        ("future schema", "resume", true, |_, old, root| {
+        ("future schema", resume(), true, |_, old, root| {
             patch_raw_json_file(&user_review(root, old), |v| v["schema"] = json!(999));
         }),
-        ("live socket chmod", "resume", false, |s, _, _| {
+        ("live socket chmod", resume(), false, |s, _, _| {
             let sock = &s.env["WEZTERM_UNIX_SOCKET"];
             fs::set_permissions(sock, fs::Permissions::from_mode(0o600)).unwrap();
         }),
-        ("newer unflagged", "resume", true, |s, _, _| {
+        ("newer unflagged", resume(), true, |s, _, _| {
             let mut mid = destination(s);
             mid.apply(&start("claude", "startup"), &mono_ns(300));
             end_server(&mut mid);
         }),
-        ("source cleared", "resume", true, |_, old, root| {
+        ("source cleared", resume(), true, |_, old, root| {
             clear_user_review(root, old).unwrap();
         }),
     ];
-    for (name, resume_src, end_src, prep) in cases {
+    for (name, ev, end_src, prep) in cases {
         let (mut source, old_address) = bound_source("claude");
         let root = state_root(&source.env).unwrap();
         let src_path = user_review(&root, &old_address);
@@ -136,7 +161,6 @@ fn resume_does_not_carry_user_review_when_preconditions_fail() {
         if end_src {
             end_server(&mut source);
         }
-        let ev = start("claude", resume_src);
         if let Some(dst) = dst {
             dst.apply(&ev, &mono_ns(400));
             assert!(!pane_review(&root, &dst).exists(), "{name}");
@@ -148,6 +172,66 @@ fn resume_does_not_carry_user_review_when_preconditions_fail() {
             None => assert!(!src_path.exists(), "{name}"),
         }
     }
+}
+
+#[test]
+fn an_agy_first_prompt_reports_a_carry_that_could_not_be_read() {
+    let (mut source, old_address) = bound_source("agy");
+    let dst = destination(&source);
+    let root = state_root(&source.env).unwrap();
+    let flag = user_review(&root, &old_address);
+    patch_raw_json_file(&flag, |v| v["schema"] = json!(999));
+    end_server(&mut source);
+    let result = dst.apply(&agy_first_prompt(), &mono_ns(300));
+    assert_eq!(result.disposition, "applied");
+    let diagnostic = result.diagnostic.expect("the carry's diagnostic");
+    assert_eq!(
+        diagnostic.context.get("facet"),
+        Some(&json!("review_carry")),
+        "{diagnostic:?}"
+    );
+    assert!(flag.is_file());
+    assert!(!pane_review(&root, &dst).exists());
+}
+
+#[test]
+fn an_unreadable_index_entry_still_finds_the_flag() {
+    let (mut source, old_address) = bound_source("pi");
+    let dst = destination(&source);
+    let root = state_root(&source.env).unwrap();
+    let sessions = session_index_path(&root).parent().unwrap().to_owned();
+    let mut broken = 0;
+    for dir in fs::read_dir(&sessions).unwrap().map(|e| e.unwrap().path()) {
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()) {
+            if entry.extension().is_some_and(|ext| ext == "json") {
+                fs::write(&entry, b"{").unwrap();
+                broken += 1;
+            }
+        }
+    }
+    assert_eq!(broken, 1);
+    end_server(&mut source);
+    dst.apply(&start("pi", "startup"), &mono_ns(300));
+    assert!(!user_review(&root, &old_address).exists());
+    assert!(pane_review(&root, &dst).is_file());
+}
+
+#[test]
+fn a_dead_pane_without_a_flag_is_not_waited_on() {
+    let (mut source, old_address) = bound_source("pi");
+    let dst = destination(&source);
+    let root = state_root(&source.env).unwrap();
+    clear_user_review(&root, &old_address).unwrap();
+    end_server(&mut source);
+    let claim_lock = pane_dir(&root, &old_address).join(".claim.lock");
+    let applied = with_lock(&claim_lock, Duration::from_secs(1), || {
+        Ok(dst.apply(&start("pi", "startup"), &mono_ns(300)))
+    })
+    .unwrap();
+    assert_eq!(applied.disposition, "applied");
 }
 
 #[test]
