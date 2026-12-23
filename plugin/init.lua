@@ -7,6 +7,8 @@ local M = {}
 
 local home = wezterm.home_dir or os.getenv("HOME") or os.getenv("USERPROFILE") or "/tmp"
 
+local on_windows = package.config:sub(1, 1) == "\\"
+
 local function is_absolute_path(path)
   return path:sub(1, 1) == "/" or path:match("^%a:[\\/]") ~= nil or path:sub(1, 2) == "\\\\"
 end
@@ -295,6 +297,39 @@ local function settle_tab_source(socket)
   end
 end
 
+--- The three numbers of an X.Y.Z version, or nil for anything else.
+local function version_numbers(version)
+  local major, minor, patch = tostring(version):match("^(%d+)%.(%d+)%.(%d+)$")
+  return major and { tonumber(major), tonumber(minor), tonumber(patch) }
+end
+
+--- Why the command at `writer_path` counts as older than this plugin, or nil
+--- when it does not. scripts/install-cli.sh leaves what the command answers to
+--- --version in a file beside it, so no process is started to ask. A command
+--- without a readable one counts as older: it was installed before the script
+--- wrote the file, or by an install that did not finish.
+local function writer_older_because(writer_path)
+  local own_version = protocol_api.protocol and protocol_api.protocol.writer_version
+  local own = version_numbers(own_version)
+  if not own then return nil end
+  local file = io.open(writer_path .. ".version", "r")
+  local answer = file and file:read(256) or ""
+  if file then file:close() end
+  local version = answer:match("^attention (%S+)")
+  local installed = version_numbers(version)
+  if not installed then
+    return "has no version that can be read in " .. writer_path .. ".version, so it counts as older than "
+      .. "this plugin, " .. own_version
+  end
+  for index = 1, 3 do
+    if installed[index] > own[index] then return nil end
+    if installed[index] < own[index] then
+      return "is " .. version .. ", older than this plugin, " .. own_version
+    end
+  end
+  return nil
+end
+
 local applied = false
 
 -- What each option may be. `false` stands for the literal false, which some
@@ -466,6 +501,10 @@ function M.apply_to_config(config, opts)
   local integration_root = opts.integration_root or plugin_root
   M._active_writer_installed = false
   M._writer_outdated = false
+  -- "missing" or "old" for the focused tab to say, else nil. Only a config load
+  -- settles it: an old command answers most calls, and each answer clears
+  -- _writer_outdated.
+  M._writer_at_load = nil
   if type(integration_root) == "string" and integration_root:sub(1, 1) == "/" then
     M._active_integration_root = integration_root
     config.set_environment_variables = config.set_environment_variables or {}
@@ -482,7 +521,18 @@ function M.apply_to_config(config, opts)
       writer:close()
       M._active_writer_installed = true
       config.set_environment_variables.WEZTERM_ATTENTION_ROOT = integration_root
+      local older_because = writer_older_because(writer_path)
+      if older_because then
+        M._writer_at_load = "old"
+        report_warning_once("integration-writer", "the attention command in " .. integration_root .. " "
+          .. older_because .. ". " .. (integration_root == plugin_root and "Run" or "Update that clone, run")
+          .. " scripts/install-cli.sh there and reload the config.")
+      end
     else
+      -- The command does not build on Windows, and a GUI whose agents run on
+      -- other machines needs none here: it reads and acknowledges their panes
+      -- through the command there.
+      if not on_windows and next(opts.remote_domains or {}) == nil then M._writer_at_load = "missing" end
       -- Once per config load. The usual cause is an install-cli.sh run in a
       -- clone of the user's own while wezterm.plugin.require loads another
       -- copy, which leaves every agent writing nothing with nothing to say why.
@@ -518,7 +568,7 @@ function M.apply_to_config(config, opts)
   -- on every press; the directory does not change between presses.
   -- `tabs/` holds one file per GUI window, so it is made with the state
   -- directory rather than on the tab formatter's own thread.
-  if package.config:sub(1, 1) == "\\" then
+  if on_windows then
     -- cmd.exe has no -p: its mkdir makes the missing parents itself, and fails
     -- on a directory that is already there.
     local tabs_dir = (dir .. "/tabs"):gsub("/", "\\")
@@ -615,7 +665,7 @@ function M.apply_to_config(config, opts)
       -- bar publishes it. Only a window whose every tab has been drawn, and
       -- only when the drawn list or its source identity changes: an ordinary
       -- redraw with the same source touches no file. The published copy
-      -- leaves out the rebuild warning, which names no tab, and the progress
+      -- leaves out the command's warning, which names no tab, and the progress
       -- gauge, which would rewrite the file at every step of a build. It names
       -- every pane of the tab, including those a zoom hides, and no pane of
       -- another machine.

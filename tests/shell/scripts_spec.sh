@@ -114,6 +114,64 @@ else
   fail "the installer refuses when cargo reports no attention binary (status $status)"
 fi
 
+# The version file beside the command never names a version that is not there,
+# wherever an install stops. A stand-in cargo reports a prebuilt command, and
+# a stand-in mv kills the installer before the move STOP_AT counts to.
+versioned="$scratch/versioned"
+libexec="$versioned/libexec"
+mkdir -p "$versioned/scripts" "$versioned/bin" "$versioned/build" "$libexec"
+cp "$root/scripts/install-cli.sh" "$root/scripts/build-attention.sh" "$versioned/scripts/"
+cat > "$versioned/bin/cargo" <<EOF
+#!/bin/sh
+printf '%s\n' '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"attention"},"executable":"$versioned/build/attention"}'
+EOF
+cat > "$versioned/bin/mv" <<EOF
+#!/bin/sh
+echo move >> "$versioned/moves"
+if [ "\$(grep -c move "$versioned/moves")" -eq "\${STOP_AT:-0}" ]; then kill -KILL "\$PPID"; exit; fi
+exec /bin/mv "\$@"
+EOF
+chmod 755 "$versioned/bin/cargo" "$versioned/bin/mv"
+# Installs a command whose script is the first argument over one that is
+# attention 1.0.0, then leaves what both files say in `command_says` and
+# `file_says`. The other arguments are extra environment assignments.
+install_over() {
+  printf '#!/bin/sh\necho "attention 1.0.0 (old)"\n' > "$libexec/attention-rs"
+  chmod 755 "$libexec/attention-rs"
+  echo 'attention 1.0.0 (old)' > "$libexec/attention-rs.version"
+  printf '#!/bin/sh\n%s\n' "$1" > "$versioned/build/attention"
+  shift
+  rm -f "$versioned/moves"
+  run PATH="$versioned/bin:/usr/bin:/bin" "$@" sh "$versioned/scripts/install-cli.sh"
+  command_says=$("$libexec/attention-rs" --version)
+  file_says=$(cat "$libexec/attention-rs.version" 2>/dev/null || echo none)
+}
+old='attention 1.0.0 (old)'
+new='attention 2.0.0 (new)'
+install_over "[ \"\$1\" = --version ] && echo '$new'"
+if [ "$status" -eq 0 ] && [ "$command_says" = "$new" ] && [ "$file_says" = "$new" ] \
+  && [ "$(ls -A "$libexec" | wc -l)" -eq 2 ]; then
+  pass "the installer writes what the installed command answers to --version beside it"
+else
+  fail "the installer writes what the installed command answers to --version beside it (status $status, command $command_says, file $file_says)"
+fi
+install_over 'exit 3'
+if [ "$status" -eq 1 ] && [ "$command_says" = "$old" ] && [ "$file_says" = "$old" ] \
+  && [ "$(ls -A "$libexec" | wc -l)" -eq 2 ] && grep -q 'nothing was installed' "$scratch/out"; then
+  pass "a built command that cannot say its version replaces nothing"
+else
+  fail "a built command that cannot say its version replaces nothing (status $status, command $command_says, file $file_says)"
+fi
+install_over "echo '$new'" STOP_AT=1 2>/dev/null
+before="$status, $command_says, $file_says"
+install_over "echo '$new'" STOP_AT=2 2>/dev/null
+after="$status, $command_says, $file_says"
+if [ "$before" = "137, $old, none" ] && [ "$after" = "137, $new, none" ]; then
+  pass "an install killed before or after it replaces the command leaves no version file"
+else
+  fail "an install killed before or after it replaces the command leaves no version file (before: $before; after: $after)"
+fi
+
 # The gate measures the binaries this build reports, not a fixed path under
 # the target directory. A stand-in cargo reports one beside a stale
 # target/release/attention.

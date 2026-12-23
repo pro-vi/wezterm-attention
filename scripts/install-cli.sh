@@ -6,7 +6,7 @@ destination="$root/libexec/attention-rs"
 temporary="$root/libexec/.attention-rs.$$"
 
 cleanup() {
-  rm -f -- "$temporary"
+  rm -f -- "$temporary" "$temporary.version"
 }
 trap cleanup EXIT HUP INT TERM
 
@@ -24,6 +24,17 @@ built=$(sh "$root/scripts/build-attention.sh" "$root" "$root/target") || {
 }
 cp -- "$built" "$temporary"
 chmod 755 "$temporary"
+version=$("$temporary" --version) || {
+  printf 'install-cli.sh: the built command cannot say its version; nothing was installed\n' >&2
+  exit 1
+}
+# The plugin reads the command's version from the file beside it when it loads.
+# The old file goes before the old command does, and the new one comes after
+# the new command, so an install that stops in between leaves a command with no
+# version file, never a file that names a version that is not there.
+printf '%s\n' "$version" > "$temporary.version"
+rm -f -- "$destination.version"
 mv -f -- "$temporary" "$destination"
+mv -f -- "$temporary.version" "$destination.version"
 trap - EXIT HUP INT TERM
-printf 'installed %s\n' "$("$destination" --version)"
+printf 'installed %s\n' "$version"

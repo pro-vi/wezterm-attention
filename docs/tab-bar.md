@@ -31,6 +31,8 @@ A pane can also report how many subagents are still working inside it. The tab a
 
 A program that reports progress with WezTerm's progress sequence (OSC 9;4), as cargo 1.94 does, gets WezTerm's own gauge just before the base title: green for a percentage, red for an error (WezTerm builds from February 2025 on; checked on 20260905-195314-b99b1ca2). The gauge follows the tab's active pane. It does not tint the tab and needs no acknowledgement. The spinning form is not drawn, since an agent's own mark already says it is busy.
 
+The focused tab also says when to build the `attention` command: `⚠ build attention` for one that is missing, `⚠ rebuild attention` for one older than the plugin. See [Troubleshooting](troubleshooting.md).
+
 ## Subagent activity
 
 Providers that report subagents count each child of a pane from when it starts

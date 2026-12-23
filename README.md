@@ -49,7 +49,7 @@ mkdir -p ~/.local/bin
 ln -s "$checkout/bin/attention" ~/.local/bin/attention
 ```
 
-Reload the WezTerm config afterwards. **Run `install-cli.sh` again after every `wezterm.plugin.update_all()`**: an update replaces the plugin's Lua files and leaves the old command in place.
+Reload the WezTerm config afterwards. **Run `install-cli.sh` again after every `wezterm.plugin.update_all()`**: an update replaces the plugin's Lua files and leaves the old command in place. When the command's version falls behind the plugin's, the focused tab shows `⚠ rebuild attention`.
 
 ### 3. Register your agents' hooks
 

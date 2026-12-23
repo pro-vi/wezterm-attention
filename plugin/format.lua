@@ -279,12 +279,14 @@ return function(context)
     return items
   end
 
-  --- What the focused tab draws while the attention command answers the
-  --- plugin's calls with nothing, the way a command built before the plugin
-  --- was updated fails; nil otherwise.
+  --- What the focused tab draws about the attention command: there was none when
+  --- the config loaded, or it is older than the plugin, by its version then or
+  --- because it answers the plugin's calls with nothing. Nil otherwise.
   local function writer_warning(tab)
-    if M._writer_outdated ~= true or tab.is_active ~= true then return nil end
-    return "⚠ rebuild attention · "
+    if tab.is_active ~= true then return nil end
+    if M._writer_at_load == "missing" then return "⚠ build attention · " end
+    if M._writer_at_load == "old" or M._writer_outdated == true then return "⚠ rebuild attention · " end
+    return nil
   end
 
   local function build_formatter_context(tab, visible, values)

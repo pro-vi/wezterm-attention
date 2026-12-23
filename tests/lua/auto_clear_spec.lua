@@ -356,9 +356,7 @@ package.preload.wezterm = function() return wezterm end
 -- Integration root with the writer installed: publication and tab source identity
 -- run only once the writer is present, so tests avoid depending on checkout builds.
 local writer_root = test_dir .. "/writer-root"
-mkdir_p(writer_root .. "/libexec")
 mkdir_p(writer_root .. "/bin")
-assert(io.open(writer_root .. "/libexec/attention-rs", "w")):close()
 
 local function latest_handler(event)
   local list = handlers[event]
@@ -370,6 +368,23 @@ local function load_protocol(path)
     wezterm = wezterm, protocol_path = path or (repo_root .. "/protocol/v2.json"),
   })
 end
+
+local function write_file(path, content)
+  local file = assert(io.open(path, "w"))
+  assert(file:write(content))
+  assert(file:close())
+end
+
+--- What install-cli.sh leaves in `root`: a command, and beside it what the
+--- command answers to --version, or no version file when `answer` is nil.
+local function install_writer(root, answer)
+  mkdir_p(root .. "/libexec")
+  local command = root .. "/libexec/attention-rs"
+  write_file(command, "")
+  os.remove(command .. ".version")
+  if answer then write_file(command .. ".version", answer) end
+end
+install_writer(writer_root, "attention " .. load_protocol().protocol.writer_version .. " (0123456789ab)\n")
 
 local function load_key_plugin(options, config)
   local opts = merge({ auto_poll = false, dir = test_dir, integration_root = writer_root }, options)
@@ -478,12 +493,6 @@ end
 
 local function dirname(path)
   return assert(path:match("^(.*)/[^/]+$"), "path has no parent: " .. path)
-end
-
-local function write_file(path, content)
-  local file = assert(io.open(path, "w"))
-  assert(file:write(content))
-  assert(file:close())
 end
 
 local function write_json_file(path, value)
@@ -6117,6 +6126,161 @@ test("an explicit integration root is the one whose command runs", function()
     load_test_plugin({ renderer = "manual", integration_root = missing })
     assert_warnings_contain(missing .. "/libexec/attention-rs", 1,
       "an explicit root without its writer must be named")
+  end)
+end)
+
+-- ── The command's version at config load ─────────────────────────────────────
+
+local BUILD, REBUILD = "⚠ build attention · ", "⚠ rebuild attention · "
+
+--- A copy of the plugin with no command, whose manifest names `version`, or
+--- 1.10.2 when none is given.
+local function versioned_plugin_copy(version)
+  local root = unbuilt_plugin_copy()
+  local path = root .. "/protocol/v2.json"
+  local manifest, replaced = read_path(path):gsub('"writer_version": "[%d.]+"',
+    '"writer_version": "' .. (version or "1.10.2") .. '"')
+  assert(replaced == 1, "the manifest names its version once, got " .. replaced)
+  write_file(path, manifest)
+  return root
+end
+
+--- Load the plugin in `root` as a config load does. Returns the instance, a
+--- function that gives the warning its focused tab draws ("" for none), and
+--- what the load logged as warnings. The tab carries a check: a tab with no
+--- mark of its own is published from a second drawing whatever it shows, which
+--- hides a warning that leaks into the published order.
+local function load_copy(root, options)
+  local instance = dofile(root .. "/plugin/init.lua")
+  instance.apply_to_config({}, merge({ auto_poll = false, dir = test_dir, review_key = false }, options))
+  local draw = latest_handler("format-tab-title")
+  write_activity(7912, "stop")
+  poll_win(pane_window(7912), nil, instance)
+  local function drawn_warning()
+    local text = rendered_text(draw_single(7910, 7911, { 7912 }, { is_active = true }, draw))
+    return assert(text:match("^ 1: " .. MARK.stop .. " (.*)pane%-7912 $"), "unexpected title " .. text)
+  end
+  return instance, drawn_warning, table.concat(drain_warnings(), "\n")
+end
+
+test_cases({
+  { name = "version check: an older patch", answer = "attention 1.10.1 (0123456789ab)\n", drawn = REBUILD, log = "is 1.10.1, older" },
+  -- 9 is less than 10 as a number and greater as text.
+  { name = "version check: an older minor version", answer = "attention 1.9.9 (0123456789ab)\n", drawn = REBUILD, log = "is 1.9.9, older" },
+  { name = "version check: an older major version", answer = "attention 0.99.99 (unknown)\n", drawn = REBUILD, log = "is 0.99.99, older" },
+  { name = "version check: the same version", answer = "attention 1.10.2 (0123456789ab)\n", drawn = "" },
+  { name = "version check: the same version from another commit", answer = "attention 1.10.2 (ba9876543210-dirty)\n", drawn = "" },
+  { name = "version check: a newer patch", answer = "attention 1.10.10 (0123456789ab)\n", drawn = "" },
+  { name = "version check: a newer minor version", answer = "attention 1.11.0 (0123456789ab)\n", drawn = "" },
+  { name = "version check: a newer major version", answer = "attention 2.0.0 (0123456789ab)\n", drawn = "" },
+  { name = "version check: no version file", answer = nil, drawn = REBUILD, log = "no version that can be read" },
+  { name = "version check: an empty version file", answer = "", drawn = REBUILD, log = "no version that can be read" },
+  { name = "version check: a version file with two numbers", answer = "attention 1.10 (0123456789ab)\n", drawn = REBUILD,
+    log = "no version that can be read" },
+  { name = "version check: a version file with four numbers", answer = "attention 1.10.2.1\n", drawn = REBUILD,
+    log = "no version that can be read" },
+  { name = "version check: a version file that names another program", answer = "other 1.10.2\n", drawn = REBUILD,
+    log = "no version that can be read" },
+  { name = "version check: a version file of raw bytes", answer = "\0\255\27[31m" .. string.rep("\1", 4096), drawn = REBUILD,
+    log = "no version that can be read" },
+  { name = "version check: a directory where the version file goes", directory = true, drawn = REBUILD,
+    log = "no version that can be read" },
+  { name = "version check: a manifest whose own version is not one", version = "next", answer = nil, drawn = "" },
+}, function(case)
+  local root = versioned_plugin_copy(case.version)
+  install_writer(root, case.answer)
+  if case.directory then mkdir_p(root .. "/libexec/attention-rs.version") end
+  os.remove(tab_order_path(7910))
+  local _, drawn_warning, logged
+  local started = with_plugin_command(nil, function() _, drawn_warning, logged = load_copy(root) end)
+  assert(#started == 0, "the version is read, never asked for")
+  assert(drawn_warning() == case.drawn, "expected '" .. case.drawn .. "', got '" .. drawn_warning() .. "'")
+  if case.log then
+    assert(logged:find(case.log, 1, true) and logged:find(root, 1, true)
+        and logged:find("scripts/install-cli.sh", 1, true),
+      "the log says what is old and how to replace it, got " .. logged)
+    assert(not logged:find("[%z\1-\9\11-\31]"), "the log never repeats what the file holds")
+  else
+    assert(logged == "", "nothing to log, got " .. logged)
+  end
+  local published = assert(read_tab_order(7910), "the drawn window should be published")
+  assert(published.tabs[1].text == " 1: " .. MARK.stop .. " pane-7912 ",
+    "the published order leaves the warning out, got " .. published.tabs[1].text)
+end)
+
+test("a missing command is drawn on the focused tab alone, and never published", function()
+  os.remove(tab_order_path(7910))
+  local _, drawn_warning = load_copy(versioned_plugin_copy())
+  assert(drawn_warning() == BUILD, "got '" .. drawn_warning() .. "'")
+  local published = assert(read_tab_order(7910), "the drawn window should be published")
+  assert(published.tabs[1].text == " 1: " .. MARK.stop .. " pane-7912 ", "got " .. published.tabs[1].text)
+  local unfocused = rendered_text(draw_single(7913, 7914, { 7915 }, nil, latest_handler("format-tab-title")))
+  assert(unfocused == " 1: pane-7915 ", "only the focused tab does, got " .. unfocused)
+end)
+
+test("a config reload after a build clears the warning, and the build alone does not", function()
+  local root = versioned_plugin_copy()
+  local _, missing = load_copy(root)
+  install_writer(root, "attention 1.9.0 (0123456789ab)\n")
+  assert(missing() == BUILD, "a loaded config keeps what it found, got '" .. missing() .. "'")
+  local _, old = load_copy(root)
+  assert(old() == REBUILD, "got '" .. old() .. "'")
+  install_writer(root, "attention 1.10.2 (0123456789ab)\n")
+  assert(old() == REBUILD, "a loaded config keeps what it found, got '" .. old() .. "'")
+  local _, current = load_copy(root)
+  assert(current() == "", "got '" .. current() .. "'")
+end)
+
+test("an old command that answers keeps its warning", function()
+  local root = versioned_plugin_copy()
+  install_writer(root, "attention 1.9.0 (0123456789ab)\n")
+  local instance, drawn_warning = load_copy(root)
+  write_activity(7916, "notify")
+  local answered = with_plugin_command(acknowledging_answer, function()
+    poll_win(pane_window(7916, true), nil, instance)
+  end)
+  assert(#answered == 1 and instance._writer_outdated == false,
+    "precondition: the command ran and answered")
+  assert(drawn_warning() == REBUILD, "got '" .. drawn_warning() .. "'")
+end)
+
+test("a command in a clone of its own is compared with the plugin that loads it", function()
+  local root = versioned_plugin_copy()
+  local clone = test_dir .. "/own-clone"
+  install_writer(clone, "attention 1.10.1 (0123456789ab)\n")
+  local _, old, logged = load_copy(root, { integration_root = clone })
+  assert(old() == REBUILD, "got '" .. old() .. "'")
+  assert(logged:find("attention command in " .. clone .. " is 1.10.1", 1, true)
+      and logged:find("Update that clone", 1, true),
+    "building an old clone again changes nothing, so the log says to update it, got " .. logged)
+  install_writer(clone, "attention 1.11.0 (0123456789ab)\n")
+  local _, newer = load_copy(root, { integration_root = clone })
+  assert(newer() == "", "a clone ahead of the plugin is not old, got '" .. newer() .. "'")
+end)
+
+test("a GUI that reads other machines is not told to build a command here", function()
+  local root = versioned_plugin_copy()
+  local options = { remote_domains = { far = { command = { "ssh", "far" }, socket = "/far.sock" } } }
+  local _, missing, logged = load_copy(root, options)
+  assert(missing() == "", "got '" .. missing() .. "'")
+  assert(logged:find("libexec/attention-rs is missing", 1, true), "the log still names it, got " .. logged)
+  install_writer(root, "attention 1.10.1 (0123456789ab)\n")
+  local _, old = load_copy(root, options)
+  assert(old() == REBUILD, "a command built here is one in use, got '" .. old() .. "'")
+end)
+
+test("a setup where no build would help draws no warning", function()
+  local root = versioned_plugin_copy()
+  local _, relative = load_copy(root, { integration_root = "clones/attention" })
+  assert_errors_contain("v2 integration root is unavailable", 1)
+  assert(relative() == "", "a root that is not a path, got '" .. relative() .. "'")
+  with_overrides({
+    { package, "config", "\\\n;\n?\n!\n-\n" },
+    -- cmd.exe's commands mean nothing to this shell.
+    { os, "execute", function() return 0 end },
+  }, function()
+    local _, windows = load_copy(root)
+    assert(windows() == "", "the command does not build on Windows, got '" .. windows() .. "'")
   end)
 end)
 

@@ -28,7 +28,7 @@ checkout="$plugins/httpssCssZssZsgithubsDscomsZspro-visZswezterm-attention"
 sh "$checkout/scripts/install-cli.sh"
 ```
 
-If the plugin cannot find the command, it logs once per config load, naming the path it checked: `.../libexec/attention-rs is missing, so panes get no WEZTERM_ATTENTION_ROOT and agents record nothing ...`. Open the WezTerm debug overlay (`Ctrl+Shift+L`) to read it.
+If the plugin cannot find the command, the focused tab shows `⚠ build attention` (not with `remote_domains` set), and the plugin logs once per config load, naming the path it checked: `.../libexec/attention-rs is missing, so panes get no WEZTERM_ATTENTION_ROOT and agents record nothing ...`. Open the WezTerm debug overlay (`Ctrl+Shift+L`) to read it.
 
 Reload the config afterwards. New panes then get `WEZTERM_ATTENTION_ROOT`, the checkout path. The plugin exports it only once the command is built: a producer that sees it runs that checkout's command, which would fail in every callback before the build. It exports `WEZTERM_ATTENTION_DIR`, the state directory, whether or not the command is built, unless `integration_root` is not an absolute path: then it exports neither variable and logs `v2 integration root is unavailable`. Panes of a `wezterm-mux-server` get both variables from the server's own run of the config, which a GUI reload does not repeat; see [Mux setup](mux-setup.md#the-mux-server-runs-the-config-too).
 
@@ -43,7 +43,7 @@ ln -s "$checkout/bin/attention" ~/.local/bin/attention
 
 The launcher follows the link to find its checkout, so it works from anywhere on PATH.
 
-**After every `wezterm.plugin.update_all()`, run `install-cli.sh` again.** Updating replaces the Lua files with the newest commit on the repository's default branch, and leaves the previously built command in place, so the plugin can run ahead of the writer.
+**After every `wezterm.plugin.update_all()`, run `install-cli.sh` again.** Updating replaces the Lua files with the newest commit on the repository's default branch, and leaves the previously built command in place, so the plugin can run ahead of the writer. When the command is older than the plugin, the focused tab shows `⚠ rebuild attention` until you have built it again and reloaded the config. Commits between two releases carry the last release's version, so an update to one of them shows nothing; build after it all the same.
 
 Then register the [Claude Code](#claude-code-hooks), [Codex](#codex-hooks) and [Antigravity CLI](#antigravity-cli-agy-hooks) hooks. `attention doctor` names the events a settings file still lacks. On macOS that is enough: an agent's first session start claims its pane by itself, so zsh needs no claim step. Bash still claims each agent command it starts, and on Linux a shell claim is the only way to claim; [Mux setup](mux-setup.md) covers both shells. See [Record contract](record-contract.md) for precedence and [Mux pane moves](mux-pane-moves.md) before moving the final pane out of a server tab.
 
