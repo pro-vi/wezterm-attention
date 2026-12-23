@@ -1,0 +1,179 @@
+# The Linux half of the two supported platforms. tests/gate.sh stays the check a
+# release has to pass; this runs the parts of it that need no window, no
+# provider login and no quiet machine. The last step lists what was left out.
+name: Linux tests
+
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Every check has `if: !cancelled()`, so one run reports all the failures and
+    # the job still ends red.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends lsof luajit ripgrep zsh
+          npm install --global bun@1.3.11
+
+      # The latest stable release. WezTerm replaces its nightly files in place, so
+      # a hash cannot pin one.
+      - name: Install WezTerm
+        if: ${{ !cancelled() }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wezterm.deb" \
+            https://github.com/wezterm/wezterm/releases/download/20240203-110809-5046fc22/wezterm-20240203-110809-5046fc22.Ubuntu22.04.deb
+          echo "86358dab5794a4fb63f7c91dd68d4fdc3da58faad648a58fc77d2bd51c7b0686  $RUNNER_TEMP/wezterm.deb" | sha256sum --check
+          sudo apt-get install --yes --no-install-recommends "$RUNNER_TEMP/wezterm.deb"
+          wezterm --version
+
+      # The oldest Rust the crate says it supports, so that claim is tested too.
+      - name: Install Rust
+        if: ${{ !cancelled() }}
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --no-self-update --profile minimal \
+            --component clippy,rustfmt --target aarch64-unknown-linux-gnu
+          rustup default "$version"
+
+      - name: Script syntax and shipped-file checks
+        if: ${{ !cancelled() }}
+        run: |
+          for script in bin/attention scripts/*.sh tests/*.sh tests/shell/*.sh; do
+            sh -n "$script"
+          done
+          bash -n shell/wezterm-attention.bash
+          zsh -n shell/wezterm-attention.zsh
+          # rg exits 1 when it finds nothing, and 2 when it could not look.
+          found=0
+          rg -n python3 bin src shell pi plugin examples scripts || found=$?
+          [ "$found" -eq 1 ]
+
+      - name: cargo fmt
+        if: ${{ !cancelled() }}
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --all-targets -- -D warnings
+
+      # c_char is unsigned on arm64 Linux, so the crate can build here and not there.
+      - name: cargo check for arm64
+        if: ${{ !cancelled() }}
+        run: cargo check --target aarch64-unknown-linux-gnu
+
+      # Before the Rust tests, which run the Pi package it installs.
+      - name: bun install
+        if: ${{ !cancelled() }}
+        run: bun install --frozen-lockfile
+
+      - name: Rust tests
+        if: ${{ !cancelled() }}
+        run: cargo test --no-fail-fast -- --test-threads=1
+
+      - name: Measurement script unit tests
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m py_compile tests/python/*.py
+          python3 -m unittest tests/python/measure_spec.py
+
+      # A fresh clone has no built writer, and the plugin has to load there too.
+      - name: Lua suite without a built writer
+        if: ${{ !cancelled() }}
+        run: |
+          [ ! -e libexec/attention-rs ]
+          luajit tests/lua/auto_clear_spec.lua
+
+      - name: Lua suite with a built writer
+        if: ${{ !cancelled() }}
+        run: |
+          sh scripts/install-cli.sh
+          luajit tests/lua/auto_clear_spec.lua
+
+      - name: Pi extension tests
+        if: ${{ !cancelled() }}
+        run: bun test tests/typescript/pi_extension.test.ts
+
+      - name: Pi extension typecheck
+        if: ${{ !cancelled() }}
+        run: bun run typecheck
+
+      - name: Pi extension in Node
+        if: ${{ !cancelled() }}
+        run: node tests/javascript/pi_node_runtime.mjs
+
+      - name: Lifecycle fixture coverage
+        if: ${{ !cancelled() }}
+        run: node tests/fixtures/lifecycle/check-coverage.mjs
+
+      - name: Plugin smoke test in WezTerm
+        if: ${{ !cancelled() }}
+        run: sh tests/shell/run_wezterm_smoke.sh
+
+      - name: Example config in WezTerm
+        if: ${{ !cancelled() }}
+        run: sh tests/shell/examples_spec.sh
+
+      # The same pinned bash-preexec as tests/gate.sh.
+      - name: Bash integration
+        if: ${{ !cancelled() }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bash-preexec.sh" \
+            https://raw.githubusercontent.com/rcaloras/bash-preexec/d866eeefdb8dfce075cbd4e37dc73c4deb4b0bd2/bash-preexec.sh
+          echo "33de4e70ee84981d46e7d8a0e3105f1dd9affc9c4178594446cd96e7ef3b2752  $RUNNER_TEMP/bash-preexec.sh" | sha256sum --check
+          sh tests/shell/bash_integration_spec.sh /bin/bash "$RUNNER_TEMP/bash-preexec.sh"
+
+      - name: Zsh integration
+        if: ${{ !cancelled() }}
+        run: sh tests/shell/zsh_integration_spec.sh
+
+      - name: Launcher and installer scripts
+        if: ${{ !cancelled() }}
+        run: sh tests/shell/scripts_spec.sh
+
+      # package.json's peer range starts at 0.80.5; bun.lock installs a newer one.
+      - name: Oldest supported Pi
+        if: ${{ !cancelled() }}
+        run: |
+          pi="$RUNNER_TEMP/pi/node_modules/@earendil-works/pi-coding-agent"
+          npm install --prefix "$RUNNER_TEMP/pi" --ignore-scripts --no-audit --no-fund \
+            --package-lock=false --save=false @earendil-works/pi-coding-agent@0.80.5 \
+            @earendil-works/pi-agent-core@0.80.5 @earendil-works/pi-ai@0.80.5 @earendil-works/pi-tui@0.80.5
+          ATTENTION_PI_RUNTIME_ROOT="$pi" cargo test --test lifecycle_spec \
+            actual_pi_runner_dispatches_through_the_real_writer -- --exact
+          mkdir -p "$RUNNER_TEMP/typecheck/node_modules/@earendil-works"
+          ln -s "$pi" "$RUNNER_TEMP/typecheck/node_modules/@earendil-works/pi-coding-agent"
+          cp pi/index.ts "$RUNNER_TEMP/typecheck/index.ts"
+          node_modules/.bin/tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler \
+            --skipLibCheck --types bun --typeRoots node_modules/@types "$RUNNER_TEMP/typecheck/index.ts"
+
+      - name: Not run here
+        if: ${{ always() }}
+        run: |
+          tee -a "$GITHUB_STEP_SUMMARY" <<'SKIPPED'
+          A green job does not cover these parts of the suite:
+
+          - SKIPPED the hook latency comparison (tests/python/measure.py): it compares two builds' timings, which a shared runner makes meaningless.
+          - SKIPPED `disposable_gui_publishes_its_own_source`: it opens a WezTerm window.
+          - SKIPPED `native_codex_async_tool_hooks_reach_the_snapshot` and `native_codex_queued_input_is_not_blocked_by_a_pending_question`: they need a Codex source checkout (ATTENTION_CODEX_SOURCE). The first still counts as passed in the Rust totals.
+          - SKIPPED tests/python/claude_contact_check.py and tests/python/claude_esc_probe.py: they run Claude Code, which needs a login and spends API calls.
+          - SKIPPED every test marked `cfg(target_os = "macos")`: it is not compiled on Linux, so the Rust totals leave it out.
+          - SKIPPED `git diff --check`: it reads uncommitted changes, and a fresh checkout has none.
+          SKIPPED
