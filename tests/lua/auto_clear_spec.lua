@@ -2540,11 +2540,14 @@ local function write_remote_pane(pane_id, activity_type)
   return write_pane_at(remote_state, remote_incarnation, pane_id, activity_type)
 end
 
+-- Each file's name, size and modification time. GNU stat reads -c and BSD stat
+-- -f; given -f, GNU stat describes the filesystem, which no write here changes.
 local function listing(dir)
-  local pipe = assert(io.popen(
-    "find " .. shell_quote(dir) .. " -type f -exec stat -f '%N %z %m' {} + 2>/dev/null | sort"))
+  local pipe = assert(io.popen("find " .. shell_quote(dir) .. " -type f -exec sh -c '"
+    .. [[stat -c "%n %s %Y" "$@" 2>/dev/null || stat -f "%N %z %m" "$@"]] .. "' sh {} + | sort"))
   local text = pipe:read("*a")
   pipe:close()
+  assert(text ~= "", "no file was listed under " .. dir)
   return text
 end
 
