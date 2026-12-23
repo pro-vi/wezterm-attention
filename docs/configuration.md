@@ -164,7 +164,7 @@ end)
 
 Call `attention.poll` on every event. For each window it reads every pane's records at most once per `status_update_interval`; in between, a call reads only the pane you are in and a pane whose activity just expired. When your last call came too early to read every pane, the plugin does that read when the interval is up.
 
-To have a window's views current now, as before taking a snapshot of them, pass `fresh = true`: the call then reads every pane, however recently they were read. Without it a view can be one interval old. A call for a window that no GUI window shows, such as one in another workspace, always reads every pane, because WezTerm sends no events for it.
+To have a window's views current now, as before taking a snapshot of them, pass `fresh = true`: the call then reads every pane, however recently they were read. Without it a view can be one interval old. Keep it for a snapshot: when handlers pass it on every event, a read can be overtaken by the next before it ends, and the plugin then does not notice that a pane closed. A call for a window that no GUI window shows, such as one in another workspace, always reads every pane, because WezTerm sends no events for it.
 
 ## Public API
 

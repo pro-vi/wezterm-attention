@@ -416,8 +416,8 @@ exec "$attention" "$@"
   --- Start a fetch for each domain a poll showed, when one is due, through
   --- `call_after`, so the ssh runs in a callback of its own and no poll or
   --- tab bar draw waits on it. It asks for the panes in `reads`, the
-  --- identities the window's latest full read found: that read can be longer
-  --- ago than a pane stays wanted.
+  --- identities the latest full reads found: those can be longer ago than a
+  --- pane stays wanted.
   local function request(domains, call_after, reads)
     if type(call_after) ~= "function" or type(wezterm.run_child_process) ~= "function" then
       report_error_once("remote-fetch-unavailable", "cannot read the records of a domain on another "

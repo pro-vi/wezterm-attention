@@ -7156,7 +7156,7 @@ do
       gui.send(window)
       gui.advance(18)
       assert(#told == 1, "precondition: the first message is being taken in, got " .. #told)
-      gui.advance(500)
+      gui.advance(1500)
       assert(#told == 4 and told[4] == "20386 review", "got " .. table.concat(told, ", "))
     end)
   end)
@@ -7177,6 +7177,75 @@ do
         assert(gui.type(20442) == "review", "got " .. tostring(gui.type(20442)))
         gui.advance(2000)
       end)
+  end)
+
+  test("a poll ends while changes come faster than a callback that waits takes them", function()
+    local told, wait = {}, nil
+    with_waits({ auto_poll = true, on_view_change = function(m)
+      told[m.scope.address.pane_id] = m.view.type
+      wait("callback")
+    end }, { callback = 500 }, function(gui)
+      wait = gui.wait
+      local window = gui.show({ tabs = thinking_tabs(20451, 6), focused = false })
+      gui.advance(5000)
+      for pane_id = 20451, 20456 do write_activity(pane_id, "stop") end
+      gui.send(window, { fresh = true })
+      local event = gui.tasks[#gui.tasks].thread
+      for second = 1, 20 do
+        for pane_id = 20451, 20456 do write_activity(pane_id, second % 2 == 0 and "thinking" or "notify") end
+        gui.advance(1000)
+      end
+      assert(coroutine.status(event) == "dead", "WezTerm sends the window no other event until this one ends")
+      for pane_id = 20451, 20456 do write_activity(pane_id, "stop") end
+      gui.advance(10000)
+      for pane_id = 20451, 20456 do
+        assert(told[tostring(pane_id)] == "stop", "and the last change is told, got " .. tostring(told[tostring(pane_id)]))
+      end
+    end)
+  end)
+
+  test("a callback that never returns does not stop the reads or pile up messages", function()
+    local calls, wait = 0, nil
+    with_waits({ auto_poll = true, on_view_change = function() calls = calls + 1; wait("callback") end },
+      { callback = 1e9 }, function(gui)
+        wait = gui.wait
+        gui.show({ tabs = thinking_tabs(20461, 2), focused = false })
+        gui.advance(100000)
+        write_activity(20462, "review")
+        gui.advance(62000)
+        assert(calls == 1 and gui.type(20462) == "review", "got " .. calls .. ", " .. tostring(gui.type(20462)))
+      end)
+  end)
+
+  test("a folder that never answers costs its window one minute of reads", function()
+    local hung = false
+    with_waits(by_plugin, { dir = function(pane_id)
+      if pane_id ~= 20472 or hung then return 1 end
+      hung = true
+      return 1e9
+    end }, function(gui)
+      gui.show({ tabs = thinking_tabs(20471, 3), focused = false })
+      gui.advance(1000)
+      write_activity(20473, "notify")
+      gui.advance(50000)
+      assert(hung and gui.type(20473) == nil, "precondition: the read is still under way")
+      gui.advance(75000)
+      assert(gui.type(20473) == "notify", "got " .. tostring(gui.type(20473)))
+    end)
+  end)
+
+  test("two panes that say they are the same one are redrawn when it changes", function()
+    with_gui(by_events, function(gui)
+      write_activity(20481, "thinking")
+      local wire = seeded_wire(20481)
+      local window = gui.show({ tabs = { { 20480 }, { { id = 20482, domain = "unix", attention = wire } },
+        { { id = 20483, domain = "unix", attention = wire } } }, focused = true, active_pane_id = 20480 })
+      gui.event(window, { fresh = true, active_pane = mux_pane(20480) })
+      local before = #window.actions
+      write_activity(20481, "notify")
+      gui.event(window, { fresh = true, active_pane = mux_pane(20480) })
+      assert(gui.type(20481) == "notify" and #window.actions == before + 1, "got " .. #window.actions - before)
+    end)
   end)
 
   test("a window is read on time however long the others take", function()
@@ -7246,6 +7315,31 @@ do
         for _, pane in ipairs({ work_pane(20423, wire), work_pane(20424, late) }) do
           local view = pane_view(pane, instance)
           assert(view and view.type == "notify", "got " .. tostring(view and view.type))
+        end
+      end)
+    end)
+  end)
+
+  test("tabs of another machine stay current in each window that shows it", function()
+    local first = write_remote_pane(20425, "thinking")
+    local second = write_remote_pane(20426, "thinking")
+    with_remote_plugin(function(instance, harness)
+      harness.config.status_update_interval = 20000
+      local windows = {
+        window_double({ tabs = { { work_pane(20427, first) } }, focused = false }),
+        window_double({ tabs = { { work_pane(20428, second) } }, focused = false }),
+      }
+      with_override(wezterm, "time", { now = function()
+        return { format_utc = function() return string.format("%d%09d", harness.clock, 0) end }
+      end }, function()
+        for _ = 1, 63 do
+          for _, window in ipairs(windows) do instance.poll(window, { call_after = harness.call_after }) end
+          harness.fetch()
+          harness.advance(1)
+        end
+        for _, pane in ipairs({ work_pane(20427, first), work_pane(20428, second) }) do
+          local view = pane_view(pane, instance)
+          assert(view and view.type == "thinking", "got " .. tostring(view and view.type))
         end
       end)
     end)

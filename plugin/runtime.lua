@@ -86,6 +86,20 @@ return function()
     --- came too early to read everything.
     local readings = {}
 
+    --- How long a full read may be under way before the window is read anew.
+    --- One that waits for a folder that never answers would otherwise be its last.
+    local walk_abandon_ms = 60000
+
+    --- The panes on other machines that any window's latest full read found: one
+    --- fetch serves every window that shows its domain.
+    local function remote_reads()
+      local reads = {}
+      for _, reading in pairs(readings) do
+        for _, read in pairs(reading.remote_reads) do reads[#reads + 1] = read end
+      end
+      return reads
+    end
+
     --- Reads of one pane are numbered as they start, and a view is cached
     --- unless a read that started later has ended first.
     local reads_started, cached_read = 0, {}
@@ -1357,9 +1371,6 @@ return function()
       return true
     end
 
-    --- Messages on their way to on_view_change, oldest first.
-    local undelivered = {}
-
     --- `unsettled` says a tab in this window could not be read. A scope nobody
     --- could look at has not been lost, and reporting it so would have a consumer
     --- discard state it still needs -- a dismissal, a policy -- and rebuild it as
@@ -1371,9 +1382,15 @@ return function()
     --- pane moved between windows is therefore scope_lost in one and initial in
     --- the other, in whichever order the two windows happen to poll; nothing
     --- orders messages across windows.
+    ---
+    --- A callback that waits lets other polls run. They deliver nothing and leave
+    --- the baselines alone, so the next poll after it tells what differs by then.
+    --- Queueing their messages for this one would keep it, and the update-status
+    --- event it may answer, from ending while changes come faster than the
+    --- callback takes them.
     local function deliver_window_views(window, entries, opts, unsettled, looked_at)
       local callback = M._on_view_change
-      if not callback then return end
+      if not callback or delivering_views then return end
       local window_key = redraw_window_key(window)
       local previous = callback_views_by_window[window_key] or {}
       local next_views, messages, losses = {}, {}, {}
@@ -1430,16 +1447,12 @@ return function()
           end
         end
       end
-      for _, batch in ipairs({ losses, messages }) do
-        for _, message in ipairs(batch) do undelivered[#undelivered + 1] = message end
-      end
-      -- A callback that waits lets another poll come this far. Its messages are
-      -- newer, and follow the ones already waiting.
-      if delivering_views then return end
       delivering_views = this_coroutine()
-      while undelivered[1] do
-        local ok, failure = pcall(callback, table.remove(undelivered, 1))
-        if not ok then report_view_change_failure(failure) end
+      for _, batch in ipairs({ losses, messages }) do
+        for _, message in ipairs(batch) do
+          local ok, failure = pcall(callback, message)
+          if not ok then report_view_change_failure(failure) end
+        end
       end
       delivering_views = false
     end
@@ -1484,8 +1497,10 @@ return function()
         return latest ~= nil and latest ~= reading
       end
 
-      --- Say something about `key`, whose cached view is about to change.
+      --- Say something about `key`, whose cached view is about to change. Two
+      --- panes can share a key, and then the first of them says it.
       function look.settle(key)
+        if look.settled[key] then return end
         look.settled[key], look.before[key] = true, attention_cache[key]
       end
 
@@ -1770,7 +1785,7 @@ return function()
       if readings[window_key] == reading and not reading.walking then
         if next(look.settled) then schedule_ttl_wakeup(window, look) end
         if next(reading.fetched_domains) then
-          remote.request(reading.fetched_domains, publish_call_after(opts), reading.remote_reads)
+          remote.request(reading.fetched_domains, publish_call_after(opts), remote_reads())
         end
       end
       finish_look(window, look, look.settled, focused and moved, focused, active_pane)
@@ -1812,7 +1827,7 @@ return function()
 
       local last = readings[window_key]
       if last and last.dir == dir and not (opts and opts.fresh == true)
-          and (last.walking or ms_until_due(last) > 0) then
+          and (last.walking and clock_ms() - last.at < walk_abandon_ms or ms_until_due(last) > 0) then
         local shown = gui_window_keys(opts)
         if not shown or shown[window_key] then
           last.owed = later_options(opts)
@@ -1880,7 +1895,7 @@ return function()
       if not walked then error(failure, 0) end
 
       if next(reading.fetched_domains) then
-        remote.request(reading.fetched_domains, publish_call_after(opts), reading.remote_reads)
+        remote.request(reading.fetched_domains, publish_call_after(opts), remote_reads())
       end
       local title_changed = false
       if title_enabled then
