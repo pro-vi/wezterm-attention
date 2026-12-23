@@ -5,9 +5,8 @@
 //! part of what is under test. Those programs used to be named by absolute
 //! path -- `/opt/homebrew/bin/node` -- which is this machine's address for the
 //! program rather than a way to find it, so the suite failed on any host that
-//! installs them elsewhere. That matters more than usual here: the repository
-//! has no CI, so a gate that only runs in one home directory is a gate nobody
-//! else can run at all.
+//! installs them elsewhere, as the Linux runner of
+//! `.github/workflows/linux-tests.yml` does.
 
 use std::path::{Path, PathBuf};
 

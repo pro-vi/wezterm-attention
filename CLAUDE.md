@@ -6,8 +6,10 @@
 
 Cut a release only when the maintainer asks for one. When you push a change
 without a release, say in your readout that it is not released yet, so the
-maintainer can ask for one. This repository has no CI, so `tests/gate.sh` is
-the only check, and nothing runs it for you.
+maintainer can ask for one. A Linux job (`.github/workflows/linux-tests.yml`)
+runs most of the tests on each push to `main` and each pull request, and lists
+what it leaves out. `tests/gate.sh` stays the check a release has to pass, and
+nothing runs it for you.
 
 Before picking the version, look for work that already names it:
 `git worktree list`, `gh pr list`, and each open branch's `CHANGELOG.md` and
