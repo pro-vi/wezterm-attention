@@ -307,7 +307,8 @@ end
 --- when it does not. scripts/install-cli.sh leaves what the command answers to
 --- --version in a file beside it, so no process is started to ask. A command
 --- without a readable one counts as older: it was installed before the script
---- wrote the file, or by an install that did not finish.
+--- wrote the file, or by an install that did not finish. The second value says
+--- there is no file.
 local function writer_older_because(writer_path)
   local own_version = protocol_api.protocol and protocol_api.protocol.writer_version
   local own = version_numbers(own_version)
@@ -319,7 +320,7 @@ local function writer_older_because(writer_path)
   local installed = version_numbers(version)
   if not installed then
     return "has no version that can be read in " .. writer_path .. ".version, so it counts as older than "
-      .. "this plugin, " .. own_version
+      .. "this plugin, " .. own_version, file == nil
   end
   for index = 1, 3 do
     if installed[index] > own[index] then return nil end
@@ -521,9 +522,12 @@ function M.apply_to_config(config, opts)
       writer:close()
       M._active_writer_installed = true
       config.set_environment_variables.WEZTERM_ATTENTION_ROOT = integration_root
-      local older_because = writer_older_because(writer_path)
+      local older_because, unversioned = writer_older_because(writer_path)
       if older_because then
-        M._writer_at_load = "old"
+        -- A clone of the user's own can be at a release whose installer writes
+        -- no version file. Building it again would not clear the tab, so there
+        -- only the log says it.
+        if integration_root == plugin_root or not unversioned then M._writer_at_load = "old" end
         report_warning_once("integration-writer", "the attention command in " .. integration_root .. " "
           .. older_because .. ". " .. (integration_root == plugin_root and "Run" or "Update that clone, run")
           .. " scripts/install-cli.sh there and reload the config.")
@@ -538,7 +542,7 @@ function M.apply_to_config(config, opts)
       -- copy, which leaves every agent writing nothing with nothing to say why.
       report_warning_once("integration-writer", writer_path .. " is missing, so panes get no "
         .. "WEZTERM_ATTENTION_ROOT and agents record nothing. Run scripts/install-cli.sh in "
-        .. integration_root .. ", or set integration_root to the clone where it was run.")
+        .. integration_root .. ", or set integration_root to the clone where it was run, then reload the config.")
     end
   else
     M._active_integration_root = nil

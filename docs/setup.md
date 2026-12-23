@@ -66,7 +66,7 @@ git clone --branch v1.0.0 https://github.com/pro-vi/wezterm-attention /absolute/
 sh /absolute/path/to/wezterm-attention/scripts/install-cli.sh
 ```
 
-To move to a later release, run `git fetch --tags` and `git checkout` with the new tag in the clone, then rerun `install-cli.sh`. If you keep `wezterm.plugin.require` and build the command in your own clone, pass `integration_root = "/absolute/path/to/wezterm-attention"` to `apply_to_config`; the Lua then updates through `update_all` and the command through your clone, separately.
+To move to a later release, run `git fetch --tags` and `git checkout` with the new tag in the clone, then rerun `install-cli.sh`. If you go back to 1.22.0 or earlier, also delete `libexec/attention-rs.version`: that installer does not write the file, so the old one would keep naming the newer command. If you keep `wezterm.plugin.require` and build the command in your own clone, pass `integration_root = "/absolute/path/to/wezterm-attention"` to `apply_to_config`; the Lua then updates through `update_all` and the command through your clone, separately.
 
 ## Claude Code hooks
 

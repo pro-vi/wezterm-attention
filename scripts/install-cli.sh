@@ -8,7 +8,9 @@ temporary="$root/libexec/.attention-rs.$$"
 cleanup() {
   rm -f -- "$temporary" "$temporary.version"
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+# A signal ends the install. A trap that only cleaned up would let it go on.
+trap 'exit 1' HUP INT TERM
 
 mkdir -p -- "$root/libexec"
 cd "$root"

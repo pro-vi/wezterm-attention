@@ -6264,6 +6264,12 @@ test("a command in a clone of its own is compared with the plugin that loads it"
   install_writer(clone, "attention 1.11.0 (0123456789ab)\n")
   local _, newer = load_copy(root, { integration_root = clone })
   assert(newer() == "", "a clone ahead of the plugin is not old, got '" .. newer() .. "'")
+  install_writer(clone, nil)
+  local _, unversioned, unversioned_log = load_copy(root, { integration_root = clone })
+  assert(unversioned() == "",
+    "a clone at a release that writes no version file cannot clear it, got '" .. unversioned() .. "'")
+  assert(unversioned_log:find("has no version that can be read", 1, true),
+    "the log still says it, got " .. unversioned_log)
 end)
 
 test("a GUI that reads other machines is not told to build a command here", function()

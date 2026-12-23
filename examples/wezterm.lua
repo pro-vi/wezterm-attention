@@ -29,8 +29,8 @@ attention.apply_to_config(config, {
 })
 
 -- The plugin polls from its own update-status handler, and WezTerm calls this
--- one after it. A handler registered before apply_to_config must not return
--- false, which would stop the plugin's.
+-- one after it. One registered before apply_to_config that returns false or
+-- raises an error would keep the event from the plugin's.
 wezterm.on("update-status", function(window, _pane)
   -- Your status bar goes here.
   window:set_right_status(wezterm.strftime("%H:%M "))

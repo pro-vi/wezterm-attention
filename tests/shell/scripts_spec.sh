@@ -131,7 +131,13 @@ echo move >> "$versioned/moves"
 if [ "\$(grep -c move "$versioned/moves")" -eq "\${STOP_AT:-0}" ]; then kill -KILL "\$PPID"; exit; fi
 exec /bin/mv "\$@"
 EOF
-chmod 755 "$versioned/bin/cargo" "$versioned/bin/mv"
+# Notes the installer's process, for a built command that signals it.
+cat > "$versioned/bin/chmod" <<EOF
+#!/bin/sh
+echo "\$PPID" > "$versioned/installer"
+exec /bin/chmod "\$@"
+EOF
+chmod 755 "$versioned/bin/cargo" "$versioned/bin/mv" "$versioned/bin/chmod"
 # Installs a command whose script is the first argument over one that is
 # attention 1.0.0, then leaves what both files say in `command_says` and
 # `file_says`. The other arguments are extra environment assignments.
@@ -161,6 +167,13 @@ if [ "$status" -eq 1 ] && [ "$command_says" = "$old" ] && [ "$file_says" = "$old
   pass "a built command that cannot say its version replaces nothing"
 else
   fail "a built command that cannot say its version replaces nothing (status $status, command $command_says, file $file_says)"
+fi
+install_over "kill -TERM \"\$(cat '$versioned/installer')\"; echo '$new'"
+if [ "$status" -eq 1 ] && [ "$command_says" = "$old" ] && [ "$file_says" = "$old" ] \
+  && [ "$(ls -A "$libexec" | wc -l)" -eq 2 ]; then
+  pass "a signal to the installer alone ends it and keeps the old version file"
+else
+  fail "a signal to the installer alone ends it and keeps the old version file (status $status, command $command_says, file $file_says)"
 fi
 install_over "echo '$new'" STOP_AT=1 2>/dev/null
 before="$status, $command_says, $file_says"
