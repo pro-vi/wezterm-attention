@@ -1708,8 +1708,10 @@ mod tests {
 
     /// A `CortexStep` payload holding field 1, then `requested_interaction`
     /// (field 56) wrapping a `permission` member (field 21), then field 140.
+    #[cfg(target_os = "macos")]
     const WAITING_PAYLOAD: &str = "0801C20305AA01020801E00800";
     /// The same step once its prompt was approved: field 56 is gone.
+    #[cfg(target_os = "macos")]
     const ANSWERED_PAYLOAD: &str = "0801E00800";
 
     #[cfg(target_os = "macos")]
