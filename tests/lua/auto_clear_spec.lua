@@ -7204,7 +7204,7 @@ do
     end)
   end)
 
-  test("a callback that never returns does not stop the reads or pile up messages", function()
+  test("a callback that never returns does not stop the reads", function()
     local calls, wait = 0, nil
     with_waits({ auto_poll = true, on_view_change = function() calls = calls + 1; wait("callback") end },
       { callback = 1e9 }, function(gui)
@@ -7215,6 +7215,78 @@ do
         gui.advance(62000)
         assert(calls == 1 and gui.type(20462) == "review", "got " .. calls .. ", " .. tostring(gui.type(20462)))
       end)
+  end)
+
+  test("what a poll read while a callback waited is told without another event", function()
+    local told, wait = {}, nil
+    with_waits({ auto_poll = false, on_view_change = function(m)
+      told[m.scope.address.pane_id] = m.view.type
+      wait("callback")
+    end }, { callback = 400 }, function(gui)
+      wait = gui.wait
+      local first = gui.show({ tabs = thinking_tabs(20491, 1), focused = false })
+      local second = gui.show({ tabs = thinking_tabs(20492, 1), focused = false })
+      gui.send(first)
+      gui.advance(5000)
+      gui.send(second)
+      gui.advance(5000)
+      write_activity(20491, "stop")
+      gui.send(first)
+      gui.advance(100)
+      write_activity(20492, "stop")
+      gui.send(second)
+      gui.advance(100)
+      assert(gui.type(20492) == "stop" and told["20492"] == "thinking", "precondition: read, and not told")
+      gui.advance(5000)
+      assert(told["20492"] == "stop", "got " .. tostring(told["20492"]))
+    end)
+  end)
+
+  test("a full read that takes minutes ends and says what is gone", function()
+    local messages = {}
+    with_waits({ auto_poll = true, on_view_change = recorder(messages) }, { dir = 6500 }, function(gui)
+      local window = gui.show({ tabs = thinking_tabs(20501, 10), focused = false })
+      gui.advance(200000)
+      assert(#messages == 10, "each pane is told, got " .. #messages)
+      window.close_tab(10)
+      gui.advance(600000)
+      assert(messages[11] == "scope_lost 20510" and #messages == 11, "got " .. table.concat(messages, ", ", 11))
+    end)
+  end)
+
+  test("a pane that gives another pane's identity back does not lose it for the other", function()
+    local messages = {}
+    with_gui({ auto_poll = false, on_view_change = recorder(messages) }, function(gui)
+      write_activity(20511, "thinking")
+      write_activity(20512, "thinking")
+      local says = seeded_wire(20512)
+      local copier = mux_pane(20514, { domain = "unix" })
+      copier.get_user_vars = function() return { WEZTERM_ATTENTION = encode_json(says) } end
+      local window = gui.show({ tabs = { { 20511 } }, focused = true })
+      local owner = window.mux_window().tabs()[1]
+      window.mux_window().tabs = function()
+        return { owner, { tab_id = function() return 2 end, panes = function() return { copier } end } }
+      end
+      window.active_pane = function() return copier end
+      local function read() gui.pass(1000); gui.event(window) end
+      read()
+      says = seeded_wire(20511)
+      read()
+      local told = #messages
+      says = seeded_wire(20512)
+      gui.pass(100)
+      gui.event(window)
+      assert(gui.type(20511) == "thinking", "the other pane keeps its mark")
+      read()
+      for index = told + 1, #messages do
+        assert(messages[index] ~= "scope_lost 20511", "it is still open")
+      end
+      window.mux_window().tabs = function()
+        return { { tab_id = function() return 2 end, panes = function() return { copier } end } }
+      end
+      read()
+      assert(gui.type(20511) == nil and messages[#messages] == "scope_lost 20511", "and is forgotten once it closes")
+    end)
   end)
 
   test("a folder that never answers costs its window one minute of reads", function()
@@ -7342,6 +7414,25 @@ do
           assert(view and view.type == "thinking", "got " .. tostring(view and view.type))
         end
       end)
+    end)
+  end)
+
+  test("a fetch asks for the launch its own window found, not another window's older one", function()
+    local before = write_remote_pane(20433, "thinking")
+    local now = copy_json(before)
+    now.launch_id = "00000000-0000-4000-8000-000000000998"
+    with_remote_plugin(function(instance, harness)
+      harness.config.status_update_interval = 60000
+      -- The windows' readings are gone through in no fixed order.
+      for round = 1, 12 do
+        for _, pane in ipairs({ work_pane(20434, before), work_pane(20435, now) }) do
+          instance.poll(window_double({ tabs = { { pane } }, focused = false }), { call_after = harness.call_after })
+          harness.fetch()
+          harness.advance(3)
+        end
+        local command = table.concat(harness.commands[#harness.commands], " ")
+        assert(command:find(now.launch_id, 1, true), "round " .. round .. " asked for the launch that ended")
+      end
     end)
   end)
 

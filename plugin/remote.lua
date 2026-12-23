@@ -432,7 +432,7 @@ exec "$attention" "$@"
         state.token = state.token + 1
         state.started_ms, state.running_since = at, at
         local token = state.token
-        for _, read in pairs(reads) do
+        for _, read in ipairs(reads) do
           if read.remote_domain == domain then want(domain, read) end
         end
         call_after(0, function() fetch(domain, token) end)

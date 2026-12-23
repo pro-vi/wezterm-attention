@@ -81,22 +81,29 @@ return function()
     --- What the latest full read of each window left, or has found so far, by
     --- window id: when it began, the state directory, and by cache key the
     --- identity of each claimed pane; by GUI pane id those of panes on other
-    --- machines, and the domains they are fetched through. `walking` is true
-    --- while it goes through the panes. `owed` holds the options of a poll that
-    --- came too early to read everything.
+    --- machines, and the domains they are fetched through. `walking` is when it
+    --- came to the pane it is reading, until it has gone through them all. `owed`
+    --- holds the options of a poll that came too early to read everything, or
+    --- could not tell on_view_change what it read.
     local readings = {}
 
-    --- How long a full read may be under way before the window is read anew.
-    --- One that waits for a folder that never answers would otherwise be its last.
+    --- How long a full read may take over one pane before the window is read
+    --- anew. One that waits for a folder that never answers would otherwise be
+    --- its last.
     local walk_abandon_ms = 60000
 
     --- The panes on other machines that any window's latest full read found: one
-    --- fetch serves every window that shows its domain.
-    local function remote_reads()
+    --- fetch serves every window that shows its domain. Those of `own` come last,
+    --- because the last to name a pane says which launch is fetched, and another
+    --- window's reading can be older.
+    local function remote_reads(own)
       local reads = {}
       for _, reading in pairs(readings) do
-        for _, read in pairs(reading.remote_reads) do reads[#reads + 1] = read end
+        if reading ~= own then
+          for _, read in pairs(reading.remote_reads) do reads[#reads + 1] = read end
+        end
       end
+      for _, read in pairs(own.remote_reads) do reads[#reads + 1] = read end
       return reads
     end
 
@@ -120,13 +127,23 @@ return function()
       if not observed_in_other_window(key, window_key) then cache_view(key, nil, start_read()) end
     end
 
+    --- Did another pane answer to `key` as well when it was last read? Then the
+    --- key is not gone with this one, and the next full read decides.
+    local function shared_key(key, local_id)
+      for other, other_key in pairs(marker_id_by_local) do
+        if other ~= local_id and other_key == key then return true end
+      end
+      return false
+    end
+
     local function observe_pane(window, pane, read)
       if read.kind ~= "claimed" and not (read.kind == "unclaimed" and read.address) then return end
       local window_key = tostring(window:window_id())
       local local_id = tostring(pane_method(pane, "pane_id"))
       local observations = seen_marker_ids_by_window[window_key] or {}
       for key, previous in pairs(observations) do
-        if key ~= read.cache_key and type(previous) == "table" and previous.local_id == local_id then
+        if key ~= read.cache_key and type(previous) == "table" and previous.local_id == local_id
+            and not shared_key(key, local_id) then
           observations[key] = nil
           retire_view(key, window_key)
         end
@@ -1384,14 +1401,20 @@ return function()
     --- orders messages across windows.
     ---
     --- A callback that waits lets other polls run. They deliver nothing and leave
-    --- the baselines alone, so the next poll after it tells what differs by then.
+    --- the baselines alone, so the next poll after it tells what differs by then;
+    --- the window is owed one, in case no event comes.
     --- Queueing their messages for this one would keep it, and the update-status
     --- event it may answer, from ending while changes come faster than the
     --- callback takes them.
     local function deliver_window_views(window, entries, opts, unsettled, looked_at)
       local callback = M._on_view_change
-      if not callback or delivering_views then return end
+      if not callback then return end
       local window_key = redraw_window_key(window)
+      if delivering_views then
+        local reading = readings[window_key]
+        if reading then reading.owed = reading.owed or later_options(opts) end
+        return
+      end
       local previous = callback_views_by_window[window_key] or {}
       local next_views, messages, losses = {}, {}, {}
       local function lost(state, id)
@@ -1572,7 +1595,7 @@ return function()
       local read_opts = {
         dir = look.dir,
         glob = look.opts and look.opts.glob,
-        previous_view = look.before[key],
+        previous_view = attention_cache[key],
         resample_utc = look.resample_utc,
         now_ms = look.now,
         poll_cache = look.poll_cache,
@@ -1587,7 +1610,7 @@ return function()
           read_opts.dir = remote.mount_root(read.remote_domain)
           view = read_attention_view(read, now_unix_ns, read_opts)
         elseif coverage == "pending" then
-          view, carried = look.before[key], true
+          view, carried = attention_cache[key], true
         end
       else
         view = read_attention_view(read, now_unix_ns, read_opts)
@@ -1677,7 +1700,7 @@ return function()
         reading.reads[key] = nil
         local view
         if read.address and not on_remote then
-          view = read_attention_view(read, nil, { dir = look.dir, previous_view = look.before[key] })
+          view = read_attention_view(read, nil, { dir = look.dir, previous_view = attention_cache[key] })
           if view then report_view_diagnostics(key, view) end
         end
         cache_view(key, view, number)
@@ -1750,10 +1773,11 @@ return function()
       if active_pane and pane_method(active_pane, "get_domain_name") then
         -- Another identity takes the pane over before its records are read, so
         -- nothing sees the pane under both.
-        local earlier = marker_id_by_local[tostring(pane_method(active_pane, "pane_id"))]
+        local local_id = tostring(pane_method(active_pane, "pane_id"))
+        local earlier = marker_id_by_local[local_id]
         local read = resolve_pane_read(active_pane)
         if read.cache_key ~= earlier then
-          if earlier then
+          if earlier and not shared_key(earlier, local_id) then
             look.settle(earlier)
             reading.reads[earlier] = nil
           end
@@ -1785,7 +1809,7 @@ return function()
       if readings[window_key] == reading and not reading.walking then
         if next(look.settled) then schedule_ttl_wakeup(window, look) end
         if next(reading.fetched_domains) then
-          remote.request(reading.fetched_domains, publish_call_after(opts), remote_reads())
+          remote.request(reading.fetched_domains, publish_call_after(opts), remote_reads(reading))
         end
       end
       finish_look(window, look, look.settled, focused and moved, focused, active_pane)
@@ -1827,7 +1851,7 @@ return function()
 
       local last = readings[window_key]
       if last and last.dir == dir and not (opts and opts.fresh == true)
-          and (last.walking and clock_ms() - last.at < walk_abandon_ms or ms_until_due(last) > 0) then
+          and (last.walking and clock_ms() - last.walking < walk_abandon_ms or ms_until_due(last) > 0) then
         local shown = gui_window_keys(opts)
         if not shown or shown[window_key] then
           last.owed = later_options(opts)
@@ -1845,8 +1869,9 @@ return function()
       local tabs_ok, mux_tabs = pcall(mux_win.tabs, mux_win)
       if not tabs_ok or type(mux_tabs) ~= "table" then return end
       local reading = {
-        at = clock_ms(), dir = dir, reads = {}, remote_reads = {}, fetched_domains = {}, walking = true,
+        at = clock_ms(), dir = dir, reads = {}, remote_reads = {}, fetched_domains = {},
       }
+      reading.walking = reading.at
       readings[window_key] = reading
       local look = new_look(window_key, reading, opts)
       local evidence, seen = look.evidence, look.seen
@@ -1875,6 +1900,7 @@ return function()
             evidence.gap = true
           end
           for _, p in ipairs(tab_panes) do
+            reading.walking = clock_ms()
             local key, read = look_at_pane(look, p)
             -- Sampled by full reads alone, so that a burst of events cannot
             -- settle a title.
@@ -1892,10 +1918,14 @@ return function()
       -- that raises must not leave it looking under way.
       local walked, failure = pcall(walk)
       reading.walking = nil
+      -- One that took longer than the interval counts from its end. The next
+      -- would otherwise be due at once and overtake it before it has said what
+      -- it found, and so would each one after that.
+      if ms_until_due(reading) == 0 then reading.at = clock_ms() end
       if not walked then error(failure, 0) end
 
       if next(reading.fetched_domains) then
-        remote.request(reading.fetched_domains, publish_call_after(opts), remote_reads())
+        remote.request(reading.fetched_domains, publish_call_after(opts), remote_reads(reading))
       end
       local title_changed = false
       if title_enabled then
