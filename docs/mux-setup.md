@@ -1,6 +1,6 @@
 # Mux setup
 
-This setup keeps attention on the right pane across local and attached WezTerm GUIs. Writing v2 records needs macOS or Linux (glibc, including aarch64), the two tested platforms, and the `attention` command built by `scripts/install-cli.sh` (see [Install](../README.md#install)). Without the command nothing is recorded, and the plugin has nothing to show. Attention reads this machine's state directory, so a pane whose shell runs on another machine (an SSH or TLS domain, or a `proxy_command` that reaches one) shows nothing here, unless its domain is a unix domain named in `remote_domains` (see [Panes on another machine](#panes-on-another-machine)).
+This setup keeps attention on the right pane across local and attached WezTerm GUIs. Writing v2 records needs macOS or Linux (glibc) and the `attention` command built by `scripts/install-cli.sh` (see [Install](../README.md#install)). Which of these are tested is in [Setup](setup.md#the-attention-command). Without the command nothing is recorded, and the plugin has nothing to show. Attention reads this machine's state directory, so a pane whose shell runs on another machine (an SSH or TLS domain, or a `proxy_command` that reaches one) shows nothing here, unless its domain is a unix domain named in `remote_domains` (see [Panes on another machine](#panes-on-another-machine)).
 
 ## WezTerm configuration
 
