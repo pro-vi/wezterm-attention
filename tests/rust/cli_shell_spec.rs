@@ -401,12 +401,14 @@ fn write_bindings(state: &Path, count: usize) {
     }
 }
 
+/// Publishes to a socket whose panes only a `wezterm` named by `extra` can list.
+/// PATH is searched first, and WezTerm's Linux packages install to /usr/bin.
 fn publish_socket_with(extra: &[(&str, &Path)]) -> (JsonOut, Duration) {
     let scratch = Scratch::new();
     let (socket, _listener) = scratch.bind_socket("mux.sock");
     let mut cmd = scratch.cli(&scratch.state());
     cmd.args(["hooks", "publish", "--json", "--socket"]);
-    cmd.arg(socket).env("PATH", "/usr/bin:/bin");
+    cmd.arg(socket).env("PATH", "/nonexistent");
     for (k, v) in extra {
         cmd.env(k, v);
     }
