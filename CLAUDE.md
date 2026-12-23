@@ -42,6 +42,13 @@ promising an install: the installed command can come from another worktree.
    fails in the gate and passes alone is a timing question until measured:
    time what it waits on against the window it allows, since that can be slow
    for reasons of its own, as `lsof` was in the 1.16.0 gate (`16a9ee53`).
+
+   When this machine will not get that quiet, run the gate on another one with
+   `sh tests/gate-on.sh <ssh host>`: it copies the commit there, uses the same
+   Rust version, and leaves the log in `target/`. That machine may have a
+   different WezTerm, so also run `sh tests/shell/run_wezterm_smoke.sh` here on
+   the same commit; it takes seconds. Do not name the machine in this
+   repository, which is public.
 4. Tag that commit `vX.Y.Z` and push the commit and the tag. Tag after the
    heading is dated: the `v1.0.0` tag sits one commit before the one that dated
    its heading, so the tagged `CHANGELOG.md` has no date.

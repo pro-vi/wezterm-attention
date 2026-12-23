@@ -34,7 +34,7 @@ export CARGO_TARGET_DIR="$root/target"
 # install) and one file from GitHub.
 
 # `sh -n` parses only its first file; the rest become positional arguments.
-for script in bin/attention scripts/*.sh tests/gate.sh tests/shell/*.sh; do
+for script in bin/attention scripts/*.sh tests/*.sh tests/shell/*.sh; do
   sh -n "$script"
 done
 bash -n shell/wezterm-attention.bash
