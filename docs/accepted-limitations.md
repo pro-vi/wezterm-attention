@@ -709,16 +709,29 @@ runs nothing, so some of its answers are weaker than they look:
 - An agent counts as having run in a profile folder once the folder holds an
   entry the agent makes itself: `sessions` or `projects` for Claude Code
   (2.1.357), `installation_id` or `sessions` for Codex (0.179.0),
-  `antigravity-cli` for `agy` (1.6.3). An agent you no longer use is still
-  reported until that folder is gone.
-- A binding recorded from a profile counts as proof that its hooks work.
-  Hooks removed after that are not reported until `attention sweep --apply`
-  removes the binding.
-- Before an agent's first binding, hooks that only a wrapper script, a plugin,
-  or managed or project settings run are reported as not registered.
-- A hook Codex skips because it is not approved, and hooks switched off by
-  `disableAllHooks` (Claude Code's hooks page, read 2026-12-23), look
-  registered.
+  `antigravity-cli/installation_id` for `agy` (1.6.3). An agent you no longer
+  use is still reported until that entry is gone.
+- A profile that only an alias or a launcher names is not seen until a session
+  of it is recorded. Run doctor with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` set
+  to it.
+- A binding recorded from a profile counts as proof that its hooks work. When
+  its file names none of them, doctor assumes they come from a wrapper script,
+  a plugin or another settings file, for the agent's other profiles too, and
+  says so only in the probe's `notes`. So an agent that lost all its hooks is
+  not a finding until `attention sweep --apply` removes its bindings: 30 days
+  after they ended, or sooner when more than 500 ended ones share their mux
+  socket. Losing only some hooks is reported at once, except for an event that
+  keeps another command, which could be a wrapper.
+- Hooks that come from somewhere else are reported as missing where doctor has
+  no such proof: all of them before the agent's first binding, and, in a file
+  that names some of the hooks, those for events the file has no command for.
+- A line counts when it runs `attention hooks event` for its event, whether or
+  not the event is then accepted. One that ends in `; true` or runs through a
+  relay looks registered and
+  [is refused](#a-hook-run-through-a-relay-or-a-compound-command-is-refused).
+  So does a hook Codex skips because it is not approved.
+- For `agy` a line counts inside a matcher group and outside one, on every
+  event. Whether `agy` 1.6.3 runs one written the wrong way round is not known.
 
 ## An agent that claimed its own pane can leave its last activity behind
 

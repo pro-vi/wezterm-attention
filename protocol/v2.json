@@ -265,7 +265,8 @@
       "outside_pane",
       "state_root_missing",
       "transcript_replaced",
-      "hooks_unregistered"
+      "hooks_unregistered",
+      "hooks_disabled"
     ],
     "end_reasons": ["session_end", "sweep_absent"],
     "pane_presence": ["present", "verified_absent", "unavailable"],

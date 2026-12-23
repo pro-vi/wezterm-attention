@@ -59,6 +59,7 @@ diagnostic_codes! {
     StateRootMissing => "state_root_missing",
     TranscriptReplaced => "transcript_replaced",
     HooksUnregistered => "hooks_unregistered",
+    HooksDisabled => "hooks_disabled",
 }
 
 impl fmt::Display for DiagnosticCode {

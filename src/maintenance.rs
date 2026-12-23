@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::claude_status::{self, Reading};
+use crate::hook_files::calls_attention;
 use crate::identity::{PaneAddress, marker_address, socket_identity};
 use crate::launch::{ClaimOwner, OwnerState, owner_state};
 use crate::presence::{
@@ -15,8 +16,8 @@ use crate::presence::{
     kept_history_code, reader_presence, recorded_socket,
 };
 use crate::protocol::{
-    AttentionError, Diagnostic, DiagnosticCode, EMBEDDED_MANIFEST, Result, elapsed_beyond,
-    hex64_text, manifest, ns20_text, sha256_hex,
+    AttentionError, Diagnostic, DiagnosticCode, EMBEDDED_MANIFEST, Provider, Result,
+    elapsed_beyond, hex64_text, manifest, ns20_text, sha256_hex,
 };
 use crate::query::{
     BindingFilter, BindingRow, FileStamp, read_bindings_timed, read_tab_publications,
@@ -112,8 +113,8 @@ fn runtime_manifest_bytes() -> Result<Vec<u8>> {
 }
 
 /// `attention doctor` as run from a process with `environment`. Only
-/// `WEZTERM_UNIX_SOCKET`, `WEZTERM_PANE`, `HOME`, `CLAUDE_CONFIG_DIR` and
-/// `CODEX_HOME` are read from it.
+/// `WEZTERM_UNIX_SOCKET`, `WEZTERM_PANE`, `WEZTERM_ATTENTION_ENABLE_SELF_CLAIM`,
+/// `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are read from it.
 ///
 /// A probe that found nothing to check says `unobserved`, never `healthy`: a
 /// setup with no state, no claims and no pane passes every check vacuously,
@@ -281,11 +282,14 @@ pub fn doctor_with_environment(
         }
     };
     push_probe("checks", checks_status);
-    let (hooks_status, hooks_note) =
-        crate::hook_files::probe(environment, &rows, &mut diagnostics)?;
+    let self_claims = crate::launch::self_claim_refusal(environment, inspector).is_none();
+    let (hooks_status, hook_notes) =
+        crate::hook_files::probe(environment, &rows, self_claims, &mut diagnostics)?;
     push_probe("hooks", hooks_status);
-    if let (Some(note), Some(probe)) = (hooks_note, probes.last_mut()) {
-        probe["note"] = json!(note);
+    if !hook_notes.is_empty()
+        && let Some(probe) = probes.last_mut()
+    {
+        probe["notes"] = json!(hook_notes);
     }
     diagnostics.extend(state_diagnostics);
     Ok((
@@ -320,9 +324,11 @@ fn codex_server_probe(
     }
     let mut status = "healthy";
     for server in listing.codex_servers() {
-        if server.codex_home.as_ref().is_some_and(|home| {
-            !settings_call_attention(&home.join("hooks.json"), "hooks event codex")
-        }) {
+        if server
+            .codex_home
+            .as_ref()
+            .is_some_and(|home| !calls_attention(Provider::Codex, home))
+        {
             continue;
         }
         let mut item = Diagnostic::new(
@@ -508,7 +514,7 @@ fn claude_sessions_probe(
         .collect();
     let running: Vec<(String, u64)> = directories
         .iter()
-        .filter(|dir| settings_call_attention(&dir.join("settings.json"), "hooks event claude"))
+        .filter(|dir| calls_attention(Provider::Claude, dir))
         .flat_map(|dir| claude_status::sessions(dir))
         .filter_map(|(pid, file)| {
             let ProcessRead::Found(facts) = inspector.process(pid) else {
@@ -573,14 +579,6 @@ fn claude_sessions_probe(
         status = "finding";
     }
     status
-}
-
-/// True when `path` mentions `command` or exists and cannot be read.
-fn settings_call_attention(path: &Path, command: &str) -> bool {
-    match fs::read_to_string(path) {
-        Ok(settings) => settings.contains(command),
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-    }
 }
 
 fn environment_probe(
