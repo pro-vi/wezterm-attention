@@ -148,6 +148,11 @@ fn doctor_names_a_codex_shared_server_whose_hooks_call_attention() {
     );
     let (result, _) = doctor(codex_daemon(&other));
     assert_probe(&result, "codex_server", "finding");
+
+    // Codex runs no hook of a file that is not JSON.
+    write_bytes(&other.join("hooks.json"), "{");
+    let (result, _) = doctor(codex_daemon(&other));
+    assert_probe(&result, "codex_server", "healthy");
 }
 
 /// Hooks that exist and cannot be read may call Attention, so their server is
@@ -624,6 +629,37 @@ fn with_hook(mut hooks: Value, event: &str, entries: Value) -> Value {
     hooks
 }
 
+/// `hooks` with each command as `change` makes it of the event and the command.
+fn with_commands(mut hooks: Value, change: impl Fn(&str, &str) -> String) -> Value {
+    for (event, entries) in hooks["hooks"].as_object_mut().unwrap() {
+        let command = &mut entries[0]["hooks"][0]["command"];
+        *command = json!(change(event, command.as_str().unwrap()));
+    }
+    hooks
+}
+
+/// Doctor's answer where the home directory holds `files`, each a path there
+/// and its text, and each agent that has one there has run. No agent can claim
+/// its own pane unless `self_claim`, and a shell has claimed it.
+fn doctor_on(files: &[(&str, &str)], self_claim: bool) -> (Setup, Value, Vec<Diagnostic>) {
+    let setup = Setup::new();
+    setup.claim();
+    for (file, text) in files {
+        write_bytes(&setup._scratch.0.join(file), text);
+        for (_, made_by_a_run, _, _) in HOOK_FILES {
+            if file.split('/').next() == made_by_a_run.split('/').next() {
+                fs::create_dir_all(setup._scratch.0.join(made_by_a_run)).unwrap();
+            }
+        }
+    }
+    let (result, diagnostics) = setup.doctor_with(
+        &setup.env,
+        &setup.processes,
+        &StubProcesses::self_claim(self_claim),
+    );
+    (setup, result, diagnostics)
+}
+
 /// What the hooks probe says beside its status.
 fn hook_notes(result: &Value) -> Vec<&str> {
     let probes = result["probes"].as_array().unwrap();
@@ -752,8 +788,9 @@ fn doctor_names_the_events_a_hook_file_does_not_register() {
 }
 
 /// A binding shows that its profile's hooks reach Attention, so a line doctor
-/// does not recognise there is no finding, nor is a file with none, which means
-/// the hooks come from somewhere that can serve the other profiles too.
+/// does not recognise there is no finding, only a note that names its event.
+/// Nor is a file with none, which means the hooks come from somewhere that can
+/// serve the other profiles too.
 #[test]
 fn doctor_reports_no_hook_gap_that_a_binding_contradicts() {
     let mut setup = Setup::bound();
@@ -768,6 +805,7 @@ fn doctor_reports_no_hook_gap_that_a_binding_contradicts() {
         let (result, diagnostics) = setup.doctor();
         assert_probe(&result, "hooks", expected);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        hook_notes(&result).join("\n")
     };
     silent("unobserved");
     write_json(
@@ -780,7 +818,14 @@ fn doctor_reports_no_hook_gap_that_a_binding_contradicts() {
     let mut hooks = claude_guide_hooks();
     hooks["hooks"]["Stop"] = hook_line("~/bin/on-event.sh");
     write_json(&settings, &hooks);
-    silent("healthy");
+    let note = silent("healthy");
+    assert!(
+        note.contains(&format!(
+            "the other command that {} registers for Stop is assumed",
+            settings.display()
+        )),
+        "{note}"
+    );
 
     // An event with no hook at all is missing, bound or not, and a profile
     // whose own file registers its hooks says nothing for another profile.
@@ -837,6 +882,18 @@ fn doctor_reports_a_hook_gap_profiles_share_once() {
     };
     assert_eq!(files_with(&named), 3);
     assert_eq!(files_with(&link), 2);
+
+    let setup = Setup::new();
+    let profile = setup._scratch.0.join("codex-profile");
+    fs::create_dir_all(profile.join("sessions")).unwrap();
+    let mut env = setup.env.clone();
+    env.insert("CODEX_HOME".into(), profile.display().to_string());
+    let (_, diagnostics) = setup.doctor_with(&env, &setup.processes, &SystemProcessInspector);
+    let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::HooksUnregistered);
+    assert_eq!(
+        found.context["settings_files"],
+        json!([profile.join("hooks.json")])
+    );
 }
 
 /// A hook file doctor cannot read or parse is named as that, never as one with
@@ -857,6 +914,32 @@ fn doctor_says_when_it_cannot_tell_what_a_hook_file_registers() {
     fs::remove_file(&settings).unwrap();
     fs::create_dir(&settings).unwrap();
     check("unavailable", DiagnosticCode::ProbeUnavailable);
+    fs::remove_dir(&settings).unwrap();
+    std::os::unix::fs::symlink(&settings, &settings).unwrap();
+    check("unavailable", DiagnosticCode::ProbeUnavailable);
+}
+
+/// Codex's `config.toml` can hold its hooks, so one that cannot be read leaves
+/// the question open. It does not hide what is known of another agent.
+#[test]
+fn doctor_reports_a_codex_config_it_cannot_read_beside_a_finding() {
+    let codex = setup_guide_hooks(&json!("/docs/setup.md#codex-hooks")).to_string();
+    let files = [
+        (".codex/hooks.json", codex.as_str()),
+        (".codex/config.toml/not-a-file", ""),
+        (".claude/history.jsonl", ""),
+    ];
+    for (files, status) in [(&files[..2], "unavailable"), (&files[..], "finding")] {
+        let (setup, result, diagnostics) = doctor_on(files, false);
+        assert_probe(&result, "hooks", status);
+        let unread = assert_single_diagnostic(&diagnostics, DiagnosticCode::ProbeUnavailable);
+        assert_eq!(
+            unread.context["settings_files"],
+            json!([setup._scratch.0.join(".codex/config.toml")])
+        );
+        let unregistered = diagnostics_of(&diagnostics, DiagnosticCode::HooksUnregistered);
+        assert_eq!(unregistered.len(), usize::from(status == "finding"));
+    }
 }
 
 /// Hooks doctor assumes come from elsewhere are no finding, and it says that
@@ -911,8 +994,9 @@ fn doctor_notes_the_hooks_it_assumes_come_from_elsewhere() {
 }
 
 /// Claude Code 2.1.357 and Codex (its source at `26ad281f`) skip a hook that
-/// is not in a matcher group. agy's own form has some outside one, which the
-/// setup guide's lines show.
+/// is not in a matcher group, and run no command of one whose `type` is not
+/// `command`. agy's own form has some outside a group, which the setup guide's
+/// lines show, and needs no `type`.
 #[test]
 fn doctor_does_not_count_a_hook_its_agent_ignores() {
     for (made_by_a_run, file, section) in [
@@ -928,11 +1012,28 @@ fn doctor_does_not_count_a_hook_its_agent_ignores() {
         fs::create_dir_all(home.join(made_by_a_run)).unwrap();
         let hooks = setup_guide_hooks(&json!(format!("/docs/setup.md#{section}")));
         let flat = hooks["hooks"]["Stop"][0]["hooks"].clone();
-        write_json(&home.join(file), &with_hook(hooks, "Stop", flat));
-        let (_, diagnostics) = setup.doctor();
-        let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::HooksUnregistered);
-        assert_eq!(found.context["missing_events"], json!(["Stop"]));
+        let mut untyped = hooks["hooks"]["Stop"].clone();
+        untyped[0]["hooks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("type");
+        let mut prompt = hooks["hooks"]["Stop"].clone();
+        prompt[0]["hooks"][0]["type"] = json!("prompt");
+        for ignored in [flat, untyped, prompt] {
+            write_json(&home.join(file), &with_hook(hooks.clone(), "Stop", ignored));
+            let (_, diagnostics) = setup.doctor();
+            let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::HooksUnregistered);
+            assert_eq!(found.context["missing_events"], json!(["Stop"]));
+        }
     }
+    let mut agy = setup_guide_hooks(&json!("/docs/setup.md#antigravity-cli-agy-hooks"));
+    agy["wezterm-attention"]["Stop"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("type");
+    let agy = agy.to_string();
+    let files = [(".gemini/config/hooks.json", agy.as_str())];
+    assert_probe(&doctor_on(&files, false).1, "hooks", "healthy");
 }
 
 /// A shell line can run Attention in many forms; each of these does.
@@ -951,6 +1052,7 @@ fn doctor_recognises_the_forms_a_hook_line_takes() {
         "attention hooks event claude Stop|cat",
         "(attention hooks event claude Stop)",
         "`attention hooks event claude Stop`",
+        "attention hooks event claude Stop; echo Notification",
         "sh -c 'attention hooks event claude Stop'",
         r#"sh -c "sh -c \"attention hooks event claude Stop\"""#,
     ] {
@@ -967,11 +1069,17 @@ fn doctor_recognises_the_forms_a_hook_line_takes() {
 }
 
 /// Claude Code 2.1.357 reads a settings file that starts with a byte-order
-/// mark, and a blank one as having no settings. Codex refuses both, as any
-/// strict JSON reader does.
+/// mark or holds bytes that are not UTF-8, and a blank one as having no
+/// settings. Codex refuses all three.
 #[test]
 fn doctor_reads_a_settings_file_as_claude_code_does() {
-    let with_mark = |hooks: &Value| format!("\u{feff}{hooks}");
+    let with_mark = |hooks: &Value| format!("\u{feff}{hooks}").into_bytes();
+    let in_latin_1 = |hooks: &Value| {
+        let mut hooks = hooks.clone();
+        hooks["description"] = json!("caf@");
+        let bytes = hooks.to_string().into_bytes().into_iter();
+        bytes.map(|b| if b == b'@' { 0xe9 } else { b }).collect()
+    };
     let codex_hooks = setup_guide_hooks(&json!("/docs/setup.md#codex-hooks"));
     for (file, text, code) in [
         (
@@ -981,8 +1089,18 @@ fn doctor_reads_a_settings_file_as_claude_code_does() {
         ),
         (
             ".claude/settings.json",
-            " \n".to_owned(),
+            b" \n".to_vec(),
             Some(DiagnosticCode::HooksUnregistered),
+        ),
+        (
+            ".claude/settings.json",
+            in_latin_1(&claude_guide_hooks()),
+            None,
+        ),
+        (
+            ".codex/hooks.json",
+            in_latin_1(&codex_hooks),
+            Some(DiagnosticCode::ProbeUnavailable),
         ),
         (
             ".codex/hooks.json",
@@ -991,7 +1109,7 @@ fn doctor_reads_a_settings_file_as_claude_code_does() {
         ),
         (
             ".codex/hooks.json",
-            String::new(),
+            Vec::new(),
             Some(DiagnosticCode::RecordInvalid),
         ),
     ] {
@@ -1001,31 +1119,34 @@ fn doctor_reads_a_settings_file_as_claude_code_does() {
         fs::create_dir_all(path.with_file_name("sessions")).unwrap();
         write_bytes(&path, &text);
         let codes: Vec<_> = setup.doctor().1.iter().map(|item| item.code).collect();
+        let text = String::from_utf8_lossy(&text);
         assert_eq!(codes, Vec::from_iter(code), "{file}: {text:.20}");
     }
 }
 
-/// On macOS an agent claims its own pane, but only through a hook line that
-/// names the agent's process, so doctor says when none does. Where no agent
+/// In a pane an agent claimed for itself, each event is refused whose hook line
+/// does not name the agent's process, and the claim needs it of the session
+/// start. So doctor names the events whose every line lacks it. Where no agent
 /// claims its own pane, a shell does and the line is as good as any.
 #[test]
-fn doctor_notes_hooks_that_never_claim_a_pane() {
+fn doctor_names_the_events_recorded_only_where_a_shell_claimed_the_pane() {
     let mut setup = Setup::new();
     fs::create_dir_all(setup._scratch.0.join(".claude/sessions")).unwrap();
     let settings = setup._scratch.0.join(".claude/settings.json");
     let named = claude_guide_hooks();
-    let unnamed: Value = serde_json::from_str(
-        &named
-            .to_string()
-            .replace("WEZTERM_ATTENTION_HOST_PID=$PPID exec ", ""),
-    )
-    .unwrap();
-    let one_named = with_hook(
-        unnamed.clone(),
-        "SessionStart",
-        named["hooks"]["SessionStart"].clone(),
-    );
-    let noted = |setup: &Setup, supported: bool| {
+    let unnamed = with_commands(named.clone(), |_, command| {
+        command.replace("WEZTERM_ATTENTION_HOST_PID=$PPID exec ", "")
+    });
+    let line = |hooks: &Value, event: &str| hooks["hooks"][event].clone();
+    let events = |but: &str| {
+        let events = named["hooks"].as_object().unwrap().keys();
+        let mut events: Vec<_> = events.map(String::as_str).filter(|e| *e != but).collect();
+        events.sort_unstable();
+        events.join(", ")
+    };
+    let both = json!([line(&unnamed, "Stop")[0], line(&named, "Stop")[0]]);
+    let noted = |setup: &Setup, hooks: &Value, supported: bool| {
+        write_json(&settings, hooks);
         let (result, _) = setup.doctor_with(
             &setup.env,
             &setup.processes,
@@ -1033,47 +1154,241 @@ fn doctor_notes_hooks_that_never_claim_a_pane() {
         );
         assert_probe(&result, "hooks", "healthy");
         let notes = hook_notes(&result);
-        assert!(
-            notes.iter().all(|note| note.contains("claimed by a shell")
-                && note.contains("WEZTERM_ATTENTION_HOST_PID=$PPID")
-                && note.contains(&settings.display().to_string())),
-            "{notes:?}"
-        );
-        notes.len()
+        let events = notes.iter().map(|note| {
+            let (events, rest) = note
+                .strip_prefix("Claude Code: the hooks for ")
+                .and_then(|note| note.split_once(" in "))
+                .unwrap_or_else(|| panic!("{note}"));
+            let lacks = format!(
+                "{} do not set WEZTERM_ATTENTION_HOST_PID=$PPID",
+                settings.display()
+            );
+            assert!(rest.starts_with(&lacks), "{note}");
+            assert!(rest.contains("claimed by a shell"), "{note}");
+            events.to_owned()
+        });
+        events.collect::<Vec<_>>()
     };
-    write_json(&settings, &unnamed);
-    assert_eq!(noted(&setup, true), 1);
-    assert_eq!(noted(&setup, false), 0);
-    write_json(&settings, &one_named);
-    assert_eq!(noted(&setup, true), 0);
+    for (hooks, expected) in [
+        (unnamed.clone(), vec![events("")]),
+        (
+            with_hook(
+                unnamed.clone(),
+                "SessionStart",
+                line(&named, "SessionStart"),
+            ),
+            vec![events("SessionStart")],
+        ),
+        (
+            with_hook(named.clone(), "Stop", line(&unnamed, "Stop")),
+            vec!["Stop".to_owned()],
+        ),
+        (with_hook(named.clone(), "Stop", both), vec![]),
+        (named.clone(), vec![]),
+    ] {
+        assert_eq!(noted(&setup, &hooks, true), expected);
+    }
+    assert_eq!(noted(&setup, &unnamed, false), [""; 0]);
 
-    write_json(&settings, &unnamed);
     let switch = "WEZTERM_ATTENTION_ENABLE_SELF_CLAIM".to_owned();
     setup.env.insert(switch, "0".into());
-    assert_eq!(noted(&setup, true), 0);
+    assert_eq!(noted(&setup, &unnamed, true), [""; 0]);
 }
 
-/// `disableAllHooks` runs none of the hooks a settings file registers, also in
-/// a profile whose hooks worked before.
+/// A matcher can leave out a session start or a tool, which doctor does not
+/// work out; it names the events whose every hook has one. A matcher that lets
+/// everything through is none.
 #[test]
-fn doctor_reports_hooks_claude_code_has_switched_off() {
+fn doctor_names_the_events_a_matcher_can_leave_out() {
+    let mut hooks = claude_guide_hooks();
+    for (event, matcher) in [
+        ("SessionStart", "resume"),
+        ("PreToolUse", "Bash"),
+        ("PostToolUse", "*"),
+        ("PreCompact", ".*"),
+        ("PostCompact", ""),
+        ("Notification", "idle_prompt"),
+    ] {
+        hooks["hooks"][event][0]["matcher"] = json!(matcher);
+    }
+    let any = hook_line("exec attention hooks event claude Notification")[0].clone();
+    let entries = hooks["hooks"]["Notification"].as_array_mut().unwrap();
+    entries.push(any);
+    let hooks = hooks.to_string();
+    let files = [(".claude/settings.json", hooks.as_str())];
+    let (setup, result, diagnostics) = doctor_on(&files, false);
+    assert_probe(&result, "hooks", "healthy");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let settings = setup._scratch.0.join(".claude/settings.json");
+    assert_eq!(
+        hook_notes(&result),
+        [format!(
+            "Claude Code: the hooks for PreToolUse, SessionStart in {} have a matcher; doctor \
+             does not check what it leaves out",
+            settings.display()
+        )]
+    );
+}
+
+/// Codex takes hooks from `config.toml` in any form TOML has: a table for each,
+/// all of them in one line, or a command over several lines. What doctor notes
+/// of them names that file.
+#[test]
+fn doctor_reads_the_forms_codex_hooks_take_in_config_toml() {
+    let guide = setup_guide_hooks(&json!("/docs/setup.md#codex-hooks"));
+    let events: Vec<&String> = guide["hooks"].as_object().unwrap().keys().collect();
+    let each = |form: &dyn Fn(&str) -> String, between: &str| {
+        let hooks: Vec<_> = events.iter().map(|event| form(event)).collect();
+        hooks.join(between)
+    };
+    let inline = |event: &str, command: &str| {
+        format!("{event} = [{{ hooks = [{{ type = \"command\", command = \"{command}\" }}] }}]")
+    };
+    let named = |event: &str| {
+        let command = "WEZTERM_ATTENTION_HOST_PID=$PPID exec attention hooks event codex";
+        inline(event, &format!("{command} {event}"))
+    };
+    let half_named = |event: &str| match event {
+        "Stop" => inline(event, "attention hooks event codex Stop"),
+        _ => named(event),
+    };
+    let over_lines = |event: &str| {
+        format!(
+            "[[hooks.{event}]]\n[[hooks.{event}.hooks]]\ntype = \"command\"\ncommand = \"\"\"\n\
+             WEZTERM_ATTENTION_HOST_PID=$PPID \\\n  exec attention hooks event \\\n  codex {event}\"\"\""
+        )
+    };
+    for (toml, noted) in [
+        (format!("hooks = {{ {} }}", each(&named, ", ")), None),
+        (each(&over_lines, "\n"), None),
+        (
+            format!("hooks = {{ {} }}", each(&half_named, ", ")),
+            Some("Stop"),
+        ),
+    ] {
+        let files = [(".codex/config.toml", toml.as_str())];
+        let (setup, result, diagnostics) = doctor_on(&files, true);
+        assert!(diagnostics.is_empty(), "{toml}: {diagnostics:?}");
+        assert_probe(&result, "hooks", "healthy");
+        let notes = hook_notes(&result);
+        assert_eq!(notes.len(), 1 + usize::from(noted.is_some()), "{notes:?}");
+        let config = setup._scratch.0.join(".codex/config.toml");
+        for (note, event) in notes[1..].iter().zip(noted) {
+            let hooks = format!("the hooks for {event} in {} do not", config.display());
+            assert!(note.contains(&hooks), "{note}");
+        }
+    }
+}
+
+/// Each agent has a switch that keeps registered hooks from running, and doctor
+/// names the file it is in. Codex 0.179.0 takes an old name for it, which gives
+/// way to the new one, and has no `disableAllHooks`.
+#[test]
+fn doctor_reports_hooks_an_agent_has_switched_off() {
+    let claude = |off: bool| {
+        let mut hooks = claude_guide_hooks();
+        hooks["disableAllHooks"] = json!(off);
+        hooks.to_string()
+    };
+    let agy = |off: bool| {
+        let mut hooks = setup_guide_hooks(&json!("/docs/setup.md#antigravity-cli-agy-hooks"));
+        hooks["wezterm-attention"]["enabled"] = json!(!off);
+        hooks
+    };
+    let mut agy_twice = agy(false);
+    agy_twice["an old copy"] = agy(true)["wezterm-attention"].clone();
+    let mut codex = setup_guide_hooks(&json!("/docs/setup.md#codex-hooks"));
+    codex["disableAllHooks"] = json!(true);
+    let codex = codex.to_string();
+    let toml = |text: &str| {
+        vec![
+            (".codex/hooks.json", codex.clone()),
+            (".codex/config.toml", text.to_owned()),
+        ]
+    };
+    let settings = ".claude/settings.json";
+    let agy_file = ".gemini/config/hooks.json";
+    for (files, off_in) in [
+        (vec![(settings, claude(true))], Some(settings)),
+        (vec![(settings, claude(false))], None),
+        (vec![(agy_file, agy(true).to_string())], Some(agy_file)),
+        (vec![(agy_file, agy_twice.to_string())], None),
+        (
+            toml("model = \"a\"\n\n[features] # mine\n hooks=false # for now\n"),
+            Some(".codex/config.toml"),
+        ),
+        (
+            toml("features.codex_hooks = false\n"),
+            Some(".codex/config.toml"),
+        ),
+        (
+            toml("[features]\ncodex_hooks = false\nhooks = true\n"),
+            None,
+        ),
+        (
+            toml("[features]\nhooks = true\n[tools]\nhooks = false\n"),
+            None,
+        ),
+        (toml("[profiles.work.features]\nhooks = false\n"), None),
+        (
+            toml("developer_instructions = '''\n[features]\nhooks = false\n'''\n"),
+            None,
+        ),
+    ] {
+        let files: Vec<_> = files.iter().map(|(f, text)| (*f, text.as_str())).collect();
+        let (setup, result, diagnostics) = doctor_on(&files, false);
+        let status = if off_in.is_some() {
+            "finding"
+        } else {
+            "healthy"
+        };
+        assert_probe(&result, "hooks", status);
+        let found: Vec<_> = diagnostics
+            .iter()
+            .map(|item| (item.code, item.context["settings_files"].clone()))
+            .collect();
+        let expected = off_in.map(|file| {
+            (
+                DiagnosticCode::HooksDisabled,
+                json!([setup._scratch.0.join(file)]),
+            )
+        });
+        assert_eq!(found, Vec::from_iter(expected), "{files:?}");
+    }
+}
+
+/// A switch in a profile whose hooks worked before is a finding, whatever the
+/// file registers: Claude Code 2.1.357 then runs no hook of any other file. It
+/// hides no event the file lacks.
+#[test]
+fn doctor_reports_switched_off_hooks_before_it_assumes_any() {
     let setup = Setup::bound();
     let settings = setup._scratch.0.join(".claude/settings.json");
-    let mut hooks = claude_guide_hooks();
-    hooks["disableAllHooks"] = json!(true);
-    write_json(&settings, &hooks);
-    let (result, diagnostics) = setup.doctor();
-    assert_probe(&result, "hooks", "finding");
-    let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::HooksDisabled);
-    assert_eq!(
-        json!(found.context),
-        json!({"provider": "claude", "settings_files": [settings]})
-    );
-    assert_no_diagnostic(&diagnostics, DiagnosticCode::HooksUnregistered);
-
-    hooks["disableAllHooks"] = json!(false);
-    write_json(&settings, &hooks);
-    assert_probe(&setup.doctor().0, "hooks", "healthy");
+    let mut lacking = claude_guide_hooks();
+    lacking["hooks"].as_object_mut().unwrap().remove("Stop");
+    for (mut hooks, missing) in [
+        (
+            json!({"hooks": {"Stop": hook_line("~/bin/on-event.sh")}}),
+            0,
+        ),
+        (json!({}), 0),
+        (lacking, 1),
+    ] {
+        hooks["disableAllHooks"] = json!(true);
+        write_json(&settings, &hooks);
+        let (result, diagnostics) = setup.doctor();
+        assert_probe(&result, "hooks", "finding");
+        assert!(hook_notes(&result).is_empty(), "{result}");
+        let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::HooksDisabled);
+        assert_eq!(
+            json!(found.context),
+            json!({"provider": "claude", "settings_files": [settings]})
+        );
+        assert!(found.message.contains("settings.local.json"), "{found:?}");
+        assert!(!found.message.contains("registers"), "{found:?}");
+        let unregistered = diagnostics_of(&diagnostics, DiagnosticCode::HooksUnregistered);
+        assert_eq!(unregistered.len(), missing);
+    }
 }
 
 /// Reading a named pipe waits for a writer that may never come, so doctor does

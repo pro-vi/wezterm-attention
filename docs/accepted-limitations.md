@@ -717,11 +717,16 @@ runs nothing, so some of its answers are weaker than they look:
 - A binding recorded from a profile counts as proof that its hooks work. When
   its file names none of them, doctor assumes they come from a wrapper script,
   a plugin or another settings file, for the agent's other profiles too, and
-  says so only in the probe's `notes`. So an agent that lost all its hooks is
-  not a finding until `attention sweep --apply` removes its bindings: 30 days
-  after they ended, or sooner when more than 500 ended ones share their mux
-  socket. Losing only some hooks is reported at once, except for an event that
-  keeps another command, which could be a wrapper.
+  says so only in the probe's `notes`. Losing only some hooks is reported at
+  once, except for an event that keeps another command, which could be a
+  wrapper and is named in the `notes`.
+- So an agent that lost all its hooks is not a finding until `attention sweep
+  --apply` removes its bindings: 30 days after they ended, or sooner when more
+  than 500 ended ones share their mux socket. It never removes those of a mux
+  server that is gone but [not proven to have
+  exited](#a-mux-server-whose-socket-was-removed-replaced-or-refuses-keeps-its-records),
+  the usual case on a Mac, and there the assumption lasts until you remove its
+  records yourself.
 - Hooks that come from somewhere else are reported as missing where doctor has
   no such proof: all of them before the agent's first binding, and, in a file
   that names some of the hooks, those for events the file has no command for.
@@ -729,9 +734,23 @@ runs nothing, so some of its answers are weaker than they look:
   not the event is then accepted. One that ends in `; true` or runs through a
   relay looks registered and
   [is refused](#a-hook-run-through-a-relay-or-a-compound-command-is-refused).
-  So does a hook Codex skips because it is not approved.
+  So does a hook Codex skips because it is not approved or was switched off in
+  `/hooks`.
+- The program a line names is not looked for. A path to a deleted `attention`,
+  another program given the same words, and a line that starts with `#` or
+  `echo` all look registered.
+- Whether the agent accepts the rest of a file is not checked. Claude Code
+  2.1.357 skips a hook whose `timeout` is a string and the whole file when
+  `disableAllHooks` is one, and Codex (its source at `26ad281f`) skips all of
+  `hooks.json` for one hook without a `type`.
+- Codex's `config.toml` is read by its lines, not as TOML. A hook that is not
+  in a `[[hooks.<Event>.hooks]]` table, or is in another event's, looks
+  registered, its matcher is not seen, and neither is a switch written as
+  `features = { hooks = false }`.
 - For `agy` a line counts inside a matcher group and outside one, on every
-  event. Whether `agy` 1.6.3 runs one written the wrong way round is not known.
+  event. `agy plugin validate` (1.6.3) says of a plugin's hook written the wrong
+  way round that it never runs; whether that holds for
+  `~/.gemini/config/hooks.json` is not known.
 
 ## An agent that claimed its own pane can leave its last activity behind
 

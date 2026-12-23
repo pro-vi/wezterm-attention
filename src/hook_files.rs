@@ -15,11 +15,11 @@ use crate::query::BindingRow;
 
 const SETUP_GUIDE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/docs/setup.md");
 
-/// Read in the source of Codex 0.166.0, which keeps approvals in the
-/// `hooks.state` table of `config.toml`.
+/// Read in the source of Codex 0.166.0, which keeps approvals and the switch of
+/// each hook in the `hooks.state` table of `config.toml`.
 const CODEX_APPROVAL: &str = "Codex skips a new or edited hook until you approve it, on its \
-                              startup review screen or in /hooks; doctor does not check whether \
-                              you have";
+                              startup review screen or in /hooks, and a hook you switched off \
+                              there; doctor does not check either";
 
 /// The variable through which a hook names its agent's process, which that agent
 /// needs to claim its own pane.
@@ -39,18 +39,49 @@ struct HookFile {
     /// folder alone does not show that it ran: a dotfiles or skills manager
     /// makes one for an agent that is not installed.
     made_by_a_run: &'static [&'static str],
+    /// How the file switches hooks off, and what else can switch them on.
+    switch: &'static str,
     setup_section: &'static str,
     /// The events Attention asks to be registered.
     events: Vec<String>,
 }
 
-/// The commands a hook file registers, each after the event it is for.
+/// A hook that runs Attention for the event it is registered for.
+struct Hook {
+    event: String,
+    file: PathBuf,
+    /// Whether its command names the agent's process.
+    names_host: bool,
+    /// Whether it has a matcher that can leave some of the event out.
+    matched: bool,
+    /// Whether the group of agy's hooks it is in is switched off.
+    off: bool,
+}
+
+/// What a profile's hook files register.
 struct Hooks {
-    /// Those that run Attention for that event.
-    ours: Vec<(String, String)>,
-    others: Vec<(String, String)>,
-    /// Whether the file switches every hook off.
-    disabled: bool,
+    ours: Vec<Hook>,
+    /// The events another command is registered for.
+    others: BTreeSet<String>,
+    /// The file that switches Attention's hooks off, or every hook.
+    switched_off: Option<PathBuf>,
+}
+
+impl Hooks {
+    /// The events whose every hook is as `doubt` says, and those hooks' files.
+    fn only(&self, doubt: impl Fn(&Hook) -> bool) -> (Vec<String>, BTreeSet<PathBuf>) {
+        let doubted = |hook: &&Hook| {
+            let mut same = self.ours.iter().filter(|other| other.event == hook.event);
+            same.all(&doubt)
+        };
+        let (events, files): (BTreeSet<_>, _) = self
+            .ours
+            .iter()
+            .filter(doubted)
+            .map(|hook| (hook.event.clone(), hook.file.clone()))
+            .unzip();
+        (events.into_iter().collect(), files)
+    }
 }
 
 /// `None` for an agent that reads no hook file. Pi loads Attention as an
@@ -73,6 +104,11 @@ fn hook_file(provider: Provider) -> Result<Option<HookFile>> {
             default_folder: ".claude",
             file: "settings.json",
             made_by_a_run: &["sessions", "projects"],
+            // Claude Code 2.1.357 takes no `false` from a project's
+            // `settings.json`, and says that managed hooks run all the same.
+            switch: "every hook off with `disableAllHooks`, so its tabs show nothing unless \
+                     managed settings register the hooks, or a project's `settings.local.json` or \
+                     `--settings` switches them on",
             setup_section: "claude-code-hooks",
             events,
         }),
@@ -85,6 +121,9 @@ fn hook_file(provider: Provider) -> Result<Option<HookFile>> {
             default_folder: ".codex",
             file: "hooks.json",
             made_by_a_run: &["installation_id", "sessions"],
+            switch: "every hook off with `hooks`, or its old name `codex_hooks`, under \
+                     `[features]`, so its tabs show nothing unless a project's `config.toml`, a \
+                     profile or the command line switches them on",
             setup_section: "codex-hooks",
             events,
         }),
@@ -98,6 +137,8 @@ fn hook_file(provider: Provider) -> Result<Option<HookFile>> {
             default_folder: ".gemini",
             file: "config/hooks.json",
             made_by_a_run: &["antigravity-cli/installation_id"],
+            switch: "Attention's hooks off with `\"enabled\": false`, so its tabs show nothing or \
+                     the wrong state",
             setup_section: "antigravity-cli-agy-hooks",
             events,
         }),
@@ -115,6 +156,16 @@ enum Gap {
     Unreadable,
 }
 
+/// What doctor takes for granted where it reports no gap, with the events it
+/// is about.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum Assumption {
+    HooksElsewhere,
+    OtherCommand(Vec<String>),
+    ShellClaim(Vec<String>),
+    Matcher(Vec<String>),
+}
+
 /// The file that could not be read, and why.
 type Unread = (PathBuf, Gap);
 
@@ -125,7 +176,7 @@ pub fn calls_attention(provider: Provider, folder: &Path) -> bool {
         .ok()
         .flatten()
         .is_some_and(|file| match file.hooks(folder) {
-            Ok(hooks) => !hooks.disabled && !hooks.ours.is_empty(),
+            Ok(hooks) => hooks.switched_off.is_none() && !hooks.ours.is_empty(),
             Err((_, gap)) => gap == Gap::Unreadable,
         })
 }
@@ -151,7 +202,6 @@ pub fn probe(
         let Some(file) = Provider::parse(name).map(hook_file).transpose()?.flatten() else {
             continue;
         };
-        let agent = file.agent;
         let profiles: Vec<_> = file
             .profiles(environment, rows)
             .into_iter()
@@ -163,60 +213,60 @@ pub fn probe(
         let from_elsewhere = profiles
             .iter()
             .any(|(_, bound, read)| matches!(read, Ok(hooks) if *bound && hooks.ours.is_empty()));
-        let mut gaps: BTreeMap<Gap, Vec<String>> = BTreeMap::new();
-        let (mut assumed, mut claimless) = (Vec::new(), Vec::new());
+        let mut gaps: BTreeMap<Gap, BTreeSet<PathBuf>> = BTreeMap::new();
+        let mut assumptions: BTreeMap<Assumption, BTreeSet<PathBuf>> = BTreeMap::new();
         for (path, bound, read) in profiles {
-            let path = path.display().to_string();
-            let works = bound || from_elsewhere;
             let hooks = match read {
                 Ok(hooks) => hooks,
                 Err((unread, gap)) => {
-                    gaps.entry(gap)
-                        .or_default()
-                        .push(unread.display().to_string());
+                    gaps.entry(gap).or_default().insert(unread);
                     continue;
                 }
             };
+            let works = bound || from_elsewhere;
+            let runs = hooks.switched_off.is_none();
+            if let Some(file) = &hooks.switched_off {
+                gaps.entry(Gap::Disabled).or_default().insert(file.clone());
+            }
             if hooks.ours.is_empty() {
-                if works {
-                    assumed.push(path);
-                } else {
-                    gaps.entry(Gap::Unregistered).or_default().push(path);
+                if !works {
+                    gaps.entry(Gap::Unregistered).or_default().insert(path);
+                } else if runs {
+                    let known = assumptions.entry(Assumption::HooksElsewhere);
+                    known.or_default().insert(path);
                 }
                 continue;
             }
-            let names_host = |(_, command): &(String, String)| command.contains(HOST_VARIABLE);
-            if self_claims && !hooks.ours.iter().any(names_host) {
-                claimless.push(path.clone());
+            let unserved = |event: &&String| hooks.ours.iter().all(|hook| hook.event != **event);
+            let (stood_in, missing): (Vec<_>, Vec<_>) = file
+                .events
+                .iter()
+                .filter(unserved)
+                .cloned()
+                .partition(|event| works && hooks.others.contains(event));
+            let doubts: [(fn(_) -> _, _); 3] = [
+                (Assumption::OtherCommand, (stood_in, [path.clone()].into())),
+                (
+                    Assumption::ShellClaim,
+                    hooks.only(|hook| self_claims && !hook.names_host),
+                ),
+                (Assumption::Matcher, hooks.only(|hook| hook.matched)),
+            ];
+            for (about, (events, files)) in doubts {
+                if !events.is_empty() {
+                    assumptions.entry(about(events)).or_default().extend(files);
+                }
             }
-            let mut missing = file.events.clone();
-            missing.retain(|event| {
-                let has = |hooks: &[(String, String)]| hooks.iter().any(|(of, _)| of == event);
-                !(has(&hooks.ours) || works && has(&hooks.others))
-            });
-            complete |= missing.is_empty() && !hooks.disabled;
-            if hooks.disabled {
-                gaps.entry(Gap::Disabled).or_default().push(path.clone());
-            }
+            complete |= missing.is_empty() && runs;
             if !missing.is_empty() {
-                gaps.entry(Gap::Missing(missing)).or_default().push(path);
+                gaps.entry(Gap::Missing(missing)).or_default().insert(path);
             }
         }
-        if !assumed.is_empty() {
-            notes.push(format!(
-                "{agent}: no hook in {} runs `attention hooks event {name}`, but sessions of it \
-                 were recorded, so its hooks are assumed to come from a wrapper script, a plugin \
-                 or another settings file. If its tabs have gone dark, register the hooks there",
-                assumed.join(", ")
-            ));
-        }
-        if !claimless.is_empty() {
-            notes.push(format!(
-                "{agent}: no hook in {} sets {HOST_VARIABLE}=$PPID, so its sessions are recorded \
-                 only in panes claimed by a shell",
-                claimless.join(", ")
-            ));
-        }
+        notes.extend(
+            assumptions
+                .into_iter()
+                .map(|(assumption, files)| file.note(assumption, files)),
+        );
         unread |= gaps.contains_key(&Gap::Unreadable);
         found |= gaps.keys().any(|gap| *gap != Gap::Unreadable);
         diagnostics.extend(
@@ -234,7 +284,35 @@ pub fn probe(
 }
 
 impl HookFile {
-    fn describe(&self, gap: Gap, files: Vec<String>) -> Diagnostic {
+    fn note(&self, assumption: Assumption, files: BTreeSet<PathBuf>) -> String {
+        let (agent, name) = (self.agent, self.provider.as_str());
+        let files = shown(files).join(", ");
+        match assumption {
+            Assumption::HooksElsewhere => format!(
+                "{agent}: no hook in {files} runs `attention hooks event {name}`, but sessions of \
+                 it were recorded, so its hooks are assumed to come from a wrapper script, a \
+                 plugin or another settings file. If its tabs have gone dark, register the hooks \
+                 there"
+            ),
+            Assumption::OtherCommand(events) => format!(
+                "{agent}: sessions of it were recorded, so the other command that {files} \
+                 registers for {} is assumed to run Attention",
+                events.join(", ")
+            ),
+            Assumption::ShellClaim(events) => format!(
+                "{agent}: the hooks for {} in {files} do not set {HOST_VARIABLE}=$PPID, so they \
+                 record only in panes claimed by a shell",
+                events.join(", ")
+            ),
+            Assumption::Matcher(events) => format!(
+                "{agent}: the hooks for {} in {files} have a matcher; doctor does not check what \
+                 it leaves out",
+                events.join(", ")
+            ),
+        }
+    }
+
+    fn describe(&self, gap: Gap, files: BTreeSet<PathBuf>) -> Diagnostic {
         let (agent, name) = (self.agent, self.provider.as_str());
         let (code, mut message) = match gap {
             Gap::Unregistered => (
@@ -256,11 +334,7 @@ impl HookFile {
             ),
             Gap::Disabled => (
                 DiagnosticCode::HooksDisabled,
-                format!(
-                    "{agent}'s settings file registers Attention's hooks and switches every hook \
-                     off with `disableAllHooks`, so its tabs show nothing unless a project's \
-                     settings switch them on"
-                ),
+                format!("{agent}'s settings file switches {}", self.switch),
             ),
             Gap::NotJson => (
                 DiagnosticCode::RecordInvalid,
@@ -283,7 +357,7 @@ impl HookFile {
         }
         let mut item = Diagnostic::new(code, message)
             .with("provider", name)
-            .with("settings_files", files);
+            .with("settings_files", shown(files));
         if unregistered {
             item.set("setup", format!("{SETUP_GUIDE}#{}", self.setup_section));
         }
@@ -339,24 +413,26 @@ impl HookFile {
     /// The hooks of the profile `folder`, none when there is no file.
     fn hooks(&self, folder: &Path) -> std::result::Result<Hooks, Unread> {
         let path = folder.join(self.file);
-        let text = contents(&path)?.unwrap_or_else(|| "{}".to_owned());
+        let claude = self.provider == Provider::Claude;
+        let text = contents(&path, claude)?.unwrap_or_else(|| "{}".to_owned());
         let mut json = text.as_str();
         // Claude Code 2.1.357 skips a byte-order mark, and takes a blank file as
         // one with no settings.
-        if self.provider == Provider::Claude {
+        if claude {
             json = json.strip_prefix('\u{feff}').unwrap_or(json);
             if json.trim().is_empty() {
                 json = "{}";
             }
         }
-        let settings: Value = serde_json::from_str(json).map_err(|_| (path, Gap::NotJson))?;
-        // agy holds the events under names of the user's choosing, and its form
+        let settings: Value =
+            serde_json::from_str(json).map_err(|_| (path.clone(), Gap::NotJson))?;
+        // agy holds the events in groups named as the user likes, and its form
         // has some hooks outside a matcher group. Whether agy runs a hook
         // written the other way round is not known, so either counts. Claude
         // Code 2.1.357 and Codex (its source at `26ad281f`) skip a hook that is
-        // in no group.
+        // in no group, and one whose `type` is not `command` runs no command.
         let agy = self.provider == Provider::Agy;
-        let named: Vec<&Value> = if agy {
+        let groups: Vec<&Value> = if agy {
             settings
                 .as_object()
                 .into_iter()
@@ -365,73 +441,156 @@ impl HookFile {
         } else {
             vec![&settings["hooks"]]
         };
-        let mut commands = Vec::new();
-        for (event, entries) in named.into_iter().filter_map(Value::as_object).flatten() {
-            for entry in entries.as_array().into_iter().flatten() {
-                let grouped = entry["hooks"].as_array().into_iter().flatten();
-                for hook in grouped.chain(agy.then_some(entry)) {
-                    let Some(command) = hook["command"].as_str() else {
-                        continue;
-                    };
-                    let arguments = hook["args"].as_array().into_iter().flatten();
-                    let words: Vec<&str> = std::iter::once(command)
-                        .chain(arguments.filter_map(Value::as_str))
-                        .collect();
-                    commands.push((event.clone(), words.join(" ")));
+        let mut hooks = Hooks {
+            ours: Vec::new(),
+            others: BTreeSet::new(),
+            switched_off: (claude && settings["disableAllHooks"] == true).then(|| path.clone()),
+        };
+        let entries = groups.into_iter().flat_map(|group| {
+            let off = agy && group["enabled"] == false;
+            let events = group.as_object().into_iter().flatten();
+            events.flat_map(move |(event, entries)| {
+                let entries = entries.as_array().into_iter().flatten();
+                entries.map(move |entry| (event, entry, off))
+            })
+        });
+        for (event, entry, off) in entries {
+            let matcher = entry["matcher"].as_str().unwrap_or_default();
+            let grouped = entry["hooks"].as_array().into_iter().flatten();
+            for hook in grouped.chain(agy.then_some(entry)) {
+                let Some(command) = hook["command"].as_str() else {
+                    continue;
+                };
+                if !agy && hook["type"] != "command" {
+                    continue;
+                }
+                let arguments = hook["args"].as_array().into_iter().flatten();
+                let words: Vec<&str> = std::iter::once(command)
+                    .chain(arguments.filter_map(Value::as_str))
+                    .collect();
+                let command = words.join(" ");
+                let mut calls = self.calls(&command).into_iter();
+                if let Some((_, names_host)) = calls.find(|(called, _)| called == event) {
+                    hooks.ours.push(Hook {
+                        event: event.clone(),
+                        file: path.clone(),
+                        names_host,
+                        matched: !["", "*", ".*"].contains(&matcher),
+                        off,
+                    });
+                } else {
+                    hooks.others.insert(event.clone());
                 }
             }
         }
-        // Codex also takes hooks written in `config.toml` (its source at
-        // `26ad281f`). A line there that runs Attention counts for the event it
-        // names, without reading the TOML around it.
-        if self.provider == Provider::Codex
-            && let Some(text) = contents(&folder.join("config.toml"))?
-        {
-            let lines = text
-                .lines()
-                .filter(|line| !line.trim_start().starts_with('#'));
-            commands.extend(lines.filter_map(|line| {
-                self.attention_event(line)
-                    .map(|event| (event.to_owned(), line.to_owned()))
-            }));
+        if self.provider == Provider::Codex {
+            self.read_codex_config(folder.join("config.toml"), &mut hooks)?;
         }
-        let (ours, others) = commands
-            .into_iter()
-            .partition(|(event, command)| self.attention_event(command) == Some(event));
-        Ok(Hooks {
-            ours,
-            others,
-            disabled: self.provider == Provider::Claude && settings["disableAllHooks"] == true,
-        })
+        if !hooks.only(|hook| hook.off).0.is_empty() {
+            hooks.switched_off = Some(path);
+        }
+        Ok(hooks)
     }
 
-    /// The event that `command` runs `hooks event <provider>` for: the first
+    /// Codex also takes hooks written in `config.toml` (its source at
+    /// `26ad281f`), and a switch for all of them. A line that runs Attention
+    /// counts for each event it names, without reading the TOML around it. The
+    /// switch counts as Codex 0.179.0 writes it, in a `[features]` table, or as
+    /// a dotted key; the old name gives way to the new one.
+    fn read_codex_config(
+        &self,
+        file: PathBuf,
+        hooks: &mut Hooks,
+    ) -> std::result::Result<(), Unread> {
+        let text = one_line_strings(&contents(&file, false)?.unwrap_or_default());
+        let mut table = String::new();
+        let mut settings = BTreeSet::new();
+        for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+            let calls = self.calls(line).into_iter();
+            hooks.ours.extend(calls.map(|(event, names_host)| Hook {
+                event: event.to_owned(),
+                file: file.clone(),
+                names_host,
+                matched: false,
+                off: false,
+            }));
+            let line = line.split('#').next().unwrap_or_default();
+            let bare: String = line.split_whitespace().collect();
+            if bare.starts_with('[') {
+                table = format!("{}.", bare.trim_matches(['[', ']']));
+            } else {
+                settings.insert(format!("{table}{bare}"));
+            }
+        }
+        if settings.contains("features.hooks=false")
+            || settings.contains("features.codex_hooks=false")
+                && !settings.contains("features.hooks=true")
+        {
+            hooks.switched_off = Some(file);
+        }
+        Ok(())
+    }
+
+    /// Each event that `command` runs `hooks event <provider>` for, and whether
+    /// a word before that call names the agent's process. The event is the first
     /// later word that is one, since an option and its value can come between.
-    fn attention_event<'a>(&self, command: &'a str) -> Option<&'a str> {
+    fn calls<'a>(&self, command: &'a str) -> Vec<(&'a str, bool)> {
         let words: Vec<&str> = command
             .split(|c: char| c.is_whitespace() || "'\"`\\;&|<>)".contains(c))
             .filter(|word| !word.is_empty())
             .collect();
-        let start = words
-            .windows(2)
-            .position(|pair| pair == ["hooks", "event"])?;
-        words[start + 2..]
-            .iter()
-            .copied()
-            .skip_while(|word| *word != self.provider.as_str())
-            .find(|word| self.events.iter().any(|event| event == word))
+        let next = |words: &[&str]| words.windows(2).position(|pair| pair == ["hooks", "event"]);
+        let mut calls = Vec::new();
+        let mut rest = words.as_slice();
+        while let Some(start) = next(rest) {
+            let names_host = rest[..start]
+                .iter()
+                .any(|word| word.contains(HOST_VARIABLE));
+            rest = &rest[start + 2..];
+            let event = rest[..next(rest).unwrap_or(rest.len())]
+                .iter()
+                .copied()
+                .skip_while(|word| *word != self.provider.as_str())
+                .find(|word| self.events.iter().any(|event| event == word));
+            calls.extend(event.map(|event| (event, names_host)));
+        }
+        calls
     }
 }
 
+fn shown(files: BTreeSet<PathBuf>) -> Vec<String> {
+    let files = files.iter().map(|file| file.display().to_string());
+    files.collect()
+}
+
+/// The TOML `text` with each multi-line string on one line.
+fn one_line_strings(text: &str) -> String {
+    let joined = |text: &str, quotes: &str| {
+        let parts = text.split(quotes).enumerate();
+        let parts = parts.map(|(at, part)| match at % 2 {
+            0 => part.to_owned(),
+            _ => part.replace('\n', " "),
+        });
+        parts.collect::<Vec<_>>().join("\"")
+    };
+    joined(&joined(text, "\"\"\""), "'''")
+}
+
 /// The file's text, or `None` when there is no file. Only a regular file is
-/// opened: reading a pipe can wait for ever.
-fn contents(path: &Path) -> std::result::Result<Option<String>, Unread> {
-    let unreadable = || (path.to_owned(), Gap::Unreadable);
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => {
-            fs::read_to_string(path).map(Some).map_err(|_| unreadable())
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        _ => Err(unreadable()),
-    }
+/// opened: reading a pipe can wait for ever. Claude Code 2.1.357 takes bytes
+/// that are not UTF-8, which `lossy` reads as it does; Codex refuses them.
+fn contents(path: &Path, lossy: bool) -> std::result::Result<Option<String>, Unread> {
+    let text = match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => fs::read(path).ok().and_then(|bytes| {
+            if lossy {
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            } else {
+                String::from_utf8(bytes).ok()
+            }
+        }),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        _ => None,
+    };
+    text.map(Some)
+        .ok_or_else(|| (path.to_owned(), Gap::Unreadable))
 }
