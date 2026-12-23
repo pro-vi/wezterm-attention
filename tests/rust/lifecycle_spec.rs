@@ -1989,21 +1989,7 @@ fn consumer_guide_lists_every_diagnostic_code() {
 // could then reach the writer out of order.
 #[test]
 fn setup_guide_hook_blocks_register_exactly_the_described_rows() {
-    use wezterm_attention::providers::{HookRegistration, describe_hooks};
     for (provider, heading) in [("claude", "Claude Code hooks"), ("codex", "Codex hooks")] {
-        let described: BTreeMap<String, String> = describe_hooks(provider)
-            .unwrap()
-            .native_hooks
-            .into_iter()
-            .filter(|r| r.registration == HookRegistration::Register)
-            .map(|r| {
-                let args = r.arguments.join(" ");
-                (
-                    r.native_event,
-                    format!("WEZTERM_ATTENTION_HOST_PID=$PPID exec attention {args}"),
-                )
-            })
-            .collect();
         let registered: BTreeMap<String, String> = setup_json_block(heading)["hooks"]
             .as_object()
             .unwrap_or_else(|| panic!("{heading}: no hooks object"))
@@ -2012,15 +1998,7 @@ fn setup_guide_hook_blocks_register_exactly_the_described_rows() {
                 let [group] = groups.as_array().map(Vec::as_slice).unwrap_or_default() else {
                     panic!("{heading}/{ev}: expected one matcher group");
                 };
-                let [hook] = group
-                    .as_object()
-                    .filter(|g| g.len() == 1)
-                    .and_then(|g| g["hooks"].as_array())
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                else {
-                    panic!("{heading}/{ev}: expected one hook and nothing else");
-                };
+                let hook = only_grouped_hook(group, &["hooks"], &format!("{heading}/{ev}"));
                 assert_eq!(obj_keys(hook), ["command", "type"], "{heading}/{ev}");
                 assert_eq!(hook["type"], "command", "{heading}/{ev}");
                 (
@@ -2029,8 +2007,73 @@ fn setup_guide_hook_blocks_register_exactly_the_described_rows() {
                 )
             })
             .collect();
-        assert_eq!(registered, described, "{heading}");
+        assert_eq!(registered, described_commands(provider), "{heading}");
     }
+
+    // `agy` nests its events under one named hook. A tool event takes a matcher
+    // group, every other event a flat handler list, and each handler carries a
+    // timeout.
+    let heading = "Antigravity CLI (`agy`) hooks";
+    let block = setup_json_block(heading);
+    assert_eq!(obj_keys(&block), ["wezterm-attention"], "{heading}");
+    let registered: BTreeMap<String, String> = block["wezterm-attention"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{heading}: no named hook object"))
+        .iter()
+        .map(|(ev, entries)| {
+            let context = format!("{heading}/{ev}");
+            let [entry] = entries.as_array().map(Vec::as_slice).unwrap_or_default() else {
+                panic!("{context}: expected one entry");
+            };
+            let hook = if matches!(ev.as_str(), "PreToolUse" | "PostToolUse") {
+                let hook = only_grouped_hook(entry, &["hooks", "matcher"], &context);
+                assert_eq!(entry["matcher"], "*", "{context}");
+                hook
+            } else {
+                entry
+            };
+            assert_eq!(obj_keys(hook), ["command", "timeout", "type"], "{context}");
+            assert_eq!(hook["type"], "command", "{context}");
+            assert_eq!(hook["timeout"], 15, "{context}");
+            (
+                ev.clone(),
+                hook["command"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(registered, described_commands("agy"), "{heading}");
+}
+
+/// Each event `provider` is to register, with the command the guide gives it.
+fn described_commands(provider: &str) -> BTreeMap<String, String> {
+    use wezterm_attention::providers::{HookRegistration, describe_hooks};
+    describe_hooks(provider)
+        .unwrap()
+        .native_hooks
+        .into_iter()
+        .filter(|r| r.registration == HookRegistration::Register)
+        .map(|r| {
+            let args = r.arguments.join(" ");
+            (
+                r.native_event,
+                format!("WEZTERM_ATTENTION_HOST_PID=$PPID exec attention {args}"),
+            )
+        })
+        .collect()
+}
+
+/// The one hook of a matcher group that holds `keys` and nothing else.
+#[track_caller]
+fn only_grouped_hook<'a>(group: &'a Value, keys: &[&str], context: &str) -> &'a Value {
+    assert_eq!(obj_keys(group), keys, "{context}");
+    let [hook] = group["hooks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        panic!("{context}: expected one hook and nothing else");
+    };
+    hook
 }
 
 #[test]

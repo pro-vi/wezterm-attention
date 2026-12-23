@@ -787,4 +787,8 @@ other removal a writer makes follows the same rule without a diagnostic: a new c
 the pane's absence probe, and a clear's removal of a review or activity record, keep the target
 below a symlinked directory, and the claim or the clear is still written.
 
-Binding-history caps are calculated separately for each realm.
+Binding history is every ended binding that is no longer its pane's current one. `sweep` selects
+each one that ended more than 30 days ago. Where one realm holds more than 500, it also selects the
+earliest-ended ones over 500, however recently they ended. Only `sweep --apply` removes anything.
+A binding directory with a file `sweep` does not recognise is kept, and still counts toward the 500.
+A binding whose records or end time `sweep` cannot read is neither counted nor removed.

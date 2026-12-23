@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **The documentation no longer tells you to turn polling off when your config has its own `update-status` handler.** WezTerm runs every handler registered for the event, so yours and the plugin's work side by side. `examples/wezterm.lua` now uses the default polling. `auto_poll = false` stays for a config that wants to choose when polling happens. See [Existing update-status handler?](docs/configuration.md#existing-update-status-handler).
+
 ## 1.22.0 — 2026-12-23
 
 ### Added

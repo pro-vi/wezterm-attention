@@ -145,12 +145,15 @@ The tab's `type`, `color`, `source`, `label`, `provider`, `binding_health`, `tur
 
 ## Existing update-status handler?
 
-By default, the plugin registers its own `update-status` handler to poll pane records. If you already have one (e.g., for a git status bar), use manual polling instead:
+Keep it as it is. By default, the plugin registers its own `update-status` handlers, and yours (for a git status bar, say) runs beside them: WezTerm calls every handler registered for an event, in the order they were registered.
+
+One case stops the plugin. A handler that returns `false` stops every handler registered after it, so one registered before `apply_to_config` that returns `false` stops the plugin's polling. Register it after that call, or do not return `false` from it. Checked on WezTerm 20260905-195314-b99b1ca2 and in its documentation for [`wezterm.on`](https://wezterm.org/config/lua/wezterm/on.html).
+
+To decide yourself when polling happens, switch the plugin's poller off and call `attention.poll` from your handler:
 
 ```lua
 attention.apply_to_config(config, { auto_poll = false })
 
--- Then in your existing update-status handler:
 wezterm.on('update-status', function(window, pane)
   attention.poll(window, { active_pane = pane })  -- redraw transport when no current pane is available
   -- ... your git status bar, battery, etc.

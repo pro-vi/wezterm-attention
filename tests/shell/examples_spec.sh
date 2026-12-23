@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
 # Loads examples/wezterm.lua in a real WezTerm config evaluation
 # (`wezterm show-keys`, which opens no window and touches no mux), with this
-# checkout's plugin in place of the plugin download, then runs its
-# update-status handler once.
+# checkout's plugin in place of the plugin download, then emits update-status
+# once, so WezTerm runs the plugin's handlers and the example's.
 set -u
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -23,22 +23,19 @@ wezterm.plugin.require = function(url)
   assert(url:find("wezterm-attention", 1, true), "the example loads only this plugin: " .. url)
   return attention
 end
-local handlers = {}
-local register = wezterm.on
-wezterm.on = function(name, handler)
-  handlers[name] = handler
-  return register(name, handler)
-end
 -- wezterm-mux-server reads the same config, and its Lua has no gui module.
 if os.getenv("ATTENTION_EXAMPLE_NO_GUI") then wezterm.gui = nil end
 local ok, config = pcall(dofile, root .. "/examples/wezterm.lua")
 result:write("loaded=", tostring(ok), "\n")
 if not ok then result:write("error=", tostring(config), "\n"); result:close(); error(config) end
 local window, pane = {}, {}
+function window.set_right_status(self, text)
+  result:write("status=", tostring(self == window and text ~= ""), "\n")
+end
 attention.poll = function(polled, opts)
   result:write("polled=", tostring(polled == window and opts.active_pane == pane), "\n")
 end
-local ran, problem = pcall(handlers["update-status"], window, pane)
+local ran, problem = pcall(wezterm.emit, "update-status", window, pane)
 result:write("update_status=", tostring(ran), " ", tostring(problem), "\n")
 result:close()
 return config
@@ -73,8 +70,10 @@ name="the example keeps the plugin's Alt+B binding"
 check grep -q "^    { key = 'b', mods = 'ALT', " "$scratch/keys"
 name="the example keeps the plugin's Alt+M binding"
 check grep -q "^    { key = 'm', mods = 'ALT', " "$scratch/keys"
-name="the example's update-status handler polls with the event pane"
-check sh -c 'grep -q "^polled=true$" "$1" && grep -q "^update_status=true" "$1"' _ "$scratch/result"
+name="one update-status polls once, with the event pane"
+check sh -c '[ "$(grep -c "^polled=" "$1")" -eq 1 ] && grep -q "^polled=true$" "$1"' _ "$scratch/result"
+name="the example's own update-status handler runs beside the poll"
+check sh -c 'grep -q "^status=true$" "$1" && grep -q "^update_status=true" "$1"' _ "$scratch/result"
 
 load_example ATTENTION_EXAMPLE_NO_GUI=1
 name="the example config loads where WezTerm has no gui module, as in the mux server"

@@ -1,5 +1,5 @@
 -- WezTerm config with the wezterm-attention plugin: its options, the view
--- callback, and a poll from the config's own update-status handler.
+-- callback, and the config's own update-status handler beside the plugin's.
 -- Add your own keys, theme and status bar around it.
 
 local wezterm = require("wezterm")
@@ -23,19 +23,17 @@ end
 -- Adds the Alt+B review toggle and the Alt+M mute toggle to config.keys, so a
 -- config that assigns config.keys does so before this call.
 attention.apply_to_config(config, {
-  -- This config polls from its own update-status handler below.
-  auto_poll = false,
   -- Optional provider suffix, for example " · Claude".
   show_provider = true,
   on_view_change = follow_up and follow_up.on_view_change or nil,
 })
 
-wezterm.on("update-status", function(window, pane)
-  -- Poll attention markers manually; the plugin still owns tab formatting.
-  -- Passing the event pane gives older WezTerm builds a compatibility
-  -- transport for redraws. Current builds resolve the active pane at use time.
-  attention.poll(window, { active_pane = pane })
-  -- The rest of your status bar goes here.
+-- The plugin polls from its own update-status handler, and WezTerm calls this
+-- one after it. A handler registered before apply_to_config must not return
+-- false, which would stop the plugin's.
+wezterm.on("update-status", function(window, _pane)
+  -- Your status bar goes here.
+  window:set_right_status(wezterm.strftime("%H:%M "))
 end)
 
 return config

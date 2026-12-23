@@ -194,7 +194,8 @@ baseline_binary=${ATTENTION_BASELINE_RUST:-}
 # records as the candidate; an earlier one writes a third of the bytes and the
 # ratio below would score that difference instead of a regression. It still
 # keeps one record per sub-agent where the candidate keeps one children.json. No branch
-# that every clone has contains it.
+# need contain it: the tag hook-latency-baseline marks it, so a clone that has that
+# tag has the commit.
 baseline_commit=01c4a43445ac4f583a5a8932cef22965aaa8f0cf
 if [ -z "$baseline_binary" ] && git cat-file -e "$baseline_commit^{commit}" 2>/dev/null; then
   mkdir "$gate_scratch/baseline"
@@ -214,7 +215,7 @@ if [ -n "$baseline_binary" ]; then
   python3 tests/python/measure.py --baseline-rust "$baseline_binary" --rust-binary "$candidate_binary" \
     --candidate-quiet-check "$gate_scratch/quiet-check"
 else
-  printf 'gate: performance comparison SKIPPED (commit %s is not in this clone; fetch a ref that contains it, or set ATTENTION_BASELINE_RUST to a build of it)\n' \
+  printf 'gate: performance comparison SKIPPED (commit %s is not in this clone; fetch the tag hook-latency-baseline, or set ATTENTION_BASELINE_RUST to a build of it)\n' \
     "$baseline_commit"
 fi
 
