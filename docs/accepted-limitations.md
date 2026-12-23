@@ -701,6 +701,25 @@ from a tool event would need a binding without one, which the record contract
 does not have. `attention doctor`'s `claude_sessions` probe names each running
 interactive Claude Code session in a listed pane that has no current binding.
 
+## Doctor judges hooks by the files it reads
+
+`attention doctor`'s `hooks` probe reads one user-level place per agent and
+runs nothing, so some of its answers are weaker than they look:
+
+- An agent counts as having run in a profile folder once the folder holds an
+  entry the agent makes itself: `sessions` or `projects` for Claude Code
+  (2.1.357), `installation_id` or `sessions` for Codex (0.179.0),
+  `antigravity-cli` for `agy` (1.6.3). An agent you no longer use is still
+  reported until that folder is gone.
+- A binding recorded from a profile counts as proof that its hooks work.
+  Hooks removed after that are not reported until `attention sweep --apply`
+  removes the binding.
+- Before an agent's first binding, hooks that only a wrapper script, a plugin,
+  or managed or project settings run are reported as not registered.
+- A hook Codex skips because it is not approved, and hooks switched off by
+  `disableAllHooks` (Claude Code's hooks page, read 2026-12-23), look
+  registered.
+
 ## An agent that claimed its own pane can leave its last activity behind
 
 In a pane an agent claimed for itself, the shell integration's prompt hook

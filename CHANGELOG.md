@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **`attention doctor` says when an agent's hooks are not registered.** A new `hooks` probe reads the file each agent takes its hooks from: Claude Code's `settings.json`, Codex's `hooks.json` and `config.toml`, and `agy`'s `config/hooks.json`. It covers the default profile folder, the one `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names, and each one a binding was recorded from. An agent that has run there without Attention's hooks is reported as `hooks_unregistered`, a new diagnostic code, with `context.provider`, `context.settings_files`, `context.setup` (a link to the lines to add) and, when only some events are missing, `context.missing_events`. Before, doctor said `ok`. An agent whose bindings show that its hooks work is not reported when a wrapper script, a plugin or another settings file runs them. Codex skips a hook until you approve it in `/hooks`; doctor cannot see that, and says so. Pi is not checked, because it loads Attention as an extension. See [accepted limitations](docs/accepted-limitations.md#doctor-judges-hooks-by-the-files-it-reads).
+
 ### Changed
 
 - **The documentation no longer tells you to turn polling off when your config has its own `update-status` handler.** WezTerm runs every handler registered for the event, so yours and the plugin's work side by side. `examples/wezterm.lua` now uses the default polling. `auto_poll = false` stays for a config that wants to choose when polling happens. See [Existing update-status handler?](docs/configuration.md#existing-update-status-handler).

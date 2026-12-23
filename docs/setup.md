@@ -45,7 +45,7 @@ The launcher follows the link to find its checkout, so it works from anywhere on
 
 **After every `wezterm.plugin.update_all()`, run `install-cli.sh` again.** Updating replaces the Lua files with the newest commit on the repository's default branch, and leaves the previously built command in place, so the plugin can run ahead of the writer.
 
-Then register the [Claude Code](#claude-code-hooks), [Codex](#codex-hooks) and [Antigravity CLI](#antigravity-cli-agy-hooks) hooks. On macOS that is enough: an agent's first session start claims its pane by itself, so zsh needs no claim step. Bash still claims each agent command it starts, and on Linux a shell claim is the only way to claim; [Mux setup](mux-setup.md) covers both shells. See [Record contract](record-contract.md) for precedence and [Mux pane moves](mux-pane-moves.md) before moving the final pane out of a server tab.
+Then register the [Claude Code](#claude-code-hooks), [Codex](#codex-hooks) and [Antigravity CLI](#antigravity-cli-agy-hooks) hooks. `attention doctor` names the events a settings file still lacks. On macOS that is enough: an agent's first session start claims its pane by itself, so zsh needs no claim step. Bash still claims each agent command it starts, and on Linux a shell claim is the only way to claim; [Mux setup](mux-setup.md) covers both shells. See [Record contract](record-contract.md) for precedence and [Mux pane moves](mux-pane-moves.md) before moving the final pane out of a server tab.
 
 ### Using your own clone instead
 

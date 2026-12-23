@@ -112,7 +112,8 @@ fn runtime_manifest_bytes() -> Result<Vec<u8>> {
 }
 
 /// `attention doctor` as run from a process with `environment`. Only
-/// `WEZTERM_UNIX_SOCKET`, `WEZTERM_PANE` and `HOME` are read from it.
+/// `WEZTERM_UNIX_SOCKET`, `WEZTERM_PANE`, `HOME`, `CLAUDE_CONFIG_DIR` and
+/// `CODEX_HOME` are read from it.
 ///
 /// A probe that found nothing to check says `unobserved`, never `healthy`: a
 /// setup with no state, no claims and no pane passes every check vacuously,
@@ -129,7 +130,7 @@ pub fn doctor_with_environment(
     let listed_once = panes.map(ListOncePerSocket::new);
     let panes = listed_once.as_ref().map(|panes| panes as &dyn PaneLister);
     let mut diagnostics = Vec::new();
-    let mut probes = Vec::with_capacity(11);
+    let mut probes = Vec::with_capacity(12);
     let mut unobserved = Vec::new();
     let mut push_probe = |name: &'static str, status: &'static str| {
         probes.push(json!({"name": name, "status": status}));
@@ -280,10 +281,16 @@ pub fn doctor_with_environment(
         }
     };
     push_probe("checks", checks_status);
+    let (hooks_status, hooks_note) =
+        crate::hook_files::probe(environment, &rows, &mut diagnostics)?;
+    push_probe("hooks", hooks_status);
+    if let (Some(note), Some(probe)) = (hooks_note, probes.last_mut()) {
+        probe["note"] = json!(note);
+    }
     diagnostics.extend(state_diagnostics);
     Ok((
         json!({
-            "scope": ["state_files","socket","processes","permissions","versions","environment","codex_server","codex_rollout","claude_status","claude_sessions","checks"],
+            "scope": ["state_files","socket","processes","permissions","versions","environment","codex_server","codex_rollout","claude_status","claude_sessions","checks","hooks"],
             "unobserved": unobserved, "probes": probes,
             "bindings_scanned": rows.len(), "checks": checks,
             "manifest": {

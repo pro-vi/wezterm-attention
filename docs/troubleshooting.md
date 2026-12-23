@@ -1,7 +1,8 @@
 # Troubleshooting
 
 **Indicators not showing?**
-- Run `attention doctor`: it checks the state directory's permissions and records, the mux socket, the pane's environment, agent processes and the command's version, whether a Codex shared server is running for hooks that call Attention, whether each running Codex session writes the rollout at its path (on macOS), and whether each running Claude Code session in a pane is bound.
+- Run `attention doctor`: it checks whether each agent's settings file registers Attention's hooks, the state directory's permissions and records, the mux socket, the pane's environment, agent processes and the command's version, whether a Codex shared server is running for hooks that call Attention, whether each running Codex session writes the rollout at its path (on macOS), and whether each running Claude Code session in a pane is bound.
+- `attention doctor` reports `hooks_unregistered`: the files in `context.settings_files` do not register the agent's hooks, or lack the ones in `context.missing_events`. Add the lines from the section of [Setup](setup.md) that `context.setup` links, then start a new session of the agent. For Codex, also open `/hooks` and approve each new hook: Codex skips it until you do, and doctor cannot see whether you have.
 - If the window is attached to a mux server (`wezterm connect`, a unix domain), check the pane publishes its identity: `wezterm cli list --format json` shows the server-side pane id, and the pane must emit it as the `WEZTERM_PANE` user var. See [Publishing the pane id](tab-bar.md#publishing-the-pane-id). Without it the plugin deliberately does nothing for that pane.
 - Check the plugin found the command: without it the WezTerm log says `libexec/attention-rs is missing`, and nothing is recorded.
 - Ensure your hooks write to the same state directory as the plugin's `dir` setting (see [Configure](configuration.md#options) for the order).

@@ -58,6 +58,7 @@ diagnostic_codes! {
     OutsidePane => "outside_pane",
     StateRootMissing => "state_root_missing",
     TranscriptReplaced => "transcript_replaced",
+    HooksUnregistered => "hooks_unregistered",
 }
 
 impl fmt::Display for DiagnosticCode {

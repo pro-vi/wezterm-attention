@@ -312,13 +312,9 @@ fn doctor_reports_whether_running_claude_sessions_status_files_are_understood() 
     assert_eq!(found.context.get("reason"), Some(&json!("other_session")));
 }
 
-/// As of Claude Code 2.1.300 a session started with `CLAUDE_CONFIG_DIR` keeps
-/// its status file there, and its binding records that directory.
-#[test]
-fn doctor_reads_a_claude_session_s_file_in_its_configuration_directory() {
-    let setup = Setup::new();
-    setup.claim();
-    let config = setup._scratch.0.join("claude-config");
+/// Binds session-a as a Claude Code session started with `CLAUDE_CONFIG_DIR`
+/// naming `profile`.
+fn bind_in_profile(setup: &Setup, profile: &Path) {
     setup
         .apply_event_in(
             &setup.env,
@@ -326,10 +322,20 @@ fn doctor_reads_a_claude_session_s_file_in_its_configuration_directory() {
             "SessionStart",
             &json!({"session_id": "session-a", "cwd": "/tmp/project",
                     "hook_event_name": "SessionStart", "source": "startup"}),
-            &BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), config.display().to_string())]),
+            &BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), profile.display().to_string())]),
             200,
         )
         .expect("bind");
+}
+
+/// As of Claude Code 2.1.300 a session started with `CLAUDE_CONFIG_DIR` keeps
+/// its status file there, and its binding records that directory.
+#[test]
+fn doctor_reads_a_claude_session_s_file_in_its_configuration_directory() {
+    let setup = Setup::new();
+    setup.claim();
+    let config = setup._scratch.0.join("claude-config");
+    bind_in_profile(&setup, &config);
     record_host(&setup, "claude", "session-a", HOST_PID);
     write_status(&config, &status_file("idle"));
     assert_probe(
@@ -543,4 +549,279 @@ fn doctor_lists_the_checks_registered_in_checks_json() {
     assert_probe(&result, "checks", "finding");
     assert_eq!(result["checks"], json!([]));
     assert_diagnostic_at(&diagnostics, DiagnosticCode::RecordInvalid, &root, &path);
+}
+
+/// Each agent that reads a hook file: an entry its own run leaves in the home
+/// directory, one a dotfiles or skills manager can make without it, and the
+/// file.
+const HOOK_FILES: [(&str, &str, &str, &str); 3] = [
+    (
+        "claude",
+        ".claude/sessions",
+        ".claude/skills",
+        ".claude/settings.json",
+    ),
+    (
+        "codex",
+        ".codex/installation_id",
+        ".codex/AGENTS.md",
+        ".codex/hooks.json",
+    ),
+    (
+        "agy",
+        ".gemini/antigravity-cli",
+        ".gemini/config/skills",
+        ".gemini/config/hooks.json",
+    ),
+];
+
+/// The hook lines docs/setup.md gives under the heading `link` points at.
+#[track_caller]
+fn setup_guide_hooks(link: &Value) -> Value {
+    let (page, anchor) = link.as_str().unwrap().split_once('#').expect("an anchor");
+    assert!(page.ends_with("/docs/setup.md"), "{page}");
+    let section = include_str!("../../../docs/setup.md")
+        .split("\n## ")
+        .find(|section| {
+            let heading = section.lines().next().unwrap().to_lowercase();
+            let slug: String = heading
+                .replace(' ', "-")
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            slug == anchor
+        })
+        .unwrap_or_else(|| panic!("docs/setup.md has no section #{anchor}"));
+    let block = section.split("```json\n").nth(1).expect("a JSON block");
+    serde_json::from_str(block.split("\n```").next().unwrap()).expect("JSON")
+}
+
+fn claude_guide_hooks() -> Value {
+    setup_guide_hooks(&json!("/docs/setup.md#claude-code-hooks"))
+}
+
+fn hook_line(command: &str) -> Value {
+    json!([{"hooks": [{"type": "command", "command": command}]}])
+}
+
+/// The hooks probe of `result`.
+fn hooks_probe(result: &Value) -> &Value {
+    let probes = result["probes"].as_array().unwrap();
+    probes.iter().find(|p| p["name"] == "hooks").unwrap()
+}
+
+/// A tab stays dark when nothing registered the agent's hooks, so doctor says
+/// so for an agent that has run here, and links lines that satisfy it. A
+/// folder another tool made for an agent that never ran is not such an agent.
+#[test]
+fn doctor_names_an_agent_that_has_run_and_registers_no_attention_hook() {
+    for (provider, made_by_a_run, made_by_another, file) in HOOK_FILES {
+        let setup = Setup::new();
+        let home = &setup._scratch.0;
+        let settings = home.join(file);
+        let check = |expected: &str| {
+            let (result, diagnostics) = setup.doctor();
+            assert_probe(&result, "hooks", expected);
+            (result, diagnostics)
+        };
+        fs::create_dir_all(home.join(made_by_another)).unwrap();
+        let (result, diagnostics) = check("unobserved");
+        assert!(diagnostics.is_empty(), "{provider}: {diagnostics:?}");
+        assert_scope_includes(&result, "hooks");
+
+        fs::create_dir_all(home.join(made_by_a_run)).unwrap();
+        let mut link = Value::Null;
+        for contents in [
+            None,
+            Some(json!({})),
+            Some(json!({"hooks": {"Stop": hook_line("say done")}})),
+        ] {
+            if let Some(contents) = contents {
+                write_json(&settings, &contents);
+            }
+            let (_, diagnostics) = check("finding");
+            let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::HooksUnregistered);
+            link = found.context["setup"].clone();
+            assert_eq!(
+                json!(found.context),
+                json!({"provider": provider, "settings_files": [settings], "setup": link}),
+            );
+            assert_eq!(
+                found.message.contains("doctor cannot see"),
+                provider == "codex",
+                "approval is Codex's alone: {}",
+                found.message
+            );
+        }
+        let (code, response) = setup.cli_outside_with_script("printf '[]\\n'", &["doctor"]);
+        assert_eq!(
+            (code, &response["status"]),
+            (Some(0), &json!("findings")),
+            "{response}"
+        );
+
+        write_json(&settings, &setup_guide_hooks(&link));
+        let (result, diagnostics) = check("healthy");
+        assert!(diagnostics.is_empty(), "{provider}: {diagnostics:?}");
+        let note = hooks_probe(&result).get("note").and_then(Value::as_str);
+        assert_eq!(
+            note.is_some_and(|note| note.contains("/hooks") && note.contains("cannot see")),
+            provider == "codex",
+            "healthy says nothing of approval: {result}"
+        );
+    }
+}
+
+/// A merge that lost some lines is named by the events it lost: those with no
+/// hook, another program's hook, or a line that names another event.
+#[test]
+fn doctor_names_the_events_a_hook_file_does_not_register() {
+    let setup = Setup::new();
+    let home = &setup._scratch.0;
+    let missing = |expected: &[&str]| {
+        let (result, diagnostics) = setup.doctor();
+        if expected.is_empty() {
+            assert_probe(&result, "hooks", "healthy");
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            return;
+        }
+        assert_probe(&result, "hooks", "finding");
+        let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::HooksUnregistered);
+        assert_eq!(found.context["missing_events"], json!(expected));
+    };
+    fs::create_dir_all(home.join(".claude/sessions")).unwrap();
+    let mut settings = claude_guide_hooks();
+    let hooks = settings["hooks"].as_object_mut().unwrap();
+    hooks.remove("SessionEnd");
+    hooks["Stop"] = hook_line("say done");
+    hooks["SubagentStart"] = hook_line("exec attention hooks event claude SubagentStop");
+    // Another form of a registered line: options first, and no shell.
+    hooks["PreToolUse"] = json!([{"matcher": "*", "hooks": [{"type": "command",
+        "command": "/opt/attention", "args": ["hooks", "event", "--debug", "claude", "PreToolUse"]}]}]);
+    write_json(&home.join(".claude/settings.json"), &settings);
+    missing(&["SessionEnd", "Stop", "SubagentStart"]);
+    fs::remove_dir_all(home.join(".claude")).unwrap();
+
+    // Codex reads hooks from `config.toml` too.
+    let codex = home.join(".codex");
+    fs::create_dir_all(codex.join("sessions")).unwrap();
+    let mut settings = setup_guide_hooks(&json!("/docs/setup.md#codex-hooks"));
+    settings["hooks"].as_object_mut().unwrap().remove("Stop");
+    write_json(&codex.join("hooks.json"), &settings);
+    let inline = "[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"attention hooks event codex Stop\"\n";
+    write_bytes(
+        &codex.join("config.toml"),
+        inline.replace("command = \"a", "# command = \"a"),
+    );
+    missing(&["Stop"]);
+    write_bytes(&codex.join("config.toml"), inline);
+    missing(&[]);
+}
+
+/// A binding shows that its profile's hooks reach Attention, so a line doctor
+/// does not recognise there is no finding, nor is a file with none, which means
+/// the hooks come from somewhere that can serve the other profiles too.
+#[test]
+fn doctor_reports_no_hook_gap_that_a_binding_contradicts() {
+    let mut setup = Setup::bound();
+    let settings = setup._scratch.0.join(".claude/settings.json");
+    let other = setup._scratch.0.join("other-profile");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::create_dir_all(other.join("projects")).unwrap();
+    setup
+        .env
+        .insert("CLAUDE_CONFIG_DIR".into(), other.display().to_string());
+    let silent = |expected: &str| {
+        let (result, diagnostics) = setup.doctor();
+        assert_probe(&result, "hooks", expected);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    };
+    silent("unobserved");
+    write_json(
+        &settings,
+        &json!({"hooks": {"Stop": hook_line("~/bin/on-event.sh")}}),
+    );
+    silent("unobserved");
+
+    write_json(&other.join("settings.json"), &claude_guide_hooks());
+    let mut hooks = claude_guide_hooks();
+    hooks["hooks"]["Stop"] = hook_line("~/bin/on-event.sh");
+    write_json(&settings, &hooks);
+    silent("healthy");
+
+    // An event with no hook at all is missing, bound or not, and a profile
+    // whose own file registers its hooks says nothing for another profile.
+    hooks["hooks"].as_object_mut().unwrap().remove("Stop");
+    write_json(&settings, &hooks);
+    fs::remove_file(other.join("settings.json")).unwrap();
+    let (result, diagnostics) = setup.doctor();
+    assert_probe(&result, "hooks", "finding");
+    let found: Vec<_> = diagnostics_of(&diagnostics, DiagnosticCode::HooksUnregistered)
+        .into_iter()
+        .map(|item| {
+            (
+                item.context["settings_files"].clone(),
+                item.context.get("missing_events").cloned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (json!([other.join("settings.json")]), None),
+            (json!([settings]), Some(json!(["Stop"]))),
+        ]
+    );
+}
+
+/// Every profile in use is read: the default, the one the environment names
+/// and one a binding was recorded from. Those with the same gap share one
+/// diagnostic, and a profile spelled two ways is named once.
+#[test]
+fn doctor_reports_a_hook_gap_profiles_share_once() {
+    let setup = Setup::new();
+    setup.claim();
+    let home = &setup._scratch.0;
+    let bound = home.join("a-bound");
+    let named = home.join("b-named");
+    let link = home.join("c-link");
+    bind_in_profile(&setup, &bound);
+    let mut hooks = claude_guide_hooks();
+    hooks["hooks"].as_object_mut().unwrap().remove("Stop");
+    let default = home.join(".claude");
+    for profile in [&bound, &named, &default] {
+        fs::create_dir_all(profile.join("sessions")).unwrap();
+        write_json(&profile.join("settings.json"), &hooks);
+    }
+    std::os::unix::fs::symlink(&default, &link).unwrap();
+    let files_with = |config_dir: &Path| {
+        let mut env = setup.env.clone();
+        env.insert("CLAUDE_CONFIG_DIR".into(), config_dir.display().to_string());
+        let (_, diagnostics) = setup.doctor_with(&env, &setup.processes, &SystemProcessInspector);
+        let found = assert_single_diagnostic(&diagnostics, DiagnosticCode::HooksUnregistered);
+        assert_eq!(found.context["missing_events"], json!(["Stop"]));
+        found.context["settings_files"].as_array().unwrap().len()
+    };
+    assert_eq!(files_with(&named), 3);
+    assert_eq!(files_with(&link), 2);
+}
+
+/// A hook file doctor cannot read or parse is named as that, never as one with
+/// no hooks, even where a binding shows an earlier version of it worked.
+#[test]
+fn doctor_says_when_it_cannot_tell_what_a_hook_file_registers() {
+    let setup = Setup::bound();
+    let settings = setup._scratch.0.join(".claude/settings.json");
+    let check = |expected: &str, code: DiagnosticCode| {
+        let (result, diagnostics) = setup.doctor();
+        assert_probe(&result, "hooks", expected);
+        let found = assert_single_diagnostic(&diagnostics, code);
+        assert_eq!(found.context["settings_files"], json!([settings]));
+        assert_no_diagnostic(&diagnostics, DiagnosticCode::HooksUnregistered);
+    };
+    write_bytes(&settings, r#"{"hooks": {"Stop": [}"#);
+    check("finding", DiagnosticCode::RecordInvalid);
+    fs::remove_file(&settings).unwrap();
+    fs::create_dir(&settings).unwrap();
+    check("unavailable", DiagnosticCode::ProbeUnavailable);
 }
