@@ -613,10 +613,12 @@ fn hooks_probe(result: &Value) -> &Value {
 /// A tab stays dark when nothing registered the agent's hooks, so doctor says
 /// so for an agent that has run here, and links lines that satisfy it. A
 /// folder another tool made for an agent that never ran is not such an agent.
+/// The shell has claimed the pane: on Linux doctor reports one nobody claimed.
 #[test]
 fn doctor_names_an_agent_that_has_run_and_registers_no_attention_hook() {
     for (provider, made_by_a_run, made_by_another, file) in HOOK_FILES {
         let setup = Setup::new();
+        setup.claim();
         let home = &setup._scratch.0;
         let settings = home.join(file);
         let check = |expected: &str| {
@@ -673,10 +675,12 @@ fn doctor_names_an_agent_that_has_run_and_registers_no_attention_hook() {
 }
 
 /// A merge that lost some lines is named by the events it lost: those with no
-/// hook, another program's hook, or a line that names another event.
+/// hook, another program's hook, or a line that names another event. The shell
+/// has claimed the pane: on Linux doctor reports one nobody claimed.
 #[test]
 fn doctor_names_the_events_a_hook_file_does_not_register() {
     let setup = Setup::new();
+    setup.claim();
     let home = &setup._scratch.0;
     let missing = |expected: &[&str]| {
         let (result, diagnostics) = setup.doctor();
