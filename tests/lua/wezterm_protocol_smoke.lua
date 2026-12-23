@@ -75,7 +75,7 @@ end
     pane.get_title = function() error("disabled title fallback sampled a title") end
     local window = { window_id = function() return 91002 end, is_focused = function() return false end,
       mux_window = function() return { tabs = function() return {{panes = function() return {pane} end}} end } end }
-    local poll_options = { now_unix_ns = "99999999999999999999", call_after = function() end, gui_windows = {window} }
+    local poll_options = { now_unix_ns = "99999999999999999999", call_after = function() end, gui_windows = {window}, fresh = true }
     callback_instance.poll(window, poll_options)
     callback_instance.poll(window, poll_options)
     assert(#deliveries == 1 and deliveries[1].kind == "initial" and deliveries[1].window_id == 91002,

@@ -744,12 +744,12 @@ return function(context)
 
   -- Every wire field is fixed-width, so the writer's value is a few hundred
   -- bytes. A user var is whatever the pane last printed, though, and it is read
-  -- on every poll; this bound stops a printed megabyte from being scanned each
-  -- time while leaving room for any whitespace a JSON encoder might add.
+  -- whenever the pane is; this bound stops a printed megabyte from being scanned
+  -- each time while leaving room for any whitespace a JSON encoder might add.
   local wire_max_bytes = 4096
 
-  -- Every pane's user var is parsed on every poll, and it changes only when the
-  -- pane publishes again. The answer depends on nothing but the text, so it is
+  -- A pane's user var is parsed whenever the pane is read, and it changes only
+  -- when the pane publishes again. The answer depends on nothing but the text, so it is
   -- kept per text; the table is emptied when it grows past any plausible
   -- number of panes rather than tracking which texts are still in use.
   local parsed_wires, parsed_wire_count = {}, 0
@@ -993,10 +993,10 @@ return function(context)
   end
 
   -- The bytes, and the kind they were parsed as, that each parsed record came
-  -- from. A poll reads every record of every pane again, and nearly all of them
-  -- are unchanged since the last poll; handing back the previous record for the
+  -- from. Reading a pane reads all its records again, and nearly all of them
+  -- are unchanged since the last time; handing back the previous record for the
   -- same bytes skips the parse and validation, which for a full lifecycle
-  -- snapshot is most of what a poll costs. Weak keys: a record nobody holds any
+  -- snapshot is most of what the read costs. Weak keys: a record nobody holds any
   -- more takes its bytes with it.
   local record_source_text = setmetatable({}, { __mode = "k" })
   local record_source_kind = setmetatable({}, { __mode = "k" })

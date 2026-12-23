@@ -9,6 +9,7 @@
 
 ### Changed
 
+- **Every pane's records are read once per `status_update_interval` in each window, not at every `update-status` event.** WezTerm also sends that event for each title, progress report and modifier key, so a window with many busy agents read all its records several times a second on the GUI thread. In one window with 116 agent panes, polling took 15 % of that thread's time before and 6 % after. An event in between now reads only the pane you are in, which is still acknowledged and shown at once, and a pane whose activity just expired. The plugin also wakes itself when the interval is up, so tabs stay current in a window that gets no more events. `attention.poll` follows the same rule: a handler that calls it needs no change, and code that reads views right after a poll should pass the new `fresh = true` to read every pane first. See [How often `attention.poll` reads](docs/configuration.md#how-often-attentionpoll-reads).
 - **The documentation no longer tells you to turn polling off when your config has its own `update-status` handler.** WezTerm runs every handler registered for that event, so yours and the plugin's work side by side, as long as one registered before the plugin's neither returns `false` nor raises an error. `examples/wezterm.lua` now uses the default polling. `auto_poll = false` stays for a config that wants to choose when polling happens. See [Existing update-status handler?](docs/configuration.md#existing-update-status-handler).
 
 ### Fixed

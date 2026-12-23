@@ -112,13 +112,13 @@ end))
 
 ## Custom tab titles
 
-The plugin draws each tab as ` <number>: <indicator><gauge><base title> `, with ` · <provider>` before the closing space when `show_provider = true`. `<gauge>` is WezTerm's progress gauge, empty unless the tab's active pane reports a percentage or an error (see [the tab bar](tab-bar.md#states)); `wrap_title_formatter` draws it too, so a formatter need not draw its own. The number is left out when `config.show_tab_index_in_tab_bar = false`.
+The plugin draws each tab as ` <number>: <indicator><gauge><base title> `, with ` · <provider>` before the closing space when `show_provider = true`. `<gauge>` is WezTerm's progress gauge, empty unless the tab's active pane reports a percentage or an error (see [the tab bar](tab-bar.md#states)); `wrap_title_formatter` draws it too, so a formatter need not draw its own. When the `attention` command is missing or old, both draw the [`⚠` warning](troubleshooting.md) on the focused tab, between the indicator and the gauge. The number is left out when `config.show_tab_index_in_tab_bar = false`.
 
 The default base title is the first of these that is not empty:
 
 1. The tab's own title, as set by `tab:set_title()` or `wezterm cli set-tab-title`.
 2. The last component of the pane's current directory. `show_directory = false` skips it.
-3. The pane's title, once it has stayed the same for two polls. `settled_title_fallback = false` skips it, and the poll then samples no titles at all.
+3. The pane's title, once two reads of the window's panes, normally one `status_update_interval` apart, found it unchanged. `settled_title_fallback = false` skips it, and the poll then samples no titles at all.
 4. The pane's title as it is now.
 
 Text from the first two sources, and the title from the last, has escape sequences and control characters removed and is cut to 256 bytes on a character boundary; a title with a control character in it is never used as the settled title.
@@ -145,9 +145,9 @@ The tab's `type`, `color`, `source`, `label`, `provider`, `binding_health`, `tur
 
 ## Existing update-status handler?
 
-Keep it as it is. By default, the plugin registers its own `update-status` handlers, and yours (for a git status bar, say) runs beside them: WezTerm calls every handler registered for an event, in the order they were registered.
+Keep it as it is. By default, the plugin registers its own `update-status` handlers, and yours (for a git status bar, say) runs beside them: WezTerm calls every handler registered for `update-status`, in the order they were registered.
 
-One case stops the plugin. A handler that returns `false` stops every handler registered after it, so one registered before `apply_to_config` that returns `false` stops the plugin's polling. Register it after that call, or do not return `false` from it. Checked on WezTerm 20260905-195314-b99b1ca2 and in its documentation for [`wezterm.on`](https://wezterm.org/config/lua/wezterm/on.html).
+One case keeps those events from the plugin. A handler that returns `false` or raises an error stops every handler registered after it, so one registered before `apply_to_config` that does either leaves the plugin only a timer of its own. That reads the panes once per `status_update_interval`, but a pane you go to is acknowledged only at the next read, and once the command is built the [drawn tab order](building-on-attention.md#the-drawn-tab-order) is not published. Register it after that call. Both were checked on WezTerm 20260905-195314-b99b1ca2, and the first is in its documentation for [`wezterm.on`](https://wezterm.org/config/lua/wezterm/on.html).
 
 To decide yourself when polling happens, switch the plugin's poller off and call `attention.poll` from your handler:
 
@@ -159,6 +159,12 @@ wezterm.on('update-status', function(window, pane)
   -- ... your git status bar, battery, etc.
 end)
 ```
+
+### How often `attention.poll` reads
+
+Call `attention.poll` on every event. For each window it reads every pane's records at most once per `status_update_interval`; in between, a call reads only the pane you are in and a pane whose activity just expired. When your last call came too early to read every pane, the plugin does that read when the interval is up.
+
+To have a window's views current now, as before taking a snapshot of them, pass `fresh = true`: the call then reads every pane, however recently they were read. Without it a view can be one interval old. A call for a window that no GUI window shows, such as one in another workspace, always reads every pane, because WezTerm sends no events for it.
 
 ## Public API
 
@@ -200,8 +206,11 @@ local view = attention.get_attention_view(pane)
 -- MuxTab:panes() returns (as of WezTerm 20260905-195314-b99b1ca2).
 local visible = attention.visible_attention({ 3, 4 })
 
--- Poll manually (for auto_poll = false)
+-- Poll manually (for auto_poll = false); see "How often attention.poll reads"
 attention.poll(window, { active_pane = pane })
+
+-- Read every pane of the window now, before reading its views
+attention.poll(window, { fresh = true })
 
 -- Wrap a title function with attention decoration (for renderer = "manual")
 wezterm.on("format-tab-title", attention.wrap_title_formatter(function(tab, ctx)

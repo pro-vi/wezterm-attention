@@ -139,10 +139,12 @@ return function()
       return value
     end
 
-    local function same_cached_attention(a, b)
+    --- `still` leaves out the fields a spinner changes.
+    local function same_cached_attention(a, b, still)
       if not a or not b then return a == b end
       for _, field in ipairs(view_fields) do
-        if field.redraw and field_value(a, field) ~= field_value(b, field) then return false end
+        if field.redraw and not (still and field.animated)
+            and field_value(a, field) ~= field_value(b, field) then return false end
       end
       return true
     end
@@ -187,9 +189,9 @@ return function()
     --- stock WezTerm recomputes tab titles without touching status strings or
     --- titles.
     ---
-    --- The caller must have established that the window is focused. Performing a
+    --- The caller passes a pane only when the window is focused. Performing a
     --- key action against a background window can emit terminal focus events, so
-    --- that guard is correctness, not economy.
+    --- that guard is correctness, not economy; redraw_tab_bar sends none.
     --- A host that renders tab titles itself (renderer = "manual", drawing on its
     --- own update-status tick) already repaints without being asked, so
     --- request_redraw = false turns this off and saves the tab-activation pass the
@@ -218,6 +220,11 @@ return function()
       return true
     end
 
+    --- What each window's last full read left, by window id: when it began,
+    --- the state directory, the identities it read by cache key, and the
+    --- domains it fetches from other machines. `owed` holds the options of a
+    --- poll that came too early to read everything.
+    local readings = {}
     local ttl_wakeup_by_window = {}
     local publish_schedule_by_realm = {}
     local publish_domains_by_window = {}
@@ -897,6 +904,10 @@ return function()
       for window_key in pairs(seen_marker_ids_by_window) do
         if not open[window_key] then seen_marker_ids_by_window[window_key] = nil end
       end
+      -- A hidden window's panes are read at once when it is shown again.
+      for window_key in pairs(readings) do
+        if not live[window_key] then readings[window_key] = nil end
+      end
       -- Publication work is about what a poll can see: a hidden window is not
       -- polled, so it cannot renew or conclude an observation.
       for window_key in pairs(publish_domains_by_window) do
@@ -929,7 +940,7 @@ return function()
         if current ~= schedule or current.token ~= token or not current.unpublished then return end
         local live = gui_window_keys(opts)
         for window_key, observation in pairs(current.window_observations) do
-          -- When inventory fails, only a new poll can renew this observation.
+          -- When inventory fails, only a new full read can renew this observation.
           -- Retiring stale retry evidence does not declare the pane absent.
           if (live and not live[window_key]) or (not live and not observation.fresh) then
             current.window_observations[window_key] = nil
@@ -1055,11 +1066,28 @@ return function()
       return true
     end
 
-    --- Schedule a future poll just after the earliest TTL boundary. The callback
-    --- changes no cache entry itself; it only causes records and UTC to be read
-    --- again. A later poll with the same boundary does not stack another timer.
-    local function schedule_ttl_wakeup(window, boundary, now_unix_ns, opts)
+    --- What a later poll the plugin starts itself takes over from the options
+    --- of the poll that led to it.
+    local function later_options(opts)
+      return {
+        active_pane = opts and opts.active_pane,
+        dir = opts and opts.dir,
+        glob = opts and opts.glob,
+      }
+    end
+
+    --- Schedule a future poll just after the earliest TTL boundary of the panes
+    --- in `reads`. The callback changes no cache entry itself; it only causes
+    --- records and UTC to be read again. A later poll with the same boundary
+    --- does not stack another timer.
+    local function schedule_ttl_wakeup(window, reads, now_unix_ns, opts)
       local window_key = redraw_window_key(window)
+      local boundary
+      for key in pairs(reads) do
+        local view = attention_cache[key]
+        local expiry = view and view.next_wakeup_unix_ns
+        if expiry and (not boundary or expiry < boundary) then boundary = expiry end
+      end
       if not boundary or not now_unix_ns then
         ttl_wakeup_by_window[window_key] = nil
         return
@@ -1083,12 +1111,99 @@ return function()
         local scheduled = ttl_wakeup_by_window[window_key]
         if not scheduled or scheduled.token ~= token then return end
         ttl_wakeup_by_window[window_key] = nil
-        M.poll(window, {
-          active_pane = opts and opts.active_pane,
-          dir = opts and opts.dir,
-          glob = opts and opts.glob,
-        })
+        M.poll(window, later_options(opts))
       end)
+    end
+
+    -- ── When a window's panes are read ──────────────────────────────────────────
+    -- WezTerm sends update-status for every title, progress report and modifier
+    -- key, as well as on its timer (update_title in
+    -- wezterm-gui/src/termwindow/mod.rs, WezTerm source 4fbd6b8e9), and reading
+    -- every pane's records takes tens of milliseconds of the GUI thread once
+    -- there are a hundred. So a window's panes are all read once per
+    -- status_update_interval, and an event in between reads only what cannot
+    -- wait: the pane the user is looking at and an activity that expired.
+
+    --- The user's status_update_interval, in milliseconds. A config may set it
+    --- after apply_to_config, so it is asked for when a poll needs it. 1000 is
+    --- WezTerm's default (config/src/config.rs, WezTerm source 4fbd6b8e9).
+    local function status_interval_ms()
+      local config = M._active_config
+      local interval = type(config) == "table" and config.status_update_interval
+      return type(interval) == "number" and interval or 1000
+    end
+
+    --- Milliseconds, where the clock has them: now_ms counts whole seconds.
+    local function clock_ms()
+      local now_unix_ns = wezterm_now_unix_ns20()
+      return now_unix_ns and tonumber(now_unix_ns:sub(1, 14)) or now_ms()
+    end
+
+    --- How long until the window's panes are all to be read again; 0 when they
+    --- are due, as when the clock was set back.
+    local function ms_until_due(reading)
+      local elapsed = clock_ms() - reading.at
+      if elapsed < 0 then return 0 end
+      return math.max(status_interval_ms() - elapsed, 0)
+    end
+
+    --- Poll each GUI window whose panes are due, and return how long until the
+    --- next one is. With auto_poll = false only a poll that came too early is
+    --- made good, since the config chose when polling happens.
+    local function poll_due_windows()
+      local wait = status_interval_ms()
+      for _, window in ipairs(wezterm.gui.gui_windows()) do
+        local window_key = redraw_window_key(window)
+        local reading = readings[window_key]
+        if (M._active_auto_poll or (reading and reading.owed))
+            and (not reading or ms_until_due(reading) == 0) then
+          local ok, err = pcall(M.poll, window, reading and reading.owed)
+          if not ok then report_error_once("timed-poll", "a timed poll failed: " .. tostring(err)) end
+          reading = readings[window_key]
+        end
+        local left = reading and ms_until_due(reading) or 0
+        if left > 0 then wait = math.min(wait, left) end
+      end
+      return wait
+    end
+
+    --- Keep every GUI window's panes read on time. WezTerm's own timer cannot be
+    --- relied on: it fires once, and only a tab bar update or a status text set
+    --- from Lua arms it again (schedule_next_status_update, same source), so a
+    --- config that sets no status text gets no more events once its panes are
+    --- quiet. One callback sleeps between reads, because WezTerm keeps every
+    --- function given to call_after until the next config reload.
+    ---
+    --- A reload leaves this running in the old config. It ends when the new one
+    --- starts its own, and after 60 turns it asks call_after for its next,
+    --- which WezTerm does not run for a config that was replaced.
+    local timer_running = false
+    local function run_poll_timer()
+      if timer_running then return end
+      timer_running = true
+      local id = (wezterm.GLOBAL.wezterm_attention_poll_timer or 0) + 1
+      wezterm.GLOBAL.wezterm_attention_poll_timer = id
+      for _ = 1, 60 do
+        local wait = poll_due_windows()
+        -- An interval of 0 asks for a read at every event, and for no timer.
+        if wait <= 0 then return end
+        wezterm.sleep_ms(math.ceil(wait))
+        if wezterm.GLOBAL.wezterm_attention_poll_timer ~= id then return end
+      end
+      timer_running = false
+      wezterm.time.call_after(0, run_poll_timer)
+    end
+
+    --- Start the timer from a callback of its own. A config load asks for it,
+    --- so a reload reads without waiting for an event, and so does each poll
+    --- until it runs: WezTerm does not run what a config asks for before the
+    --- GUI has started (config_was_reloaded in time-funcs, same source). There
+    --- is none in the mux server, which has no windows.
+    local function start_poll_timer()
+      if timer_running or not wezterm.gui or type(wezterm.gui.gui_windows) ~= "function"
+          or type(wezterm.sleep_ms) ~= "function"
+          or not wezterm.time or type(wezterm.time.call_after) ~= "function" then return end
+      wezterm.time.call_after(0, run_poll_timer)
     end
 
     -- ── Public API ──────────────────────────────────────────────────────────────
@@ -1162,6 +1277,9 @@ return function()
     --- pane moved between windows is therefore scope_lost in one and initial in
     --- the other, in whichever order the two windows happen to poll; nothing
     --- orders messages across windows.
+    ---
+    --- `looked_at`, when given, is the set of cache keys the poll read, and then
+    --- nothing is concluded about any other pane or window.
     local function same_scope_target(a, b)
       if a == b then return true end
       if type(a) ~= "table" or type(b) ~= "table" then return false end
@@ -1192,7 +1310,7 @@ return function()
       return true
     end
 
-    local function deliver_window_views(window, entries, opts, unsettled)
+    local function deliver_window_views(window, entries, opts, unsettled, looked_at)
       local callback = M._on_view_change
       if not callback then return end
       local window_key = redraw_window_key(window)
@@ -1238,12 +1356,12 @@ return function()
       end
       for key, state in pairs(previous) do
         if not next_views[key] then
-          if unsettled then next_views[key] = state
+          if unsettled or (looked_at and not looked_at[key]) then next_views[key] = state
           else lost(state, window:window_id()) end
         end
       end
       callback_views_by_window[window_key] = next_views
-      local live = open_window_keys(gui_window_keys(opts))
+      local live = not looked_at and open_window_keys(gui_window_keys(opts))
       if live then
         live[window_key] = true
         for other, states in pairs(callback_views_by_window) do
@@ -1263,10 +1381,327 @@ return function()
       delivering_views = false
     end
 
+    --- One look at a window: the evidence it gathers, the clock and UTC it
+    --- goes by, and the panes it read.
+    local function new_look(dir, opts)
+      -- What this tick established, and how. The decisions below need different
+      -- strengths of the same fact -- a pane this tick read is enough to dismiss
+      -- its notification, where one it merely used to know of is not -- so
+      -- provenance travels with the fact instead of living in a separate table
+      -- each consumer combines for itself.
+      -- `gap` means a listed tab could not be read and nothing is known about
+      -- what it held -- it has never been read successfully, so there is no
+      -- remembered membership to bound it with. Its scope is the whole window,
+      -- which is why it blocks every negative conclusion rather than one domain's.
+      -- `identified_by_local` maps a GUI-local pane to the storage key it was
+      -- read under this tick, so a key it used to answer to can be recognised as
+      -- replaced rather than as missing.
+      local look = {
+        evidence = { panes = {}, domains = {}, gap = false, identified_by_local = {} },
+        dir = dir,
+        opts = opts,
+        now = (opts and opts.now_ms) or now_ms(),
+        settled = {},          -- the cache keys this look says something about, as a set
+        before = {},           -- cache key → the view cached before it
+        reads = {},            -- cache key → the identity of each claimed pane read
+        seen = {},             -- cache key → identity and domain observed in this window
+        live_local_ids = {},   -- GUI pane lifetime is independent of its storage key.
+        fetched_domains = {},  -- domains shown here whose records are read from their machine
+        poll_cache = {},
+      }
+
+      --- Say something about `key`, whose cached view is about to change.
+      function look.settle(key)
+        look.settled[key], look.before[key] = true, attention_cache[key]
+      end
+
+      --- The time now, for a read that saw a write time ahead of this poll's
+      --- sample. Nil when the caller fixed the poll's time.
+      function look.resample_utc()
+        if opts and type(opts.utc_now) == "function" then
+          local ok, value = pcall(opts.utc_now)
+          return ok and format_unix_ns20(value) or nil
+        elseif opts and opts.now_unix_ns then
+          return nil
+        end
+        return (wezterm_now_unix_ns20())
+      end
+
+      local utc_sampled, utc_error = false, nil
+      function look.sample_utc_once()
+        if utc_sampled then return look.now_unix_ns, utc_error end
+        utc_sampled = true
+        if opts and type(opts.utc_now) == "function" then
+          local ok, value, code = pcall(opts.utc_now)
+          if ok then
+            look.now_unix_ns = format_unix_ns20(value)
+            if not look.now_unix_ns then utc_error = code or "probe_unavailable" end
+          else
+            utc_error = "probe_unavailable"
+          end
+        elseif opts and opts.now_unix_ns then
+          look.now_unix_ns = format_unix_ns20(opts.now_unix_ns)
+          if not look.now_unix_ns then utc_error = "probe_unavailable" end
+        else
+          look.now_unix_ns, utc_error = wezterm_now_unix_ns20()
+        end
+        return look.now_unix_ns, utc_error
+      end
+
+      return look
+    end
+
+    --- The spinner frame of a thinking view, from the wall clock: a hook writes
+    --- none. True when it moved.
+    local function animate(view, now)
+      if view.type ~= "thinking" or view.turn_end_held
+          or (view.frame ~= nil and not view._frame_from_clock) then return false end
+      local frames = (M._active_indicators or defaults.indicators).thinking_frames
+        or defaults.indicators.thinking_frames
+      local frame = frame_for_now(now, #frames)
+      local moved = view.frame ~= frame
+      view.frame, view._frame_from_clock = frame, true
+      return moved
+    end
+
+    local function report_view_diagnostics(key, view)
+      for _, item in ipairs(view.diagnostics or {}) do
+        report_error_once("v2:" .. key .. ":" .. item.code .. ":" .. item.message,
+          item.code .. ": " .. item.message)
+      end
+    end
+
+    --- Read the records of the claimed pane `read` names into the cache.
+    --- Returns its view, and whether that was kept from an earlier fetch
+    --- rather than read now.
+    local function read_claimed_pane(look, read)
+      local key = read.cache_key
+      look.settle(key)
+      look.reads[key] = read
+      local now_unix_ns = look.sample_utc_once()
+      local read_opts = {
+        dir = look.dir,
+        glob = look.opts and look.opts.glob,
+        previous_view = look.before[key],
+        resample_utc = look.resample_utc,
+        now_ms = look.now,
+        poll_cache = look.poll_cache,
+      }
+      local view, carried
+      if read.remote_domain then
+        -- Read from what the last fetch from the domain's machine
+        -- printed: a launch no fetch has read yet keeps what it showed,
+        -- and records too old to trust show nothing.
+        local coverage = remote.coverage(read.remote_domain, read)
+        if coverage == "covered" then
+          read_opts.dir = remote.mount_root(read.remote_domain)
+          view = read_attention_view(read, now_unix_ns, read_opts)
+        elseif coverage == "pending" then
+          view, carried = look.before[key], true
+        end
+      else
+        view = read_attention_view(read, now_unix_ns, read_opts)
+      end
+      attention_cache[key] = view
+      if view then
+        animate(view, look.now)
+        report_view_diagnostics(key, view)
+      end
+      return view, carried
+    end
+
+    --- Find out who the pane says it is, read its records into the cache, and
+    --- note in `look` what that established. Returns its cache key and identity.
+    local function look_at_pane(look, p)
+      local evidence, seen = look.evidence, look.seen
+      local domain = pane_method(p, "get_domain_name") or "?"
+      local on_remote = remote.entry(domain) ~= nil
+      if on_remote then look.fetched_domains[domain] = true end
+      -- Domain evidence, created on first mention. `observed` means a pane was
+      -- enumerated on it now. `unresolved` means a pane on it has no usable
+      -- identity, so nothing can be concluded about which identities are gone.
+      -- `indeterminate` is narrower than `unresolved`: a pane's identity could
+      -- not be read at all, so its publication status is unknown too. A pane
+      -- that is merely unpublished is not indeterminate -- it is the work the
+      -- schedule exists for.
+      -- `count` and `unpublished` describe only the panes that answered.
+      local domain_item = evidence.domains[domain]
+      if not domain_item then
+        domain_item = { observed = false, unresolved = false, indeterminate = false, count = 0 }
+        evidence.domains[domain] = domain_item
+      end
+      domain_item.observed = true
+      -- Recorded here rather than beside the cache key below, so a pane with
+      -- no identity to key still tells its tab which domain it was on.
+      domain_item.count = domain_item.count + 1
+      local local_id = tostring(pane_method(p, "pane_id"))
+      look.live_local_ids[local_id] = true
+      remote_by_local[local_id] = on_remote
+      local read = resolve_pane_read(p)
+      local key = read.cache_key
+      marker_id_by_local[local_id] = key or false
+
+      if read.kind == "claimed" or read.kind == "unclaimed" then
+        seen[key] = { domain = domain, kind = read.kind, marker_id = read.marker_id, local_id = local_id }
+        evidence.panes[key] = { kind = read.kind, domain = domain,
+          marker_id = read.marker_id, local_id = local_id }
+        evidence.identified_by_local[local_id] = key
+      end
+      if read.kind == "invalid" and not read.deferred then
+        local item = read.diagnostic or diagnostic("record_invalid", "pane identity is invalid")
+        report_error_once("v2-identity:" .. local_id .. ":" .. item.code,
+          item.code .. ": " .. item.message)
+      elseif read.kind == "invalid" and read.remote_domain then
+        -- Not checked yet: the first fetch reads it under the mux it names.
+        remote.want(read.remote_domain, read)
+      elseif read.kind == "claimed" then
+        local _, utc_error = look.sample_utc_once()
+        if utc_error then
+          report_error_once("v2-clock:" .. local_id,
+            utc_error .. ": WezTerm UTC is unavailable; TTL-bearing v2 state is omitted")
+        end
+        local view, carried = read_claimed_pane(look, read)
+        if view then
+          -- A view kept from an earlier fetch was not read by this
+          -- poll, so it names no event to acknowledge.
+          if not carried then evidence.panes[key].event_id = view.event_id end
+          -- The activity the tab shows for this pane, if it shows one: a
+          -- review flag that outranks it hides it.
+          evidence.panes[key].shown = view.type == view.activity_type and view.activity_type or nil
+          evidence.panes[key].turn_end_held = view.turn_end_held
+        end
+      elseif read.kind == "unclaimed" then
+        -- Published, with no launch claim. If this pane is on a local unix
+        -- domain whose identity is not cached yet, note its socket for
+        -- settle_domain_sources rather than yielding inside poll().
+        if not read.address and not on_remote then
+          local socket = reader.unix_domain_socket(domain)
+          if socket then observed_unix_sockets[socket] = true end
+        end
+        look.settle(key)
+        local view
+        if read.address and not on_remote then
+          view = read_attention_view(read, nil, { dir = look.dir, previous_view = look.before[key] })
+          if view then report_view_diagnostics(key, view) end
+        end
+        attention_cache[key] = view
+      elseif read.kind == "unpublished" then
+        -- Positively unpublished: work to schedule, and a reason nothing on
+        -- this domain can be declared absent.
+        domain_item.unpublished = true
+        domain_item.unresolved = true
+      end
+      -- An identity that failed to parse is no more resolved than one that
+      -- has not arrived, and is equally capable of being the pane whose
+      -- records are about to be swept. It is not evidence of publication
+      -- work either way, so it sets no unpublished flag.
+      if read.kind == "invalid" then
+        domain_item.unresolved = true
+        -- Unlike an unpublished pane, this one says nothing about whether the
+        -- domain's publication work is done: the read failed, so "none of
+        -- these is unpublished" is not something this tick can claim.
+        domain_item.indeterminate = true
+      end
+      return key, read
+    end
+
+    --- What a look at a window ends with: acknowledge what the user is looking
+    --- at, deliver the views, and ask for a redraw when something shown changed.
+    --- `active_pane` is the window's current pane when the window is focused:
+    --- an unfocused one must neither acknowledge an activity its user has not
+    --- seen nor be sent a key action. `looked_at` is for deliver_window_views,
+    --- nil after a full read. `changed` says that something shown has changed
+    --- beside the views.
+    local function finish_look(window, look, focused, active_pane, looked_at, changed)
+      local opts = look.opts
+      if active_pane then
+        local active_read = resolve_pane_read(active_pane)
+        local candidate = decide_acknowledgement(look.evidence, active_read)
+        if candidate then
+          -- The activity this poll read, so what is dismissed is what this
+          -- poll saw, not a display cache another window's poll may have
+          -- replaced in between.
+          acknowledge_focused_pane(active_read, candidate, {
+            dir = look.dir, now_unix_ns = look.now_unix_ns, call_after = publish_call_after(opts),
+          })
+        end
+      end
+
+      if not looked_at or next(looked_at) then
+        deliver_window_views(window, look.reads, opts, look.evidence.gap, looked_at)
+      end
+
+      for key in pairs(look.settled) do
+        if changed then break end
+        changed = not same_cached_attention(look.before[key], attention_cache[key], not focused)
+      end
+      -- The event pane can transport a redraw when no current pane is available,
+      -- but it never authorizes acknowledgement.
+      if changed then
+        request_tab_bar_redraw(window, focused and (active_pane or (opts and opts.active_pane)) or nil)
+      end
+    end
+
+    --- A poll that comes before the window's panes are all due. It reads the
+    --- pane the user is looking at, so that is acknowledged and shown at once,
+    --- and each pane whose activity has expired, which its wakeup is for. A
+    --- spinner needs only the clock. Everything else stands until the next
+    --- full read.
+    local function poll_between_reads(window, window_key, dir, opts)
+      local focused = window:is_focused()
+      local active_pane = focused and window:active_pane() or nil
+      -- WezTerm answers both from its event loop, where another poll of this
+      -- window can run first.
+      local reading = readings[window_key]
+      if not reading then return end
+      local look = new_look(dir, opts)
+      look.seen = seen_marker_ids_by_window[window_key] or {}
+      -- A pane the mux does not know, as an overlay's, is none of the window's.
+      if active_pane and pane_method(active_pane, "get_domain_name") then
+        local earlier = marker_id_by_local[tostring(pane_method(active_pane, "pane_id"))]
+        local key, read = look_at_pane(look, active_pane)
+        if key ~= earlier then
+          if earlier then
+            look.settle(earlier)
+            reading.reads[earlier] = nil
+          end
+          observe_pane(window, active_pane, read)
+        end
+        if key then reading.reads[key] = look.reads[key] end
+      end
+
+      local moved = false
+      for key, read in pairs(reading.reads) do
+        local view = not look.settled[key] and attention_cache[key]
+        if view then
+          local expiry = view.next_wakeup_unix_ns
+          local now_unix_ns = expiry and look.sample_utc_once()
+          if now_unix_ns and expiry <= now_unix_ns then
+            read_claimed_pane(look, read)
+          elseif animate(view, look.now) then
+            moved = true
+          end
+        end
+      end
+      if next(look.settled) then
+        schedule_ttl_wakeup(window, reading.reads, (look.sample_utc_once()), opts)
+      end
+      if next(reading.fetched_domains) then
+        remote.request(reading.fetched_domains, publish_call_after(opts))
+      end
+      finish_look(window, look, focused, active_pane, look.settled, focused and moved)
+    end
+
     --- Read the window's pane records, update the cache, acknowledge what the
     --- user is looking at, and ask WezTerm to redraw the tab bar if what it
     --- shows has changed. Call this from your own update-status handler if you
     --- set auto_poll = false; pass the handler's pane as opts.active_pane.
+    ---
+    --- Every pane is read once per status_update_interval, however often this
+    --- is called; a call in between is poll_between_reads. `opts.fresh = true`
+    --- reads every pane now, for a caller about to read the views. So does a
+    --- call for a window no GUI window shows, because WezTerm sends no
+    --- update-status for one, and a call that names another state directory.
     ---
     --- Only refreshes entries for panes in the current window. Cross-window cache
     --- entries are left alone — pruning them here would cause cache thrash when
@@ -1285,11 +1720,23 @@ return function()
     --- told.
     function M.poll(window, opts)
       if delivering_views then return end
-      reader.refresh_domain_facts()
       local dir = (opts and opts.dir) or M._active_dir or defaults.dir
       local mux_win = window:mux_window()
       if not mux_win then return end
       local window_key = redraw_window_key(window)
+      start_poll_timer()
+
+      local last = readings[window_key]
+      if last and last.dir == dir and not (opts and opts.fresh == true) and ms_until_due(last) > 0 then
+        local shown = gui_window_keys(opts)
+        if not shown or shown[window_key] then
+          last.owed = later_options(opts)
+          poll_between_reads(window, window_key, dir, opts)
+          return
+        end
+      end
+
+      reader.refresh_domain_facts()
       prune_closed_publish_windows(window_key, opts, dir)
 
       -- A tab that closes between this listing and its panes() call below is
@@ -1297,89 +1744,13 @@ return function()
       -- a race with the user, not a fault.
       local tabs_ok, mux_tabs = pcall(mux_win.tabs, mux_win)
       if not tabs_ok or type(mux_tabs) ~= "table" then return end
-      -- What this tick established, and how. The decisions below need different
-      -- strengths of the same fact -- a pane this tick read is enough to dismiss
-      -- its notification, where one it merely used to know of is not -- so
-      -- provenance travels with the fact instead of living in a separate table
-      -- each consumer combines for itself.
-      -- `gap` means a listed tab could not be read and nothing is known about
-      -- what it held -- it has never been read successfully, so there is no
-      -- remembered membership to bound it with. Its scope is the whole window,
-      -- which is why it blocks every negative conclusion rather than one domain's.
-      -- `identified_by_local` maps a GUI-local pane to the storage key it was
-      -- read under this tick, so a key it used to answer to can be recognised as
-      -- replaced rather than as missing.
-      local evidence = { panes = {}, domains = {}, gap = false, identified_by_local = {} }
-
-      --- Domain evidence, created on first mention. `observed` means a pane was
-      --- enumerated on it now. `unresolved` means a pane on it has no usable
-      --- identity, so nothing can be concluded about which identities are gone.
-      --- `indeterminate` is narrower than `unresolved`: a pane's identity could
-      --- not be read at all, so its publication status is unknown too. A pane
-      --- that is merely unpublished is not indeterminate -- it is the work the
-      --- schedule exists for.
-      --- `count` and `unpublished` describe only the panes that answered.
-      local function domain_evidence(domain)
-        local item = evidence.domains[domain]
-        if not item then
-          item = { observed = false, unresolved = false,
-            indeterminate = false, count = 0 }
-          evidence.domains[domain] = item
-        end
-        return item
-      end
-
-      local pane_ids = {}
-      local before = {}
+      local look = new_look(dir, opts)
+      local evidence, seen = look.evidence, look.seen
+      readings[window_key] = {
+        at = clock_ms(), dir = dir, reads = look.reads, fetched_domains = look.fetched_domains,
+      }
       local title_enabled = M._active_settled_title_fallback ~= false
-      local before_titles = title_enabled and {} or nil
-      local callback_entries = {}
-      local seen = {}             -- cache key → identity and domain observed in this window
-      local live_local_ids = {}   -- GUI pane lifetime is independent of its storage key.
-      local fetched_domains = {}  -- domains shown here whose records are read from their machine
-
-      local now = (opts and opts.now_ms) or now_ms()
-      local cfg_indicators = M._active_indicators or defaults.indicators
-      local frames = cfg_indicators.thinking_frames or defaults.indicators.thinking_frames
-      local frame_count = #frames
-      local utc_sampled = false
-      local poll_now_unix_ns
-      local poll_utc_error
-      local saw_claimed = false
-      local earliest_wakeup_unix_ns
-      local poll_cache = {}
-
-      --- The time now, for a read that saw a write time ahead of this poll's
-      --- sample. Nil when the caller fixed the poll's time.
-      local function resample_utc()
-        if opts and type(opts.utc_now) == "function" then
-          local ok, value = pcall(opts.utc_now)
-          return ok and format_unix_ns20(value) or nil
-        elseif opts and opts.now_unix_ns then
-          return nil
-        end
-        return (wezterm_now_unix_ns20())
-      end
-
-      local function sample_utc_once()
-        if utc_sampled then return poll_now_unix_ns, poll_utc_error end
-        utc_sampled = true
-        if opts and type(opts.utc_now) == "function" then
-          local ok, value, code = pcall(opts.utc_now)
-          if ok then
-            poll_now_unix_ns = format_unix_ns20(value)
-            if not poll_now_unix_ns then poll_utc_error = code or "probe_unavailable" end
-          else
-            poll_utc_error = "probe_unavailable"
-          end
-        elseif opts and opts.now_unix_ns then
-          poll_now_unix_ns = format_unix_ns20(opts.now_unix_ns)
-          if not poll_now_unix_ns then poll_utc_error = "probe_unavailable" end
-        else
-          poll_now_unix_ns, poll_utc_error = wezterm_now_unix_ns20()
-        end
-        return poll_now_unix_ns, poll_utc_error
-      end
+      local before_titles = {}
 
       for _, tab in ipairs(mux_tabs) do
         -- tab_id is the id this handle was built from, so it answers without
@@ -1402,136 +1773,12 @@ return function()
           evidence.gap = true
         end
         for _, p in ipairs(tab_panes) do
-          local domain = pane_method(p, "get_domain_name") or "?"
-          local on_remote = remote.entry(domain) ~= nil
-          if on_remote then fetched_domains[domain] = true end
-          local domain_item = domain_evidence(domain)
-          domain_item.observed = true
-          -- Recorded here rather than beside the cache key below, so a pane with
-          -- no identity to key still tells its tab which domain it was on.
-          domain_item.count = domain_item.count + 1
-          local local_id = tostring(pane_method(p, "pane_id"))
-          live_local_ids[local_id] = true
-          remote_by_local[local_id] = on_remote
-          local read = resolve_pane_read(p)
-          local key = read.cache_key
-          marker_id_by_local[local_id] = key or false
+          local key, read = look_at_pane(look, p)
+          -- Sampled by full reads alone, so that a burst of events cannot
+          -- settle a title.
           if key and title_enabled then
             local prior_title = settled_title_state[key]
             before_titles[key] = prior_title and prior_title.settled or nil
-          end
-
-          if read.kind == "invalid" and not read.deferred then
-            local item = read.diagnostic or diagnostic("record_invalid", "pane identity is invalid")
-            report_error_once("v2-identity:" .. local_id .. ":" .. item.code,
-              item.code .. ": " .. item.message)
-          elseif read.kind == "invalid" and read.remote_domain then
-            -- Not checked yet: the first fetch reads it under the mux it names.
-            remote.want(read.remote_domain, read)
-          elseif read.kind == "claimed" then
-            callback_entries[key] = read
-            saw_claimed = true
-            local now_unix_ns, utc_error = sample_utc_once()
-            if utc_error then
-              report_error_once("v2-clock:" .. local_id,
-                utc_error .. ": WezTerm UTC is unavailable; TTL-bearing v2 state is omitted")
-            end
-            seen[key] = { domain = domain, kind = "claimed", marker_id = read.marker_id, local_id = local_id }
-            evidence.panes[key] = { kind = "claimed", domain = domain,
-              marker_id = read.marker_id, local_id = local_id }
-            evidence.identified_by_local[local_id] = key
-            pane_ids[#pane_ids + 1] = key
-            before[key] = attention_cache[key]
-            local read_opts = {
-              dir = dir,
-              glob = opts and opts.glob,
-              previous_view = before[key],
-              resample_utc = resample_utc,
-              now_ms = now,
-              poll_cache = poll_cache,
-            }
-            local view, carried
-            if read.remote_domain then
-              -- Read from what the last fetch from the domain's machine
-              -- printed: a launch no fetch has read yet keeps what it showed,
-              -- and records too old to trust show nothing.
-              local coverage = remote.coverage(read.remote_domain, read)
-              if coverage == "covered" then
-                read_opts.dir = remote.mount_root(read.remote_domain)
-                view = read_attention_view(read, now_unix_ns, read_opts)
-              elseif coverage == "pending" then
-                view, carried = before[key], true
-              end
-            else
-              view = read_attention_view(read, now_unix_ns, read_opts)
-            end
-            attention_cache[key] = view
-            if view then
-              -- A hook writes no frame, so a thinking view is animated from the
-              -- wall clock.
-              if view.type == "thinking" and view.frame == nil and not view.turn_end_held then
-                view.frame = frame_for_now(now, frame_count)
-              end
-              -- A view kept from an earlier fetch was not read by this
-              -- poll, so it names no event to acknowledge.
-              if not carried then evidence.panes[key].event_id = view.event_id end
-              -- The activity the tab shows for this pane, if it shows one: a
-              -- review flag that outranks it hides it.
-              evidence.panes[key].shown = view.type == view.activity_type and view.activity_type or nil
-              evidence.panes[key].turn_end_held = view.turn_end_held
-              for _, item in ipairs(view.diagnostics or {}) do
-                report_error_once("v2:" .. key .. ":" .. item.code .. ":" .. item.message,
-                  item.code .. ": " .. item.message)
-              end
-              local boundary = view.next_wakeup_unix_ns
-              if boundary and (not earliest_wakeup_unix_ns or boundary < earliest_wakeup_unix_ns) then
-                earliest_wakeup_unix_ns = boundary
-              end
-            end
-          elseif read.kind == "unclaimed" then
-            -- Published, with no launch claim. If this pane is on a local unix
-            -- domain whose identity is not cached yet, note its socket for
-            -- settle_domain_sources rather than yielding inside poll().
-            if not read.address and not on_remote then
-              local socket = reader.unix_domain_socket(domain)
-              if socket then observed_unix_sockets[socket] = true end
-            end
-            seen[key] = { domain = domain, kind = "unclaimed", marker_id = read.marker_id,
-              local_id = local_id }
-            evidence.panes[key] = { kind = "unclaimed", domain = domain,
-              marker_id = read.marker_id, local_id = local_id }
-            evidence.identified_by_local[local_id] = key
-            pane_ids[#pane_ids + 1] = key
-            before[key] = attention_cache[key]
-            local view
-            if read.address and not on_remote then
-              view = read_attention_view(read, nil, { dir = dir, previous_view = before[key] })
-              if view then
-                for _, item in ipairs(view.diagnostics or {}) do
-                  report_error_once("v2:" .. key .. ":" .. item.code .. ":" .. item.message,
-                    item.code .. ": " .. item.message)
-                end
-              end
-            end
-            attention_cache[key] = view
-          elseif read.kind == "unpublished" then
-            -- Positively unpublished: work to schedule, and a reason nothing on
-            -- this domain can be declared absent.
-            domain_item.unpublished = true
-            domain_item.unresolved = true
-          end
-          -- An identity that failed to parse is no more resolved than one that
-          -- has not arrived, and is equally capable of being the pane whose
-          -- records are about to be swept. It is not evidence of publication
-          -- work either way, so it sets no unpublished flag.
-          if read.kind == "invalid" then
-            domain_item.unresolved = true
-            -- Unlike an unpublished pane, this one says nothing about whether the
-            -- domain's publication work is done: the read failed, so "none of
-            -- these is unpublished" is not something this tick can claim.
-            domain_item.indeterminate = true
-          end
-          if key and title_enabled then
             local cached = attention_cache[key]
             sample_settled_title(
               key, read.launch_id, pane_method(p, "get_title"), cached and cached.provider or nil)
@@ -1539,8 +1786,7 @@ return function()
         end
       end
 
-
-      if next(fetched_domains) then remote.request(fetched_domains, publish_call_after(opts)) end
+      if next(look.fetched_domains) then remote.request(look.fetched_domains, publish_call_after(opts)) end
 
       -- Retiring says this window left the domain. An unreadable tab has not said
       -- that, so a domain it remembers counts as still here.
@@ -1583,7 +1829,7 @@ return function()
       end
 
       -- WezTerm emits no pane-destroyed event, so a closed pane is detected by
-      -- absence: a key this window reported on the previous poll and does not
+      -- absence: a key this window reported at the previous full read and does not
       -- report now belonged to a pane that is gone, or to a pane that answers
       -- to another key now. Its cache entry is retired unless another window
       -- still shows it. Its records are the writer's, and stay.
@@ -1595,12 +1841,11 @@ return function()
       if previously_seen then
         for gone_key, gone in pairs(previously_seen) do
           if not seen[gone_key] then
-            local verdict = decide_absence(evidence, gone_key, gone, live_local_ids)
+            local verdict = decide_absence(evidence, gone_key, gone, look.live_local_ids)
             if verdict == "unknown" then
               seen[gone_key] = gone
             elseif verdict ~= "present" then
-              pane_ids[#pane_ids + 1] = gone_key
-              before[gone_key] = attention_cache[gone_key]
+              look.settle(gone_key)
               if not observed_in_other_window(gone_key, window_key) then
                 attention_cache[gone_key] = nil
               end
@@ -1613,52 +1858,17 @@ return function()
       -- from all observed windows, rather than letting poll/overlay order win.
       rebuild_scalar_projection()
 
-      if saw_claimed then
-        schedule_ttl_wakeup(window, earliest_wakeup_unix_ns, poll_now_unix_ns, opts)
-      else
-        schedule_ttl_wakeup(window, nil, nil, opts)
-      end
+      schedule_ttl_wakeup(window, look.reads, look.now_unix_ns, opts)
 
-      -- Everything below is about the focused window only. An unfocused window
-      -- must neither acknowledge an activity its user has not seen nor be sent a key
-      -- action, so an unfocused poll ends here with the cache correct.
-      if not window:is_focused() then
-        deliver_window_views(window, callback_entries, opts, evidence.gap)
-        return
-      end
-
-      local current_active_pane = window:active_pane()
-      if current_active_pane then
-        local active_read = resolve_pane_read(current_active_pane)
-        local candidate = decide_acknowledgement(evidence, active_read)
-        if candidate then
-          -- The activity this poll read, so what is dismissed is what this
-          -- poll saw, not a display cache another window's poll may have
-          -- replaced in between.
-          acknowledge_focused_pane(active_read, candidate, {
-            dir = dir, now_unix_ns = poll_now_unix_ns, call_after = publish_call_after(opts),
-          })
+      local title_changed = false
+      if title_enabled then
+        for key in pairs(look.settled) do
+          local title_state = settled_title_state[key]
+          if before_titles[key] ~= (title_state and title_state.settled or nil) then title_changed = true end
         end
       end
-
-      deliver_window_views(window, callback_entries, opts, evidence.gap)
-
-      -- The event pane can transport a redraw when no current pane is available,
-      -- but it never authorizes acknowledgement.
-      local action_pane = current_active_pane or (opts and opts.active_pane)
-
-      local changed = false
-      for _, id in ipairs(pane_ids) do
-        local title_state = title_enabled and settled_title_state[id]
-        local settled_title = title_state and title_state.settled or nil
-        if not same_cached_attention(before[id], attention_cache[id])
-            or (title_enabled and before_titles[id] ~= settled_title) then
-          changed = true
-          break
-        end
-      end
-
-      if changed then request_tab_bar_redraw(window, action_pane) end
+      local focused = window:is_focused()
+      finish_look(window, look, focused, focused and window:active_pane() or nil, nil, title_changed)
     end
 
     return {
@@ -1678,6 +1888,7 @@ return function()
       user_mute_present = user_mute_present,
       refresh_cached_pane = refresh_cached_pane,
       request_tab_bar_redraw = request_tab_bar_redraw,
+      start_poll_timer = start_poll_timer,
     }
   end
 

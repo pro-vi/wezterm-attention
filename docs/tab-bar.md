@@ -73,7 +73,7 @@ counted until a lead reconciliation removes it or its session ends. See
 
 The count never decides which state wins the tab — priority is settled by the
 states alone. But a change in the count alone is a visible change, so it
-repaints the tab bar on the next poll like any other.
+repaints the tab bar at the next read like any other.
 
 ## The review flag
 
@@ -187,15 +187,15 @@ that pane's state.
 
 The plugin uses a **poller/renderer split** to avoid blocking WezTerm's GUI thread:
 
-1. **Poller** (`update-status` event) — runs on WezTerm's `config.status_update_interval` (default 1000ms). Reads each pane's records, then updates an in-memory cache. It acknowledges the focused window's current active pane, by running the `attention` command once for each new activity shown there, and again after a backoff wait when that run could not get the pane's locks or did not answer; for a pane read from another machine it only schedules that run, which a `call_after` callback makes on that machine through the domain's `command`, and asks WezTerm to rebuild the tab bar when a pane's effective attention changes. It drops the cache entry of any pane that was in the window on the previous tick and is gone now — unless every pane of that pane's domain went at once, which is a domain detach rather than a close, and those panes are still alive on the server. It deletes nothing.
+1. **Poller** (`update-status` event) — reads every pane's records once per `config.status_update_interval` (default 1000ms) in each window, then updates an in-memory cache. WezTerm sends `update-status` far more often than that: for every title, progress report, modifier key and tab switch, as well as on a timer (`update_title` in WezTerm source `4fbd6b8e9`). An event that comes before the interval is up reads only the pane you are in, so that it is acknowledged and shown at once, and any pane whose activity just expired. WezTerm's timer stops when no Lua code sets a status text, so the plugin also wakes itself when the interval is up. The poller acknowledges the focused window's current active pane, by running the `attention` command once for each new activity shown there, and again after a backoff wait when that run could not get the pane's locks or did not answer; for a pane read from another machine it only schedules that run, which a `call_after` callback makes on that machine through the domain's `command`, and asks WezTerm to rebuild the tab bar when a pane's effective attention changes. It drops the cache entry of any pane that was in the window at the previous full read and is gone now — unless every pane of that pane's domain went at once, which is a domain detach rather than a close, and those panes are still alive on the server. It deletes nothing.
 2. **Renderer** (`format-tab-title` event) — fires on every tab repaint (mouse hover, key press, redraws). Reads the cache and asks the mux for each tab's panes — no file reads, no `attention` command, instant returns. It writes one file, and only when a window's whole bar draws something different from the last time it drew: the [drawn tab order](building-on-attention.md#the-drawn-tab-order), which no other process can see. A repaint that draws the same thing composes the list, compares it, and touches nothing.
 
-WezTerm rebuilds tab titles when something it knows about changes, and a record appearing on disk is not one of those things. When the poller sees a pane's effective attention change, it performs `ActivateTabRelative(0)` on the focused window. That re-activates the already-selected tab and makes WezTerm recompute every tab title. The plugin does not write either status string, the window title, or any user title.
+WezTerm rebuilds tab titles when something it knows about changes, and a record appearing on disk is not one of those things. When the poller sees a pane's effective attention change, it performs `ActivateTabRelative(0)` on the focused window. That re-activates the already-selected tab and makes WezTerm recompute every tab title. The plugin does not write either status string, the window title, or any user title. A window without keyboard focus gets no such request, so it shows a change the next time WezTerm updates its tab bar, for example when a pane changes its title.
 
 Set `request_redraw = false` to switch that request off, for a host whose own `update-status` handler already redraws the titles it owns. The redraw action can pass through WezTerm's normal tab-activation path, including terminal focus reporting. It therefore runs only when the window has keyboard focus and a valid active pane. Generated spinner frames use one-second wall-clock buckets, so polls induced by the action see the same frame and terminate. If an action fails, that window logs once and stops requesting redraws.
 
 For mux domains, a pane without a published identity starts a publication
-schedule. After two polls see a stable pane count in a window, its first attempt
+schedule. After two full reads see a stable pane count in a window, its first attempt
 excludes the server pane IDs currently published by live panes on that socket.
 The exclusion set names the socket incarnation; if that incarnation changed
 before the command started, it publishes all panes. Duplicate IDs, unreadable

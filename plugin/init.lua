@@ -68,8 +68,8 @@ local defaults = {
   show_provider = false,
 
   -- Base-title sources: the tab's own title, then directory, then a pane
-  -- title that held for two polls, and the pane title as it is right now
-  -- only when none of those has anything to say.
+  -- title that held for two reads of the window's panes, and the pane title
+  -- as it is right now only when none of those has anything to say.
   show_directory = true,
   settled_title_fallback = true,
 }
@@ -619,6 +619,8 @@ function M.apply_to_config(config, opts)
 
   -- ── Poller: update-status ─────────────────────────────────────────────
 
+  M._active_auto_poll = auto_poll
+  runtime.start_poll_timer()
   if auto_poll then
     wezterm.on("update-status", function(window, pane)
       M.poll(window, { active_pane = pane })
@@ -767,10 +769,10 @@ function M.apply_to_config(config, opts)
         local target_read, reads = focused_tab_reads(win, pane, "review")
         if not target_read then return end
 
-        -- Decide on disk truth, never the cache. poll() rebuilds the cache
-        -- from files every tick, so the cache can lag a flag another window's
-        -- handler just wrote, and a clear that skipped a pane would leave the
-        -- tab lit and unclearable on the next poll.
+        -- Decide on disk truth, never the cache. poll() reads a pane out of
+        -- focus once per status_update_interval, so the cache can lag a flag
+        -- another window's handler just wrote, and a clear that skipped a
+        -- pane would leave the tab lit and unclearable at the next read.
         local flagged = {}
         for _, read in ipairs(reads) do
           if runtime.user_review_present(read, dir) then flagged[#flagged + 1] = read end

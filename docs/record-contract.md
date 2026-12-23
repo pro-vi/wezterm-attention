@@ -501,9 +501,9 @@ as in a resumed session before its first child event, and what it holds belongs 
 end closed. An `end.json` that cannot be read leaves the count unknown, except that the plugin
 counts against an `end.json` it read before, as it does for the set. A set whose `provider` is not
 its binding's is invalid. The [consumer guide](consumer-guide.md#scoped-headless-inspection) says
-what `inspect` reports when the set is absent or cannot be read. A poll reads one `children.json`
-per pane and reuses it while its bytes are unchanged, and a child's hook replaces it at most once;
-neither lists a directory.
+what `inspect` reports when the set is absent or cannot be read. Reading a pane reads one
+`children.json` and reuses the parse while its bytes are unchanged, and a child's hook replaces it
+at most once; neither lists a directory.
 
 ## Precedence and the plugin's writes
 
