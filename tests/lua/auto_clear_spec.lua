@@ -12,8 +12,14 @@ local QUIET_WEZPUP = { wezpup = { quiet = true, answer = "wezpup_submitted" } }
 local function shell_quote(value)
   return "'" .. value:gsub("'", "'\\''") .. "'"
 end
+-- LuaJIT's os.execute returns the exit status, or true when it was built with
+-- Lua 5.2 compatibility, as Debian and Ubuntu build it.
+local function run_shell(command)
+  local result = os.execute(command)
+  assert(result == 0 or result == true, "shell command failed: " .. command)
+end
 local function mkdir_p(path)
-  assert(os.execute("mkdir -p " .. shell_quote(path)) == 0)
+  run_shell("mkdir -p " .. shell_quote(path))
 end
 local function hex64(ch)
   return string.rep(ch, 64)
@@ -549,7 +555,7 @@ local function materialize_state_case(address)
     end
     paths[index] = path
   end
-  assert(os.execute("mkdir -p " .. table.concat(directories, " ")) == 0)
+  run_shell("mkdir -p " .. table.concat(directories, " "))
   for index, entry in ipairs(files) do
     write_json_file(paths[index],
       address and record_at(address, entry.sample) or SAMPLES[entry.sample])
@@ -661,7 +667,7 @@ local function write_claimed_pane(dir, wire)
   local realm_root = dir .. "/v2/realms/" .. address.realm_id
   local launch_root = pane_root .. "/launches/" .. wire.launch_id
   local binding_root = launch_root .. "/bindings/" .. SAMPLES.binding.binding_id
-  assert(os.execute("rm -rf " .. shell_quote(pane_root)) == 0)
+  run_shell("rm -rf " .. shell_quote(pane_root))
   -- binding_root sits beneath every parent directory written below, so one mkdir_p suffices.
   mkdir_p(binding_root)
   write_json_file(realm_root .. "/realm.json", record_at(address, "realm"))
@@ -2176,7 +2182,7 @@ test("a thinking pane animates from the wall clock", function()
   materialize_state_case()
   write_sample(fixture_binding_dir() .. "/activity.json", "activity", { type = "thinking" })
   -- The shared fixture's review flag outranks thinking; remove it so the spinner is shown.
-  assert(os.execute("rm -f " .. shell_quote(fixture_pane_dir()) .. "/reviews/*.json") == 0)
+  run_shell("rm -f " .. shell_quote(fixture_pane_dir()) .. "/reviews/*.json")
   local window = pane_window(v2_pane(4261))
   local frames = {}
   for second = 1, 2 do
@@ -2514,7 +2520,7 @@ write_file(remote_home .. "/bin/attention", "#!/bin/sh\n"
   .. 'case "$1" in tab-source) cat ' .. shell_quote(remote_home .. "/tab-source.json")
     .. " ;; esac\n"
   .. 'printf "%s %s\\n" "$WEZTERM_ATTENTION_DIR" "$*" >> ' .. shell_quote(remote_calls) .. "\n")
-assert(os.execute("chmod 755 " .. shell_quote(remote_home .. "/bin/attention")) == 0)
+run_shell("chmod 755 " .. shell_quote(remote_home .. "/bin/attention"))
 
 local function write_pane_at(dir, incarnation_id, pane_id, activity_type)
   local wire = copy_json(WIRE_SAMPLE)
@@ -4553,8 +4559,7 @@ end)
 
 test("Alt+B names the launch the pane published, and says once why the command refused", function()
   local wire = materialize_v2_fixture(81)
-  assert(os.execute(
-    "rm -f " .. shell_quote(fixture_pane_dir(wire.address)) .. "/reviews/*.json") == 0)
+  run_shell("rm -f " .. shell_quote(fixture_pane_dir(wire.address)) .. "/reviews/*.json")
   wire.launch_id = "00000000-0000-4000-8000-000000000999"
   local _, config = load_key_plugin()
   local spec = v2_pane(9081, wire)
@@ -4910,7 +4915,7 @@ test_cases({
 end)
 
 test("get_attention_view returns cached provider facts without exposing the cache table", function()
-  assert(os.execute("rm -rf " .. shell_quote(test_dir .. "/v2")) == 0)
+  run_shell("rm -rf " .. shell_quote(test_dir .. "/v2"))
   materialize_state_case()
   local reloaded = load_test_plugin()
   local entry = v2_pane(9941)
@@ -6073,10 +6078,10 @@ end)
 -- Mirrors a wezterm.plugin.require checkout before install-cli.sh builds the writer.
 local function unbuilt_plugin_copy()
   local root = test_dir .. "/unbuilt-copy"
-  assert(os.execute("rm -rf " .. shell_quote(root) .. " && mkdir -p " .. shell_quote(root)
+  run_shell("rm -rf " .. shell_quote(root) .. " && mkdir -p " .. shell_quote(root)
     .. " && cp -R " .. shell_quote(repo_root .. "/plugin") .. " "
       .. shell_quote(repo_root .. "/protocol")
-    .. " " .. shell_quote(repo_root .. "/bin") .. " " .. shell_quote(root)) == 0)
+    .. " " .. shell_quote(repo_root .. "/bin") .. " " .. shell_quote(root))
   return root
 end
 
