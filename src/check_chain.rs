@@ -636,9 +636,21 @@ mod tests {
         }
     }
 
+    /// Whether `pid` is gone, or has ended and waits to be reaped. `ps` prints
+    /// no state for the first and one that starts with Z for the second.
+    fn has_ended(pid: i32) -> bool {
+        let out = Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("run ps");
+        let state = String::from_utf8_lossy(&out.stdout);
+        state.trim().is_empty() || state.trim_start().starts_with('Z')
+    }
+
     #[test]
     fn timeout_terminates_the_stdout_descendant() {
-        use crate::wezterm::{ProcessInspector, ProcessRead, SystemProcessInspector};
+        let own_pid = i32::try_from(std::process::id()).unwrap();
+        assert!(!has_ended(own_pid), "ps must see a running process");
         let (root, mut registration) = check("exit 0");
         let pid_file = root.join("descendant.pid");
         fs::write(&registration.executable,format!(
@@ -654,14 +666,13 @@ mod tests {
         let pid: i32 = fs::read_to_string(&pid_file).unwrap().parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         let stopped = loop {
-            match SystemProcessInspector.process(pid) {
-                ProcessRead::Gone => break true,
-                ProcessRead::Found(facts) if facts.zombie => break true,
-                _ if Instant::now() >= deadline => break false,
-                ProcessRead::Found(_) | ProcessRead::Unknown => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
+            if has_ended(pid) {
+                break true;
             }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         };
         if !stopped {
             // SAFETY: this pid was written by the disposable program we started.
