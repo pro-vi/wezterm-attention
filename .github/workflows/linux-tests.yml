@@ -72,7 +72,7 @@ jobs:
 
       - name: cargo clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --keep-going -- -D warnings
 
       # c_char is unsigned on arm64 Linux, so the crate can build here and not there.
       - name: cargo check for arm64
