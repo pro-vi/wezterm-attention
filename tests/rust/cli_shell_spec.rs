@@ -17,6 +17,8 @@ use uuid::Uuid;
 mod executables;
 #[path = "support/pty.rs"]
 mod pty;
+#[path = "support/script.rs"]
+mod script;
 #[path = "support/trusted_scratch.rs"]
 mod trusted_scratch;
 
@@ -142,7 +144,7 @@ impl Scratch {
     fn script(&self, rel: &str, body: &str) -> PathBuf {
         let path = self.0.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        trusted_scratch::write_script(&path, body)
+        script::write_script(&path, body)
     }
 
     fn pane_listing(&self, rows: &[Value]) {

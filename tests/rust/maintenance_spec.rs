@@ -36,6 +36,8 @@ use wezterm_attention::wezterm::{
 mod bindings_socket;
 #[path = "support/pty.rs"]
 mod pty;
+#[path = "support/script.rs"]
+mod script;
 
 const ABSENCE_INTERVAL: u64 = ABSENCE_INTERVAL_NS as u64;
 const RETENTION_AGE: u64 = RETENTION_AGE_NS as u64;
@@ -741,9 +743,8 @@ impl Setup {
     /// Installs a fixture-local WezTerm CLI and returns the directory for `PATH`.
     fn fake_wezterm(&self, directory: &str, script: &str) -> PathBuf {
         let dir = self._scratch.0.join(directory);
-        let executable = dir.join("wezterm");
-        write_bytes(&executable, format!("#!/bin/sh\n{script}\n"));
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::create_dir_all(&dir).expect("create directory");
+        script::write_script(&dir.join("wezterm"), script);
         dir
     }
     /// Installs a fake `wezterm` printing `rows` first on `PATH` so the CLI never reaches a real one.

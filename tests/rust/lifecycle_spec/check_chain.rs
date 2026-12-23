@@ -144,9 +144,7 @@ impl HoldHarness {
 
     fn script(&self, body: &str) -> PathBuf {
         let path = self.scratch(&format!("check-{}", Uuid::new_v4()));
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        write_script(&path, body)
     }
 
     fn hold_script(&self) -> PathBuf {

@@ -14,12 +14,10 @@ fn public_inspector_and_reply_sink_recipes_execute() {
         "00000000000000000200",
     );
     let fake = setup._scratch.0.join("wezterm");
-    fs::write(
+    write_script(
         &fake,
-        "#!/bin/sh\nprintf '%s\\n' '[{\"pane_id\":\"42\",\"tab_id\":7,\"window_id\":3,\"left_col\":0,\"top_row\":0,\"size\":{\"cols\":80,\"rows\":24},\"cwd\":\"file:///tmp/\"}]'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        "printf '%s\\n' '[{\"pane_id\":\"42\",\"tab_id\":7,\"window_id\":3,\"left_col\":0,\"top_row\":0,\"size\":{\"cols\":80,\"rows\":24},\"cwd\":\"file:///tmp/\"}]'",
+    );
     setup
         .env
         .insert("WEZTERM_EXECUTABLE".into(), fake.to_str().unwrap().into());

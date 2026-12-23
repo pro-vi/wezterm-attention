@@ -33,6 +33,9 @@ mod executables;
 
 #[path = "support/pty.rs"]
 mod pty;
+#[path = "support/script.rs"]
+mod script;
+use script::write_script;
 
 #[path = "support/snapshot_fixtures.rs"]
 mod snapshot_fixtures;
@@ -825,13 +828,6 @@ fn patch_raw_json_file(path: &Path, edit: impl FnOnce(&mut Value)) {
 fn make_dir_blocking_file(path: &Path) {
     let _ = fs::remove_file(path);
     fs::create_dir_all(path).expect("create blocking directory");
-}
-
-#[track_caller]
-fn write_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write executable script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
 }
 
 #[track_caller]

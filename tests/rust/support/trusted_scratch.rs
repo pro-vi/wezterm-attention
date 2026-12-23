@@ -10,10 +10,12 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use uuid::Uuid;
 use wezterm_attention::wezterm::resolve_wezterm_executable;
+
+use crate::script::write_script;
 
 pub struct TrustedScratch(pub PathBuf);
 
@@ -60,10 +62,4 @@ impl Drop for TrustedScratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-pub fn write_script(path: &Path, body: &str) -> PathBuf {
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write script");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make script executable");
-    path.to_path_buf()
 }

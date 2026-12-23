@@ -2,6 +2,8 @@
 mod executables;
 #[path = "support/pty.rs"]
 mod pty;
+#[path = "support/script.rs"]
+mod script;
 #[path = "support/trusted_scratch.rs"]
 mod trusted_scratch;
 
@@ -804,7 +806,7 @@ fn executable_resolution_matrix() {
     // Fallback below a group-writable directory is rejected; private 0700 succeeds.
     let shared = scratch.0.join("shared");
     fs::create_dir(&shared).unwrap();
-    let sub = trusted_scratch::write_script(&shared.join("wezterm"), "exit 0");
+    let sub = script::write_script(&shared.join("wezterm"), "exit 0");
     set_mode(&shared, 0o700);
     let sfb = std::slice::from_ref(&sub);
     check_ok("0700 dir", None, None, None, sfb, &sub);
@@ -1353,7 +1355,7 @@ fn a_complete_realm_wide_answer_exits_zero_beside_its_diagnostics() {
     let bin = f.scratch.0.join("bin");
     fs::create_dir(&bin).unwrap();
     let script = "printf '%s' '[{\"pane_id\":42,\"tty_name\":\"/dev/ttys999\"}]'";
-    trusted_scratch::write_script(&bin.join("wezterm"), script);
+    script::write_script(&bin.join("wezterm"), script);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_attention"));
     cmd.args(["bindings", "--all"])
         .env_clear()

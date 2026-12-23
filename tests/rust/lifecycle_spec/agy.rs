@@ -309,9 +309,7 @@ impl AgyFixture {
 
     fn make_exe(&self, name: &str, body: &str) -> PathBuf {
         let path = self.setup._scratch.0.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        write_script(&path, body)
     }
 
     fn write_steps(&self, steps: &[(&str, &str)]) {
