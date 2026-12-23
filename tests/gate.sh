@@ -138,6 +138,7 @@ node tests/fixtures/lifecycle/check-coverage.mjs
 # The bash integration has to work beside bash-preexec, which owns the DEBUG
 # trap wherever it is loaded; WezTerm's own shell integration carries a copy.
 # Pinned by commit and checked by hash, because the file is sourced.
+# .github/workflows/linux-tests.yml carries the same pin, and Pi 0.80.5's below.
 bash_preexec=${ATTENTION_TEST_BASH_PREEXEC:-}
 if [ -z "$bash_preexec" ]; then
   bash_preexec="$gate_scratch/bash-preexec.sh"
