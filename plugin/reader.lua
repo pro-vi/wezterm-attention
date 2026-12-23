@@ -22,6 +22,7 @@ return function(context)
   local age_exceeds_ms = protocol_api.age_exceeds_ms
   local list_contains = protocol_api.list_contains
   local deep_copy = protocol_api.deep_copy
+  local deep_equal = protocol_api.deep_equal
 
   local role_fields = {
     request = "request_observation_ids", result = "result_observation_ids",
@@ -846,6 +847,18 @@ return function(context)
     local function written_after_now(current)
       return current and now_unix_ns and now_unix_ns < latest_written_unix_ns(current)
     end
+    local badge_acknowledgement
+    local raw_activity = records.activity
+    if acknowledgement and raw_activity and same_target(acknowledgement.target, current_target)
+      and same_target(raw_activity.target, current_target)
+      and acknowledgement.activity_event_id == raw_activity.event_id then
+      badge_acknowledgement = {
+        activity_event_id = acknowledgement.activity_event_id,
+        event_id = acknowledgement.event_id,
+        target = deep_copy(acknowledgement.target),
+        written_at_unix_ns = acknowledgement.written_at_unix_ns,
+      }
+    end
     local lifecycle
     local previous_lifecycle = previous and previous.lifecycle
     if (snapshot or children_snapshot) and previous_lifecycle
@@ -856,21 +869,17 @@ return function(context)
         and #previous_lifecycle.diagnostics == 0
         and not written_after_now(snapshot) and not written_after_now(children_snapshot) then
       lifecycle = previous_lifecycle
-      lifecycle.badge_acknowledgement = nil
+      -- Another view may hold the same facet, from a read that overlapped this
+      -- one, so it is copied rather than changed.
+      if not deep_equal(lifecycle.badge_acknowledgement, badge_acknowledgement) then
+        lifecycle = {}
+        for name, value in pairs(previous_lifecycle) do lifecycle[name] = value end
+        lifecycle.badge_acknowledgement = badge_acknowledgement
+      end
     else
       lifecycle = lifecycle_facet(snapshot, snapshot_status, snapshot_problem, now_unix_ns,
         children_snapshot, children_status, children_problem, prompts, prompts_problem)
-    end
-    local raw_activity = records.activity
-    if acknowledgement and raw_activity and same_target(acknowledgement.target, current_target)
-      and same_target(raw_activity.target, current_target)
-      and acknowledgement.activity_event_id == raw_activity.event_id then
-      lifecycle.badge_acknowledgement = {
-        activity_event_id = acknowledgement.activity_event_id,
-        event_id = acknowledgement.event_id,
-        target = deep_copy(acknowledgement.target),
-        written_at_unix_ns = acknowledgement.written_at_unix_ns,
-      }
+      lifecycle.badge_acknowledgement = badge_acknowledgement
     end
 
     return {

@@ -177,8 +177,8 @@ return function(context)
       local label = ({ claude = "Claude", codex = "Codex", pi = "Pi", agy = "Agy" })[provider]
       report_error_once("title-churn:" .. cache_key .. ":" .. scope,
         label
-          and (label .. " pane title is changing on every poll; give the tab a title of its own or disable " .. label .. " title updates")
-          or "pane title is changing on every poll; give the tab a title of its own")
+          and (label .. " pane title is changing between reads; give the tab a title of its own or disable " .. label .. " title updates")
+          or "pane title is changing between reads; give the tab a title of its own")
     end
     return nil
   end
