@@ -712,14 +712,14 @@ runs nothing, so some of its answers are weaker than they look:
   `antigravity-cli/installation_id` for `agy` (1.6.3). An agent you no longer
   use is still reported until that entry is gone.
 - A profile that only an alias or a launcher names is not seen until a session
-  of it is recorded. Run doctor with `CLAUDE_CONFIG_DIR` or `CODEX_HOME` set
-  to it.
+  of it is recorded, unless doctor runs with the agent's variable set to it.
 - A binding recorded from a profile counts as proof that its hooks work. When
   its file names none of them, doctor assumes they come from a wrapper script,
   a plugin or another settings file, for the agent's other profiles too, and
   says so only in the probe's `notes`. Losing only some hooks is reported at
-  once, except for an event that keeps another command, which could be a
-  wrapper and is named in the `notes`.
+  once, except for an event that keeps a command that could be a wrapper, which
+  is named in the `notes`. A line that runs `attention hooks event` for another
+  event or agent is not one.
 - So an agent that lost all its hooks is not a finding until `attention sweep
   --apply` removes its bindings: 30 days after they ended, or sooner when more
   than 500 ended ones share their mux socket. It never removes those of a mux
@@ -729,7 +729,7 @@ runs nothing, so some of its answers are weaker than they look:
   records yourself.
 - Hooks that come from somewhere else are reported as missing where doctor has
   no such proof: all of them before the agent's first binding, and, in a file
-  that names some of the hooks, those for events the file has no command for.
+  that names some of the hooks, those for events the file has no such command for.
 - A line counts when it runs `attention hooks event` for its event, whether or
   not the event is then accepted. One that ends in `; true` or runs through a
   relay looks registered and
@@ -737,16 +737,18 @@ runs nothing, so some of its answers are weaker than they look:
   So does a hook Codex skips because it is not approved or was switched off in
   `/hooks`.
 - The program a line names is not looked for. A path to a deleted `attention`,
-  another program given the same words, and a line that starts with `#` or
+  another program given the same words, and a command that starts with `#` or
   `echo` all look registered.
 - Whether the agent accepts the rest of a file is not checked. Claude Code
   2.1.357 skips a hook whose `timeout` is a string and the whole file when
   `disableAllHooks` is one, and Codex (its source at `26ad281f`) skips all of
-  `hooks.json` for one hook without a `type`.
+  `hooks.json` for one hook without a `type` or an event listed twice.
 - Codex's `config.toml` is read by its lines, not as TOML. A hook that is not
   in a `[[hooks.<Event>.hooks]]` table, or is in another event's, looks
   registered, its matcher is not seen, and neither is a switch written as
-  `features = { hooks = false }`.
+  `features = { hooks = false }`. A wrapper command in it is not seen, so its
+  event is reported as missing where the profile names others of Attention's
+  hooks.
 - For `agy` a line counts inside a matcher group and outside one, on every
   event. `agy plugin validate` (1.6.3) says of a plugin's hook written the wrong
   way round that it never runs; whether that holds for
