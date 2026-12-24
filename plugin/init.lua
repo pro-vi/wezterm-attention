@@ -634,7 +634,6 @@ function M.apply_to_config(config, opts)
 
   -- Whatever the renderer: a local pane's published identity is checked
   -- against this answer as well as the bar publishing under it.
-  -- This callback may yield; pane-state polling has already finished in its own callback.
   wezterm.on("update-status", function(_window, pane)
     settle_tab_source(os.getenv("WEZTERM_UNIX_SOCKET"))
     runtime.settle_domain_sources(pane)

@@ -22,8 +22,12 @@ return function(context)
   --- A fetch, or an acknowledgement, still running after this long is given
   --- up on, so one ssh that hangs cannot stop it for good.
   local fetch_abandon_ms = 60000
-  --- A pane wanted by no poll for this long is no longer fetched.
-  local wanted_for_ms = 10000
+  --- A pane wanted by no poll for this long is no longer fetched. Only a full
+  --- read of its window wants a pane in the background, and the next can be long
+  --- after. A fetch replaces all that the one before it read, so a tab dropped
+  --- too early would keep its state; a closed pane kept too long costs a few
+  --- lines of each fetch.
+  local wanted_for_ms = 600000
   --- Records read longer ago than this are no longer shown: nothing at all
   --- is better than a state that may have ended.
   local stale_after_ms = 30000
@@ -415,10 +419,8 @@ exec "$attention" "$@"
 
   --- Start a fetch for each domain a poll showed, when one is due, through
   --- `call_after`, so the ssh runs in a callback of its own and no poll or
-  --- tab bar draw waits on it. It asks for the panes in `reads`, the
-  --- identities the latest full reads found: those can be longer ago than a
-  --- pane stays wanted.
-  local function request(domains, call_after, reads)
+  --- tab bar draw waits on it.
+  local function request(domains, call_after)
     if type(call_after) ~= "function" or type(wezterm.run_child_process) ~= "function" then
       report_error_once("remote-fetch-unavailable", "cannot read the records of a domain on another "
         .. "machine: wezterm.time.call_after or wezterm.run_child_process is unavailable")
@@ -432,9 +434,6 @@ exec "$attention" "$@"
         state.token = state.token + 1
         state.started_ms, state.running_since = at, at
         local token = state.token
-        for _, read in ipairs(reads) do
-          if read.remote_domain == domain then want(domain, read) end
-        end
         call_after(0, function() fetch(domain, token) end)
       end
     end

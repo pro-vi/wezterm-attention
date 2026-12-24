@@ -395,6 +395,9 @@ install_writer(writer_root, "attention " .. load_protocol().protocol.writer_vers
 local function load_key_plugin(options, config)
   local opts = merge({ auto_poll = false, dir = test_dir, integration_root = writer_root }, options)
   local cfg = config or {}
+  -- Every poll reads every pane, so a test sees a changed record by polling
+  -- again. with_gui, whose tests are of when panes are read, undoes this.
+  cfg.status_update_interval = cfg.status_update_interval or 0
   local instance = dofile(repo_root .. "/plugin/init.lua")
   instance.apply_to_config(cfg, opts)
   return instance, cfg
@@ -611,15 +614,8 @@ end
 -- so polls started by the plugin itself read on the same clock.
 local fixture_now = protocol_fixture.state_case.now_unix_ns
 
---- Poll options that have every pane's records read now, however recently they
---- were. A test that polls twice to see a changed record, or to count polls,
---- asks for this; only the tests of when a window's panes are read do not.
-local function read_all(opts)
-  return merge({ fresh = true }, opts)
-end
-
 local function fixture_poll_options(extra)
-  return read_all(merge({ now_unix_ns = fixture_now, call_after = function() end }, extra))
+  return merge({ now_unix_ns = fixture_now, call_after = function() end }, extra)
 end
 
 wezterm.time = {
@@ -837,16 +833,19 @@ mux_pane = function(pane_id, spec)
       get_title = function() error("pane " .. pane_id .. " not found in mux") end,
     }
   end
-  local user_vars = {}
-  if spec.published ~= nil then user_vars.WEZTERM_PANE = tostring(spec.published) end
-  if spec.attention ~= nil then
-    user_vars.WEZTERM_ATTENTION = type(spec.attention) == "string"
-      and spec.attention or encode_json(spec.attention)
-  end
   return {
     pane_id = function() return pane_id end,
     get_domain_name = function() return spec.domain or "local" end,
-    get_user_vars = function() return user_vars end,
+    -- As `spec` stands when it is asked, so a test can change who the pane is.
+    get_user_vars = function()
+      local user_vars = {}
+      if spec.published ~= nil then user_vars.WEZTERM_PANE = tostring(spec.published) end
+      if spec.attention ~= nil then
+        user_vars.WEZTERM_ATTENTION = type(spec.attention) == "string"
+          and spec.attention or encode_json(spec.attention)
+      end
+      return user_vars
+    end,
     get_title = function() return spec.title end,
   }
 end
@@ -962,7 +961,7 @@ local function poll_win(window, extra, instance)
 end
 
 local function poll_tabs(window_id, tabs, options)
-  attention.poll(window_double({ window_id = window_id, tabs = tabs, focused = false }), read_all(options))
+  attention.poll(window_double({ window_id = window_id, tabs = tabs, focused = false }), options)
 end
 
 local function poll(pane_ids, spec)
@@ -977,13 +976,13 @@ end
 local function poll_v2(pane, opts, instance)
   local window = pane_window(pane)
   local target = instance or attention
-  target.poll(window, read_all(opts or fixture_poll_options()))
+  target.poll(window, opts or fixture_poll_options())
   return window
 end
 
 local function assert_poll_denied(path, window, opts, instance, message)
   local ok, err = call_with_denied_open(path, "permission denied",
-    (instance or attention).poll, window, read_all(opts or fixture_poll_options()))
+    (instance or attention).poll, window, opts or fixture_poll_options())
   assert(ok, (message or "read failure escaped") .. ": " .. tostring(err))
 end
 
@@ -1016,7 +1015,7 @@ local function poll_focused(spec)
   local win_spec = merge({ focused = true }, spec)
   if spec.panes then win_spec.tabs = { spec.panes } end
   local w = window_double(win_spec)
-  attention.poll(w, read_all(merge({ now_unix_ns = fixture_now }, spec.opts)))
+  attention.poll(w, merge({ now_unix_ns = fixture_now }, spec.opts))
   return w
 end
 
@@ -1470,7 +1469,7 @@ test_cases({
       local foreign = tab_order_path(9793, "b")
       write_file(foreign, "foreign")
       local polling = window_double({ window_id = 9799, tabs = {} })
-      attention.poll(polling, read_all({ gui_windows = { polling } }))
+      attention.poll(polling, { gui_windows = { polling } })
       assert(not path_exists(tab_order_path(9793, "a")) and read_path(foreign) == "foreign")
       os.remove(foreign)
     end },
@@ -1630,7 +1629,7 @@ test("two GUIs drawing the same window id never remove each other's tab order", 
   local other_format = assert(latest_handler("format-tab-title"))
   drain_warnings()
   poll({ 9862 })
-  other.poll(pane_window(9863), read_all())
+  other.poll(pane_window(9863))
   local mine = gui_tab(9860, 9861, { 9862 })
   local theirs = gui_tab(9860, 9861, { 9863 })
   local shared = tab_order_path(9860)
@@ -1746,7 +1745,7 @@ test("a mux-client pane drawn before any poll shows no other pane's attention", 
   for _ = 1, 2 do
     attention.poll(pane_window({
       id = 9747, published = 9746, domain = "unix", title = "server-job",
-    }), read_all())
+    }))
   end
   -- Distinct unpolled client pane whose GUI-local id happens to be 9746.
   pane_window({ id = 9746, domain = "unix" }, { window_id = 9748 })
@@ -1789,7 +1788,7 @@ local function poll_with_inventory(polling_window_id, live_window_ids)
     live[index] = window_double({ window_id = id, tabs = {} })
   end
   attention.poll(pane_window(9899, { window_id = polling_window_id }),
-    read_all({ gui_windows = function() return live end }))
+    { gui_windows = function() return live end })
 end
 
 test_cases({
@@ -1822,7 +1821,7 @@ test_cases({
       publish_window(first[1], first[2], first[3])
     elseif step[1] == "inventory_error" then
       attention.poll(pane_window(9899, { window_id = poller }),
-        read_all({ gui_windows = function() error("inventory unavailable") end }))
+        { gui_windows = function() error("inventory unavailable") end })
     else
       poll_with_inventory(poller, step[1])
     end
@@ -1848,7 +1847,7 @@ test_cases({
     expected = internal.address_cache_key(WIRE_SAMPLE.address)
   else
     write_activity(case.translated, "stop")
-    attention.poll(pane_window({ id = case.win[3], published = case.translated, domain = "mux" }), read_all())
+    attention.poll(pane_window({ id = case.win[3], published = case.translated, domain = "mux" }))
     expected = tostring(case.translated)
   end
   draw_single(case.win[1], case.win[2], { case.win[3] })
@@ -2384,7 +2383,7 @@ test_cases({
       poll({ 7003 })
       assert(get_attention(7003) == "notify")
       -- Unrelated remote pane whose GUI-local id is also 7003 must not touch 7003's cache.
-      attention.poll(pane_window({ id = 7003, domain = "unix" }), read_all())
+      attention.poll(pane_window({ id = 7003, domain = "unix" }))
       assert(get_attention(7003) == "notify")
       local rendered = format_tab_title(tab(7003, 7003, true))
       assert(type(rendered) == "string" and not rendered:find(MARK.notify .. " ", 1, true))
@@ -2461,8 +2460,8 @@ local function republished_sockets(config, domain, triple, environment)
     local instance = load_test_plugin({ renderer = "manual" }, config.at_load or {})
     if config.after_load then config.after_load(config.at_load) end
     local window = pane_window({ id = 9981, domain = domain })
-    instance.poll(window, read_all({ call_after = function() end }))
-    instance.poll(window, read_all({ call_after = function() end }))
+    instance.poll(window, { call_after = function() end })
+    instance.poll(window, { call_after = function() end })
   end)
   local sockets = {}
   for _, argv in ipairs(spawned) do
@@ -3307,13 +3306,13 @@ test("built-in and manual formatter contexts expose identical named attention", 
     end,
   })
   -- Poll first so GUI pane numbers map to cache keys before seeding the cache.
-  built.poll(tab_window({ 7601, 7602 }), read_all())
+  built.poll(tab_window({ 7601, 7602 }))
   built._internal.attention_cache["7601"] = copy_json(cached)
   local built_rendered = latest_handler("format-tab-title")(
     tab(7601, 7602, false), { "tabs" }, { "panes" }, {}, false, 80)
 
   local manual = load_test_plugin({ renderer = "manual", show_provider = true })
-  manual.poll(tab_window({ 7601, 7602 }), read_all())
+  manual.poll(tab_window({ 7601, 7602 }))
   manual._internal.attention_cache["7601"] = copy_json(cached)
   local manual_rendered = manual.wrap_title_formatter(function(_, ctx)
     manual_ctx = ctx
@@ -3421,14 +3420,14 @@ test_cases({
 }, function(case)
   if case.settle then
     local window = pane_window({ id = case.pane, title = case.settle })
-    attention.poll(window, read_all())
-    attention.poll(window, read_all())
+    attention.poll(window)
+    attention.poll(window)
   end
   for _, value in ipairs(case.samples or {}) do
     internal.sample_settled_title(tostring(case.pane), "launch", value, nil)
   end
   for _, check in ipairs(case.checks) do
-    if check.poll then attention.poll(pane_window({ id = case.pane, title = check.poll }), read_all()) end
+    if check.poll then attention.poll(pane_window({ id = case.pane, title = check.poll })) end
     local drawn = tab(case.pane, case.pane + 1, false)
     if check.tab_title ~= nil then drawn.tab_title = check.tab_title end
     if check.dir then drawn.active_pane.current_working_dir = { file_path = check.dir } end
@@ -3468,7 +3467,7 @@ test("title churn logs once per full launch and never writes a title", function(
   local window = window_double({
     tabs = { { { id = 17651, title = "a" } }, { { id = 17652, title = "x" } } },
   })
-  attention.poll(window, read_all())
+  attention.poll(window)
   assert(#window.title_writes == 0)
 end)
 
@@ -4105,7 +4104,7 @@ test("a child's count does not depend on the clock, and a quiet child keeps coun
     { utc_now = function() return nil, "probe_unavailable" end },
   }) do
     options.call_after = function() end
-    attention.poll(tab_window({ 4246, 4247 }), read_all(options))
+    attention.poll(tab_window({ 4246, 4247 }), options)
     local view = assert(pane_view(4247), "the pane has a view")
     assert(view.type == "notify", "non-TTL activity must survive any clock")
     assert(view.subagents == 2,
@@ -4120,7 +4119,7 @@ test("an invalid or future identity is diagnosed and shows nothing", function()
   for _, probe in ipairs({
     { 7780, "not-json", "record_invalid", true }, { 7783, future, "future_schema", false },
   }) do
-    attention.poll(pane_window(v2_pane(probe[1], probe[2], { published = 7781 })), read_all())
+    attention.poll(pane_window(v2_pane(probe[1], probe[2], { published = 7781 })))
     assert(get_attention(7781) == nil)
     if probe[4] then
       local rendered = format_tab_title(tab(probe[1], 7782, false))
@@ -4621,7 +4620,7 @@ local function with_publication_capture(callback)
     local domain_cfg = { unix_domains = { { name = "selective", socket_path = socket } } }
     local instance = load_test_plugin(nil, domain_cfg)
     function capture.poll(w, times)
-      for _ = 1, (times or 1) do instance.poll(w, read_all(capture.options)) end
+      for _ = 1, (times or 1) do instance.poll(w, capture.options) end
     end
     callback(instance, capture)
   end)
@@ -4647,7 +4646,7 @@ test("initial publication excludes live server ids across windows, not GUI-local
     local window = tab_window(first, { window_id = 18000 })
     tab_window(second, { window_id = 18001 })
     capture.on_query = function()
-      window:mux_window():tabs()[1]:panes()[1]:get_user_vars().WEZTERM_PANE = "101"
+      first[1].published = 101
     end
     capture.poll(window, 2)
     assert(#capture.spawned == 1 and capture.queries == 1)
@@ -4766,7 +4765,7 @@ local function with_republication(domain, socket, callback, answer)
       local times = type(times_or_extra) == "number" and times_or_extra or 1
       local opts = merge({ call_after = capture.call_after },
         type(times_or_extra) == "table" and times_or_extra or extra)
-      for _ = 1, times do instance.poll(window, read_all(opts)) end
+      for _ = 1, times do instance.poll(window, opts) end
     end
     callback(instance, capture)
   end)
@@ -5581,10 +5580,10 @@ test("a workspace switch hides a window without losing its views or its tab orde
 
   publish_window(13044, 13045, 13046)
   window_double({ window_id = 13044, tabs = {} })
-  attention.poll(other, read_all({ gui_windows = { other } }))
+  attention.poll(other, { gui_windows = { other } })
   assert(path_exists(tab_order_path(13044)), "a hidden window keeps its tab order")
   mux_windows_by_id[13044] = nil
-  attention.poll(other, read_all({ gui_windows = { other } }))
+  attention.poll(other, { gui_windows = { other } })
   assert(not path_exists(tab_order_path(13044)), "a closed window's tab order is withdrawn")
 end)
 
@@ -5654,7 +5653,7 @@ test("GUI callback exceptions do not corrupt future polls and title opt-out does
   local instance = dofile(repo_root .. "/plugin/init.lua")
   instance._internal.sample_settled_title("prior", "launch", "old", nil)
   local calls = 0
-  instance.apply_to_config({}, {
+  instance.apply_to_config({ status_update_interval = 0 }, {
     auto_poll = false, dir = test_dir, review_key = false, auto_clear = {},
     settled_title_fallback = false,
     on_view_change = function()
@@ -5767,7 +5766,7 @@ test("Alt+B replaces the same pane's earlier identity", function()
   local id = 12013
   local instance, config = load_key_plugin()
   instance.poll(pane_window({ id = id, domain = "local" }, { window_id = 9024 }),
-    read_all({ now_ms = 1000, call_after = function() end }))
+    { now_ms = 1000, call_after = function() end })
   local entry = claimed_entry(id, "local", id, "f")
   press_flag_key(config, "b", pane_window(entry, { window_id = 9024 }), entry)
   local view = assert(pane_view(entry, instance))
@@ -6120,8 +6119,8 @@ test("a discovered root without the writer is named once and starts no process",
       "a root without its writer is not exported")
     instance._internal.acquire_tab_source("/test/unbuilt.sock")
     local window = pane_window({ id = 9971, domain = "unbuilt" })
-    instance.poll(window, read_all({ call_after = function() end }))
-    instance.poll(window, read_all({ call_after = function() end }))
+    instance.poll(window, { call_after = function() end })
+    instance.poll(window, { call_after = function() end })
   end)
   assert(started == 0, "a root with no writer must start no process, started " .. started)
 end)
@@ -6194,7 +6193,9 @@ do
     end
     function gui.load(extra)
       gui.generation = (gui.generation or 0) + 1
+      local interval = gui.config.status_update_interval
       gui.instance, gui.config = load_test_plugin(merge(merge({}, options), extra), gui.config)
+      gui.config.status_update_interval = interval
       return gui.instance
     end
     function gui.event(window, extra) gui.instance.poll(window, extra) end
@@ -6205,7 +6206,10 @@ do
     local open = io.open
     with_overrides({
       { wezterm, "GLOBAL", {} },
-      { wezterm, "sleep_ms", function(ms) coroutine.yield(ms) end },
+      { wezterm, "sleep_ms", function(ms)
+        assert(ms >= 0, "error converting Lua integer to u64 (out of range)")
+        coroutine.yield(ms)
+      end },
       { wezterm, "gui", { gui_windows = function() return gui.windows end } },
       { os, "time", function() return math.floor(gui.ms / 1000) end },
       { wezterm, "time", {
@@ -6345,19 +6349,11 @@ do
     with_gui({ auto_poll = false, on_view_change = function(m) messages[#messages + 1] = m end }, function(gui)
       write_activity(20041, "thinking")
       write_activity(20042, "review")
-      local published = seeded_wire(20041)
-      local pane = mux_pane(20040, { domain = "unix" })
-      pane.get_user_vars = function() return { WEZTERM_ATTENTION = published and encode_json(published) } end
-      local spec = { tabs = {}, focused = true }
-      local window = gui.show(spec)
-      window.mux_window = function()
-        return { tabs = function() return { { tab_id = function() return 1 end,
-          panes = function() return { pane } end } } end }
-      end
-      window.active_pane = function() return pane end
+      local pane = v2_pane(20040, seeded_wire(20041))
+      local window = gui.show({ tabs = { { pane } }, focused = true, active_pane_id = pane })
       gui.event(window)
       assert(gui.type(20041) == "thinking" and gui.instance.get_attention(20041) == "thinking")
-      published = seeded_wire(20042)
+      pane.attention = seeded_wire(20042)
       gui.event(window)
       assert(gui.instance.get_attention(20042) == "review", "its new identity is read at once")
       assert(cached_view(20041, gui.instance) == nil, "and the one it gave up is dropped")
@@ -6389,7 +6385,7 @@ do
     end)
   end)
 
-  test("fresh, another state directory, and a window with no GUI window read every pane at once", function()
+  test("fresh, and a window with no GUI window, read every pane at once", function()
     with_gui(by_events, function(gui)
       write_activity(20061, "thinking")
       local window = gui.show({ tabs = { { 20061 } } })
@@ -6399,20 +6395,14 @@ do
       gui.pass(999)
       gui.event(window)
       assert(gui.reads[20061] == 2, "and starts the interval again")
-      local elsewhere = test_dir .. "/other-state"
-      write_claimed_pane(elsewhere, seeded_wire(20061))
-      gui.event(window, { dir = elsewhere })
-      assert(gui.reads[20061] == 3, "a view from one state directory says nothing of another")
-      gui.event(window, { dir = elsewhere })
-      assert(gui.reads[20061] == 3)
 
       write_activity(20062, "thinking")
       local stand_in = window_double({ tabs = { { 20062 } } })
       gui.event(stand_in)
       gui.event(stand_in)
       assert(gui.reads[20062] == 2, "WezTerm sends no events for a window it does not show")
-      gui.event(window, { dir = elsewhere, gui_windows = function() error("unavailable") end })
-      assert(gui.reads[20061] == 3, "a listing that fails does not make every event read")
+      gui.event(window, { gui_windows = function() error("unavailable") end })
+      assert(gui.reads[20061] == 2, "a listing that fails does not make every event read")
     end)
   end)
 
@@ -6475,6 +6465,31 @@ do
       gui.advance(1000)
       assert(gui.type(20083) == nil, "an activity read between reads gets its wakeup too")
       assert(gui.reads[20082] == 1)
+    end)
+  end)
+
+  test("a wakeup left from an earlier mark does not cancel the one a later mark waits for", function()
+    with_gui({ auto_poll = false, auto_clear = {} }, function(gui)
+      gui.config.status_update_interval = 60000
+      local function mark()
+        write_activity(20086, "stop", nil, nil, { ttl_ms = 10000,
+          written_at_unix_ns = string.format("%011d%09d", math.floor(gui.ms / 1000), 0) })
+      end
+      mark()
+      local spec = { tabs = { { 20086 } }, focused = true, active_pane_id = 20086 }
+      local window = gui.show(spec)
+      gui.event(window)
+      gui.advance(5000)
+      write_activity(20086, "thinking")
+      gui.event(window)
+      gui.advance(1000)
+      mark()
+      gui.event(window)
+      spec.focused = false
+      gui.advance(9990)
+      assert(gui.type(20086) == "stop", "precondition: the first mark's time has passed, not the last one's")
+      gui.advance(20)
+      assert(gui.type(20086) == nil, "10 s after it was written, got " .. tostring(gui.type(20086)))
     end)
   end)
 
@@ -6607,22 +6622,19 @@ do
   test("with auto_poll = false the timer makes good a poll that came too early, and nothing more", function()
     with_gui(by_events, function(gui)
       write_activity(20126, "thinking")
-      local elsewhere = test_dir .. "/owed-state"
-      write_claimed_pane(elsewhere, seeded_wire(20126))
       local window = gui.show({ tabs = { { 20126 } } })
       gui.advance(5000)
       assert(gui.reads[20126] == nil, "the config polls when it chooses")
-      gui.event(window, { dir = elsewhere })
+      gui.event(window)
       gui.advance(5000)
       assert(gui.reads[20126] == 1)
-      gui.event(window, { dir = elsewhere })
+      gui.event(window)
       gui.advance(200)
-      gui.event(window, { dir = elsewhere })
+      gui.event(window)
       gui.advance(799)
       assert(gui.reads[20126] == 2)
       gui.advance(1)
       assert(gui.reads[20126] == 3, "the early poll is carried out when the interval is up")
-      assert(gui.type(20126) == nil, "from the directory it named")
       gui.advance(5000)
       assert(gui.reads[20126] == 3, "once, got " .. gui.reads[20126])
     end)
@@ -6660,6 +6672,65 @@ do
       gui.event(stock, { fresh = true, active_pane = mux_pane(20136) })
       assert(gui.type(20136) == "notify")
       assert(#stock.actions == 0 and #able.actions == 0, "no key action reaches an unfocused window")
+    end)
+  end)
+
+  test("a callback that polls reads no pane again", function()
+    local gui_window, instance
+    local told = 0
+    with_gui({ auto_poll = false, on_view_change = function()
+      told = told + 1
+      instance.poll(gui_window, { fresh = true })
+    end }, function(gui)
+      for id = 20561, 20563 do write_activity(id, "thinking") end
+      gui_window, instance = gui.show({ tabs = { { 20561 }, { 20562 }, { 20563 } } }), gui.instance
+      gui.event(gui_window)
+      assert(told == 3, "precondition: told of each pane, got " .. told)
+      assert(gui.reads[20561] == 1, "got " .. gui.reads[20561])
+    end)
+  end)
+
+  test("a title that settles redraws the tab bar", function()
+    with_gui(by_events, function(gui)
+      write_activity(20564, "stop")
+      local window = gui.show({ tabs = { { v2_pane(20564, seeded_wire(20564), { title = "building" }) } } })
+      local redraws = 0
+      window.redraw_tab_bar = function() redraws = redraws + 1 end
+      gui.event(window)
+      for _, expected in ipairs({ 1, 0 }) do
+        redraws = 0
+        gui.event(window, { fresh = true })
+        assert(redraws == expected, "expected " .. expected .. ", got " .. redraws)
+      end
+    end)
+  end)
+
+  test("a spinner does not redraw a window in the background between reads", function()
+    with_gui(by_events, function(gui)
+      gui.config.status_update_interval = 5000
+      write_activity(20138, "thinking")
+      local window = gui.show({ tabs = { { 20138 } }, focused = false })
+      local redraws = 0
+      window.redraw_tab_bar = function() redraws = redraws + 1 end
+      gui.event(window)
+      redraws = 0
+      gui.pass(1000)
+      gui.event(window)
+      assert(redraws == 0, "got " .. redraws)
+    end)
+  end)
+
+  test("a window that closes as the timer comes to it does not stop the timer", function()
+    with_gui(by_plugin, function(gui)
+      write_activity(20139, "thinking")
+      local closing = gui.show({ tabs = { { 20138 } } })
+      gui.show({ tabs = { { 20139 } } })
+      gui.advance(1000)
+      local before = gui.reads[20139]
+      closing.mux_window = function() error("window id is not valid") end
+      gui.advance(5000)
+      assert(gui.reads[20139] == before + 5, "the other window is still read, got " .. gui.reads[20139] - before)
+      assert_errors_contain("a timed poll failed", 1)
     end)
   end)
 
@@ -6793,6 +6864,7 @@ do
       local spec = { tabs = thinking_tabs(20231, 10), focused = true, active_pane_id = 20231 }
       local window = gui.show(spec)
       gui.advance(1020)
+      assert(gui.reads[20231] == 2 and gui.reads[20240] == 1, "precondition: the second read is under way")
       write_activity(20250, "stop")
       window.open_tab(20250)
       spec.active_pane_id = 20250
@@ -6813,18 +6885,12 @@ do
     local messages, slow = {}, { [20261] = { 1, 50 } }
     with_waits({ auto_poll = true, on_view_change = recorder(messages) }, { dir = dir_cost(slow) }, function(gui)
       write_activity(20262, "review")
-      local published = seeded_wire(20261)
       write_activity(20261, "thinking")
-      local pane = mux_pane(20260, { domain = "unix" })
-      pane.get_user_vars = function() return { WEZTERM_ATTENTION = encode_json(published) } end
-      local window = gui.show({ tabs = {}, focused = true })
-      window.mux_window().tabs = function()
-        return { { tab_id = function() return 1 end, panes = function() return { pane } end } }
-      end
-      window.active_pane = function() return pane end
+      local pane = v2_pane(20260, seeded_wire(20261))
+      local window = gui.show({ tabs = { { pane } }, focused = true, active_pane_id = pane })
       gui.advance(1002)
       assert(gui.reads[20261] == 2, "precondition: its second read is under way")
-      published = seeded_wire(20262)
+      pane.attention = seeded_wire(20262)
       gui.send(window)
       gui.advance(100)
       assert(gui.type(20262) == "review" and gui.type(20261) == nil)
@@ -6837,10 +6903,10 @@ do
       write_activity(20263, "thinking")
       write_activity(20264, "review")
       slow[20263] = { 50 }
-      published = seeded_wire(20263)
+      pane.attention = seeded_wire(20263)
       gui.send(window)
       gui.advance(5)
-      published = seeded_wire(20264)
+      pane.attention = seeded_wire(20264)
       gui.send(window)
       gui.advance(100)
       assert(gui.type(20264) == "review" and gui.type(20263) == nil)
@@ -6969,6 +7035,49 @@ do
     end)
   end)
 
+  --- How many full reads the plugin holds on to: the tables with
+  --- `fetched_domains` that attention.poll reaches through upvalues and tables.
+  local function held_reads(instance)
+    local held, reached, queue = 0, { [wezterm] = true }, { instance.poll }
+    local function reach(value)
+      if (type(value) == "table" or type(value) == "function") and not reached[value] then
+        reached[value] = true
+        queue[#queue + 1] = value
+      end
+    end
+    while #queue > 0 do
+      local value = table.remove(queue)
+      if type(value) == "table" then
+        if rawget(value, "fetched_domains") then held = held + 1 end
+        for key, field in next, value do
+          reach(key)
+          reach(field)
+        end
+      else
+        for index = 1, debug.getinfo(value, "u").nups do
+          local _, upvalue = debug.getupvalue(value, index)
+          reach(upvalue)
+        end
+      end
+    end
+    return held
+  end
+
+  test("a closed pane nobody can yet call gone does not keep a full read in memory", function()
+    with_gui(by_events, function(gui)
+      -- A pane that never publishes: any closed one of its domain could be it.
+      local silent = { id = 20520, domain = "elsewhere" }
+      for id = 20521, 20525 do
+        write_activity(id, "thinking")
+        local pane = v2_pane(id, seeded_wire(id), { domain = "elsewhere" })
+        gui.event(gui.show({ window_id = 20520, tabs = { { silent }, { pane } }, focused = false }))
+        gui.pass(5000)
+      end
+      assert(gui.type(20521) == "thinking", "precondition: its absence is undecided")
+      assert(held_reads(gui.instance) == 1, "the latest alone, got " .. held_reads(gui.instance))
+    end)
+  end)
+
   test("a full read that raises does not stop the ones after it", function()
     with_gui(by_events, function(gui)
       write_activity(20316, "thinking")
@@ -7088,6 +7197,94 @@ do
         == "initial 20360, initial 20362, initial 20363, scope_lost 20362, scope_lost 20363",
         "while expired ones were read, got " .. table.concat(messages, ", "))
       assert(cached_view(20362, gui.instance) == nil and cached_view(20363, gui.instance) == nil)
+    end)
+  end)
+
+  --- Two panes whose marks have just expired, in a window out of focus, at a
+  --- moment when the records of one are being read again. `waiting` is the entry
+  --- of the other, whose turn comes next.
+  local expired_id = 20640
+  local function with_expired(options, callback)
+    local slow, panes, socket = {}, {}, test_dir .. "/expired.sock"
+    options = merge({ auto_poll = false, auto_clear = {} }, options)
+    with_waits(options, { dir = dir_cost(slow) }, function(gui)
+      gui.config.status_update_interval = 5000
+      gui.config.unix_domains = { { name = "expired", socket_path = socket } }
+      gui.load()
+      with_plugin_command(function() return true, tab_source_response(socket, "c") end, function()
+        gui.instance._internal.settle_domain_sources(mux_pane(1, { domain = "expired" }))
+      end)
+      for index = 1, 2 do
+        expired_id = expired_id + 1
+        local wire = wire_for(expired_id, internal.sha256(socket))
+        wire.address.incarnation_id = hex64("c")
+        seeded_wires[tostring(expired_id)] = wire
+        write_activity(expired_id, "stop", nil, nil, { ttl_ms = 980,
+          written_at_unix_ns = string.format("%011d%09d", math.floor(gui.ms / 1000), 0) })
+        write_activity(expired_id, "review")
+        panes[index] = { id = expired_id, domain = "expired", attention = wire }
+        slow[expired_id] = { 1, 50 }
+      end
+      local spec = { tabs = { { panes[1] }, { panes[2] } }, focused = false }
+      local window = gui.show(spec)
+      gui.send(window)
+      gui.advance(990)
+      assert(gui.reads[panes[1].id] + gui.reads[panes[2].id] == 3, "precondition: one is being read")
+      local waiting = gui.reads[panes[1].id] == 1 and panes[1] or panes[2]
+      slow[waiting.id] = nil
+      callback(gui, window, waiting, spec)
+    end)
+  end
+
+  test("a pane that changes while another expired one is read is shown as it is now", function()
+    local function restart(pane)
+      pane.attention = copy_json(pane.attention)
+      pane.attention.launch_id = "00000000-0000-4000-8000-000000000997"
+      write_sample(fixture_pane_dir(pane.attention.address) .. "/claim.json", "claim",
+        { address = pane.attention.address, launch_id = pane.attention.launch_id })
+      return pane.attention.launch_id
+    end
+    local function let_go(pane)
+      pane.attention, pane.published = nil, pane.attention.address.pane_id
+    end
+    -- The change is found by an event in that pane, or by a full read.
+    for case, found in ipairs({ { restart }, { let_go }, { restart, { fresh = true } } }) do
+      local messages = {}
+      with_expired({ on_view_change = recorder(messages) }, function(gui, window, waiting, spec)
+        local launch_id = found[1](waiting)
+        spec.focused, spec.active_pane_id = true, waiting
+        gui.send(window, found[2])
+        gui.advance(200)
+        local view = cached_view(waiting.id, gui.instance)
+        assert(view and view.launch_id == launch_id, "case " .. case .. " shows the launch that ended")
+        local lost = 0
+        for _, message in ipairs(messages) do
+          if message == "scope_lost " .. waiting.id then lost = lost + 1 end
+        end
+        assert(lost == 1, "case " .. case .. ": only that launch is lost, got " .. lost)
+      end)
+    end
+  end)
+
+  test("a pane a key press finds under another identity is not read for its expired mark", function()
+    with_expired({ review_key = { key = "b", mods = "ALT" } }, function(gui, window, waiting)
+      write_activity(20653, "thinking")
+      waiting.attention = seeded_wire(20653)
+      with_plugin_command(nil, function()
+        gui.config.keys[#gui.config.keys].action(window, pane_from_entry(waiting))
+      end)
+      assert(cached_view(waiting.id, gui.instance) == nil, "precondition: the key drops what the pane was")
+      gui.advance(200)
+      assert(cached_view(waiting.id, gui.instance) == nil, "and it stays dropped")
+    end)
+  end)
+
+  test("a window that is hidden while an expired pane is read is left alone", function()
+    with_expired({}, function(gui, _, waiting)
+      gui.windows = {}
+      gui.event(gui.show({ tabs = {} }))
+      gui.advance(200)
+      assert(gui.reads[waiting.id] == 1, "its panes are read when it is shown again")
     end)
   end)
 
@@ -7259,21 +7456,14 @@ do
     with_gui({ auto_poll = false, on_view_change = recorder(messages) }, function(gui)
       write_activity(20511, "thinking")
       write_activity(20512, "thinking")
-      local says = seeded_wire(20512)
-      local copier = mux_pane(20514, { domain = "unix" })
-      copier.get_user_vars = function() return { WEZTERM_ATTENTION = encode_json(says) } end
-      local window = gui.show({ tabs = { { 20511 } }, focused = true })
-      local owner = window.mux_window().tabs()[1]
-      window.mux_window().tabs = function()
-        return { owner, { tab_id = function() return 2 end, panes = function() return { copier } end } }
-      end
-      window.active_pane = function() return copier end
+      local copier = v2_pane(20514, seeded_wire(20512))
+      local window = gui.show({ tabs = { { 20511 }, { copier } }, focused = true, active_pane_id = copier })
       local function read() gui.pass(1000); gui.event(window) end
       read()
-      says = seeded_wire(20511)
+      copier.attention = seeded_wire(20511)
       read()
       local told = #messages
-      says = seeded_wire(20512)
+      copier.attention = seeded_wire(20512)
       gui.pass(100)
       gui.event(window)
       assert(gui.type(20511) == "thinking", "the other pane keeps its mark")
@@ -7281,9 +7471,7 @@ do
       for index = told + 1, #messages do
         assert(messages[index] ~= "scope_lost 20511", "it is still open")
       end
-      window.mux_window().tabs = function()
-        return { { tab_id = function() return 2 end, panes = function() return { copier } end } }
-      end
+      table.remove(window.mux_window().tabs(), 1)
       read()
       assert(gui.type(20511) == nil and messages[#messages] == "scope_lost 20511", "and is forgotten once it closes")
     end)
@@ -7320,12 +7508,59 @@ do
     end)
   end)
 
+  test("a read that takes nearly an interval is followed by as long without one", function()
+    with_waits(by_plugin, { dir = 90 }, function(gui)
+      gui.show({ tabs = thinking_tabs(20531, 10), focused = false })
+      gui.advance(17900)
+      assert(gui.reads[20531] == 10, "one read in 1.8 s, got " .. gui.reads[20531] .. " in 17.9 s")
+    end)
+  end)
+
   test("a window is read on time however long the others take", function()
     with_waits(by_plugin, { dir = 20 }, function(gui)
       gui.show({ tabs = thinking_tabs(20391, 10), focused = false })
       gui.show({ tabs = thinking_tabs(20401, 10), focused = false })
       gui.advance(10100)
       assert(gui.reads[20391] == 11, "once in each of 10 intervals and at the start, got " .. gui.reads[20391])
+    end)
+  end)
+
+  test("a window that comes due while another is read does not wait another interval", function()
+    with_waits(by_plugin, { dir = function(id) return id == 20545 and 0 or 20 end }, function(gui)
+      write_activity(20545, "thinking")
+      local window = gui.show({ tabs = { { 20545 } }, focused = false })
+      gui.show({ tabs = thinking_tabs(20551, 10), focused = false })
+      gui.advance(100)
+      gui.send(window, { fresh = true })
+      gui.advance(1000)
+      assert(gui.reads[20545] == 2 and gui.reads[20551] == 2, "precondition: due while the other is read")
+      gui.advance(400)
+      assert(gui.reads[20545] == 3, "got " .. gui.reads[20545])
+    end)
+  end)
+
+  test("a clock set back while a window is read does not stop the timer", function()
+    with_waits(by_plugin, { dir = function(id) return id == 20571 and 0 or 20 end }, function(gui)
+      local behind = 0
+      local time = { call_after = wezterm.time.call_after, now = function()
+        local ms = gui.ms - behind
+        return { format_utc = function()
+          return string.format("%d%09d", math.floor(ms / 1000), ms % 1000 * 1000000)
+        end }
+      end }
+      with_override(wezterm, "time", time, function()
+        write_activity(20571, "thinking")
+        local window = gui.show({ tabs = { { 20571 } }, focused = false })
+        gui.show({ tabs = thinking_tabs(20581, 10), focused = false })
+        gui.advance(100)
+        gui.send(window, { fresh = true })
+        gui.advance(1000)
+        assert(gui.reads[20571] == 2 and gui.reads[20581] == 2, "precondition: the other window is being read")
+        behind = 1200
+        write_activity(20571, "notify")
+        gui.advance(1000)
+        assert(gui.type(20571) == "notify", "got " .. tostring(gui.type(20571)))
+      end)
     end)
   end)
 
@@ -7338,6 +7573,21 @@ do
       gui.windows = {}
       gui.advance(100)
       assert(#messages == 0, "got " .. table.concat(messages, ", "))
+    end)
+  end)
+
+  test("a window that is hidden while an event asks for its focus is left alone", function()
+    with_waits(by_events, { window = 20 }, function(gui)
+      write_activity(20418, "thinking")
+      local window = gui.show({ tabs = { { 20418 } }, focused = true, active_pane_id = 20418 })
+      gui.send(window)
+      gui.advance(200)
+      gui.send(window)
+      gui.advance(5)
+      gui.windows = {}
+      gui.send(gui.show({ tabs = {} }))
+      gui.advance(200)
+      assert(gui.reads[20418] == 1, "its next full read is when it is shown again, got " .. gui.reads[20418])
     end)
   end)
 
@@ -7423,16 +7673,13 @@ do
     now.launch_id = "00000000-0000-4000-8000-000000000998"
     with_remote_plugin(function(instance, harness)
       harness.config.status_update_interval = 60000
-      -- The windows' readings are gone through in no fixed order.
-      for round = 1, 12 do
-        for _, pane in ipairs({ work_pane(20434, before), work_pane(20435, now) }) do
-          instance.poll(window_double({ tabs = { { pane } }, focused = false }), { call_after = harness.call_after })
-          harness.fetch()
-          harness.advance(3)
-        end
-        local command = table.concat(harness.commands[#harness.commands], " ")
-        assert(command:find(now.launch_id, 1, true), "round " .. round .. " asked for the launch that ended")
+      for _, pane in ipairs({ work_pane(20434, before), work_pane(20435, now) }) do
+        instance.poll(window_double({ tabs = { { pane } }, focused = false }), { call_after = harness.call_after })
+        harness.fetch()
+        harness.advance(3)
       end
+      local command = table.concat(harness.commands[#harness.commands], " ")
+      assert(command:find(now.launch_id, 1, true), "asked for the launch that ended")
     end)
   end)
 
@@ -7791,7 +8038,7 @@ test_cases({
       local opts = tick.fixture_opts and fixture_poll_options() or nil
       if tick.use_pcall then
         local win = window_double({ window_id = run.window, tabs = tabs })
-        local ok, err = pcall(attention.poll, win, read_all())
+        local ok, err = pcall(attention.poll, win)
         assert(ok, "tick " .. index .. " raised: " .. tostring(err))
       else
         poll_tabs(run.window, tabs, opts)
@@ -7851,7 +8098,7 @@ test_cases({
   else
     attention.poll(window_double({
       window_id = case.window, tabs = readable, active_pane_id = case.pane,
-    }), read_all())
+    }))
     assert(get_attention(case.pane) == case.act)
   end
   local spawned = poll_acks({
@@ -7929,7 +8176,7 @@ test_cases({
         if raced then return end
         raced = true
         write_activity(case.pane, replacement)
-        if watcher then attention.poll(watcher, read_all()) end
+        if watcher then attention.poll(watcher) end
       end,
     }
     local spawned = poll_acks(spec)
@@ -7962,7 +8209,7 @@ test("a poll reads realm.json and incarnation.json once across panes in the same
       mux_tab(1, { { id = 8891, attention = seeded_wire(p1) } }),
       mux_tab(2, { { id = 8892, attention = seeded_wire(p2) } }),
       mux_tab(3, { { id = 8893, attention = seeded_wire(p3) } }),
-    } }), read_all())
+    } }))
   end)
   assert(realm_opens == 1, "expected 1 realm.json read per poll, got " .. tostring(realm_opens))
   assert(inc_opens == 1, "expected 1 incarnation.json read per poll, got " .. tostring(inc_opens))
@@ -7979,12 +8226,12 @@ test("on_view_change stays silent on unchanged polls and delivers when activity 
   local win = window_double({
     window_id = 8894, tabs = { mux_tab(1, { { id = 8895, attention = seeded_wire(p) } }) },
   })
-  fresh.poll(win, read_all())
+  fresh.poll(win)
   assert(#messages == 1 and messages[1].kind == "initial", "first poll delivers initial")
-  fresh.poll(win, read_all())
+  fresh.poll(win)
   assert(#messages == 1, "unchanged poll delivers nothing")
   write_activity(p, "notify")
-  fresh.poll(win, read_all())
+  fresh.poll(win)
   assert(#messages == 2 and messages[2].kind == "updated" and messages[2].view.type == "notify",
     "changed activity still delivers updated view")
   drain_errors()
