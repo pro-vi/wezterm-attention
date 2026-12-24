@@ -11,3 +11,4 @@
 - [0009: A Claude turn stopped with Esc is read from Claude Code's status file, by the turn follower](0009-claude-esc-from-the-status-file.md) — Accepted.
 - [0010: Restore is an application recipe; Attention never spawns a pane or sends input](0010-restore-is-an-application-recipe.md) — Accepted (amended 2026-12-20).
 - [0011: `provider` is an open identifier under CLI envelope schema 1](0011-provider-is-an-open-identifier.md) — Accepted.
+- [0012: Every pane is read once per status interval, on a timer of the plugin's own](0012-every-pane-is-read-once-per-interval.md) — Accepted.
