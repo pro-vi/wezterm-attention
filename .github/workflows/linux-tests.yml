@@ -13,8 +13,8 @@ permissions:
   contents: read
 
 # A new push to a pull request cancels its earlier run. Each push to main gets a
-# group of its own: in a shared one, GitHub cancels a run that is still waiting
-# when the next one arrives, whatever `cancel-in-progress` says.
+# group of its own: in a shared one, GitHub by default cancels a run that is still
+# waiting when the next one arrives, whatever `cancel-in-progress` says.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
