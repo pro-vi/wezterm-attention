@@ -124,10 +124,9 @@ return function(context)
     return tostring(err)
   end
 
-  --- One encoding per drawn tab. The formatter is called once per tab, so
-  --- without this every tab's text would be escaped again on every one of those
-  --- calls. A drawn tab is a fresh table each time it is drawn, and the entries
-  --- of tabs that closed go with them, so the keys are weak.
+  --- One encoding per drawn tab, so that composing the list at every redraw does
+  --- not escape every tab's text again. A tab that draws something new gets a
+  --- fresh table, and a closed tab's goes with it, so the keys are weak.
   local encoded_tabs = setmetatable({}, { __mode = "k" })
 
   local function encode_tab(entry)
@@ -166,19 +165,15 @@ return function(context)
   --- refreshes `published_at_ms` while the bar draws the same thing. The write
   --- happens when the composed list changes. `drawn_at` is when the bar drew
   --- it, for a caller that held the draw back; it defaults to now.
-  local function publish_tab_order(dir, window_id, tabs, source, drawn_at, dirty)
+  local function publish_tab_order(dir, window_id, tabs, source, drawn_at)
     local window_key = dir .. "/tabs/" .. integer(window_id)
     local path = published_path_by_window[window_key]
     local held = path and published_tab_lists[path]
-    if held and dirty == false and not held.stale then return false end
     local rows = {}
     for index, entry in ipairs(tabs) do rows[index] = encode_tab(entry) end
     local list = "[" .. table.concat(rows, ",") .. "]"
     if held then
-      if held.list == list then
-        held.stale = nil
-        return false
-      end
+      if held.list == list then return false end
       source = held.source or nil
     else
       path = dir .. "/tabs/"
@@ -191,11 +186,7 @@ return function(context)
       ',"tabs":', list,
       ',"window_id":', integer(window_id), "}",
     })
-    if not replace_file(path, body, "publish-tabs") then
-      -- The drawn list no longer reads as changed, so the next draw is told.
-      if held then held.stale = true end
-      return false
-    end
+    if not replace_file(path, body, "publish-tabs") then return false end
     published_tab_lists[path] = {
       list = list, body = body .. "\n", window_id = tostring(window_id), window_key = window_key,
       source = source or false,

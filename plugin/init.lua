@@ -274,14 +274,14 @@ end
 --- file written now would stay at the unsourced name every GUI shares.
 local held_tab_orders = {}
 
-local function publish_drawn_tab_order(dir, window_id, order, dirty)
+local function publish_drawn_tab_order(dir, window_id, order)
   local status, source = runtime.tab_source_status()
   if status == "pending" then
     held_tab_orders[window_id] = { dir = dir, order = order, drawn_at = protocol_api.now_ms() }
     return
   end
   held_tab_orders[window_id] = nil
-  overlays.publish_tab_order(dir, window_id, order, source, nil, dirty)
+  overlays.publish_tab_order(dir, window_id, order, source)
 end
 
 --- Ask who this GUI is, and publish what the bar drew meanwhile once there
@@ -678,8 +678,8 @@ function M.apply_to_config(config, opts)
       if visible.still_indicator ~= visible.indicator or warning or gauge then
         published = format.decorate_tab_title(tab, visible, base, show_index, visible.still_indicator)
       end
-      local order, window_id, dirty = format.drawn_tab_order(tab, tabs, published, published_ids)
-      if order then publish_drawn_tab_order(dir, window_id, order, dirty) end
+      local order, window_id = format.drawn_tab_order(tab, tabs, published, published_ids)
+      if order then publish_drawn_tab_order(dir, window_id, order) end
 
       return rendered
     end)

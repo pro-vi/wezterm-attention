@@ -333,7 +333,6 @@ return function(context)
   -- renderer is called once per tab, so a window's list is only complete once
   -- every tab in the callback's own array has been through it.
   local drawn_by_window = {}
-  local last_order_tabs_by_window = {}
 
   local function same_list(a, b)
     if #a ~= #b then return false end
@@ -353,9 +352,12 @@ return function(context)
     return nil
   end
 
-  --- Record what this call drew for one tab, and return the whole window's tabs
-  --- in the order the bar draws them once every one of them has been drawn.
-  --- Returns nil while the window is still incomplete, so a caller publishes a
+  --- Record what this call drew for one tab and, at the last tab of `tabs`,
+  --- return the whole window's tabs in the order the bar draws them. WezTerm
+  --- redraws a bar in passes, each calling the renderer for every tab in order
+  --- (`TabBarState::new` in wezterm-gui/src/tabbar.rs, as of WezTerm
+  --- 20260905-195314-b99b1ca2), so the bar is whole only there. Returns nil at
+  --- any other tab, and while a tab has not been drawn, so a caller publishes a
   --- whole bar or nothing. No file work happens here: this is the GUI thread.
   local function drawn_tab_order(tab, tabs, rendered, published_ids)
     local window_id, tab_id = tab.window_id, tab.tab_id
@@ -381,7 +383,8 @@ return function(context)
     if not entry_unchanged then
       drawn[tab_id] = { number = number, text = safe_text, marker_ids = marker_ids }
     end
-    local order, present, ids = {}, {}, {}
+    if number ~= #tabs then return nil end
+    local order, present = {}, {}
     for index, entry in ipairs(tabs) do
       -- WezTerm fills this array with TabInformation userdata, not tables.
       -- `type(entry) == "table"` is true in the luajit harness and false in
@@ -391,17 +394,13 @@ return function(context)
       local recorded = type(entry_id) == "number" and drawn[entry_id]
       if not recorded then return nil end
       order[index] = recorded
-      ids[index] = entry_id
       present[entry_id] = true
     end
     -- A closed tab's entry would otherwise be held for the life of the process.
     for id in pairs(drawn) do
       if not present[id] then drawn[id] = nil end
     end
-    local prev_ids = last_order_tabs_by_window[window_id]
-    local dirty = not (entry_unchanged and prev_ids and same_list(prev_ids, ids))
-    last_order_tabs_by_window[window_id] = ids
-    return order, window_id, dirty
+    return order, window_id
   end
 
 

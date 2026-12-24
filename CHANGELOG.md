@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Redrawing the tab bar takes less time in a window with many tabs.** WezTerm asks the plugin for one tab's title at a time, and at each of them the plugin went through the whole list of tabs to publish the [drawn tab order](docs/building-on-attention.md#the-drawn-tab-order). It now does so only at the last tab. In a test window with 134 tabs and a `title_formatter` of its own, the fastest of 120 redraws took 27 µs of processor time per title on average, instead of 71. Closing a tab also writes the published file once instead of once for each tab after it. The file's format has not changed.
+
 ## 1.23.0 — 2026-12-24
 
 ### Added

@@ -1722,6 +1722,153 @@ test("a redraw that draws the same thing writes no file", function()
     "the changed tab draws the notify glyph")
 end)
 
+do
+  local function bar_of(window_id, first_tab, tabs)
+    local bar = {}
+    for index = 1, tabs do
+      local id = first_tab + index - 1
+      bar[index] = gui_tab(window_id, id, { id }, { tab_index = index - 1 })
+    end
+    return bar
+  end
+
+  local function draw_bar(bar)
+    for _, tab in ipairs(bar) do format_tab_title(tab, bar) end
+  end
+
+  test("closing a tab writes the published tab order once", function()
+    local path = tab_order_path(9890)
+    local real_open = io.open
+    local writes = 0
+    local function redraw(first_tab, tabs)
+      writes = 0
+      draw_bar(bar_of(9890, first_tab, tabs))
+      return read_tab_order(9890).tabs
+    end
+    with_override(io, "open", function(target, mode)
+      if mode == "w" and target:sub(1, #path) == path then writes = writes + 1 end
+      return real_open(target, mode)
+    end, function()
+      redraw(20001, 20)
+      assert(writes == 1, "the first draw wrote " .. writes .. " times")
+      -- Every tab after the closed one draws a new number.
+      local after = redraw(20002, 19)
+      assert(writes == 1, "closing the first of 20 tabs wrote " .. writes .. " times")
+      assert(#after == 19 and after[1].text == " 1: pane-20002 " and after[19].text == " 19: pane-20020 ",
+        "the file is the bar after the close, got " .. after[1].text .. "to" .. after[#after].text)
+      local last = redraw(20020, 1)
+      assert(writes == 1, "closing all but one tab wrote " .. writes .. " times")
+      assert(#last == 1 and last[1].text == " 1: pane-20020 ", "the file is the tab that is left")
+    end)
+  end)
+
+  test("a new title on a tab that is not the last is published by the same redraw", function()
+    local function redraw(title)
+      draw_bar({
+        gui_tab(9891, 9892, { 9893 }, { tab_title = title }),
+        gui_tab(9891, 9894, { 9895 }, { tab_index = 1 }),
+      })
+      return read_tab_order(9891).tabs[1].text
+    end
+    assert(redraw("before"):find("before", 1, true), "precondition: the first draw is published")
+    local text = redraw("after")
+    assert(text:find("after", 1, true), "the file still says " .. text)
+  end)
+
+  test("a redraw reads each tab's id no more often when the bar has more tabs", function()
+    local function reads_per_tab(window_id, first_tab, tabs)
+      local bar = bar_of(window_id, first_tab, tabs)
+      local reads = 0
+      for _, tab in ipairs(bar) do
+        local meta = getmetatable(tab)
+        local read = meta.__index
+        meta.__index = function(self, key)
+          if key == "tab_id" then reads = reads + 1 end
+          return read(self, key)
+        end
+      end
+      draw_bar(bar)
+      reads = 0
+      draw_bar(bar)
+      return reads / tabs
+    end
+    local few, many = reads_per_tab(9896, 21001, 10), reads_per_tab(9897, 22001, 60)
+    assert(few > 0, "precondition: the reads are counted")
+    assert(many <= few, string.format("%.1f reads a tab with 60 tabs, %.1f with 10", many, few))
+  end)
+
+  test("a bar is not published while one of its tabs has never been drawn", function()
+    local first = gui_tab(9902, 9903, { 9904 })
+    local last = gui_tab(9902, 9905, { 9906 }, { tab_index = 1 })
+    -- WezTerm logs a title callback that raises and goes on to the next tab
+    -- (`call_format_tab_title`, as of WezTerm 20260905-195314-b99b1ca2).
+    format_tab_title(last, { first, last })
+    assert(not path_exists(tab_order_path(9902)), "a bar without its first tab was published")
+    draw_bar({ first, last })
+    local published = read_tab_order(9902)
+    assert(published and #published.tabs == 2, "the next whole redraw is not published")
+  end)
+
+  -- A write that fills the file's buffer can fail in `write`. A shorter one
+  -- fails only in `close`, which writes the buffer out.
+  local function open_on_full_disk(failing)
+    return function(real_open, target, mode)
+      local file = assert(real_open(target, mode))
+      local function step(name, ...)
+        local done, err = file[name](file, ...)
+        if name == failing then return nil, "disk full" end
+        return done, err
+      end
+      return {
+        write = function() return step("write", "{") end,
+        close = function() return step("close") end,
+      }
+    end
+  end
+
+  test_cases({
+    { name = "a long tab order that does not fit on the disk is written by the next redraw",
+      window_id = 9907, owner = io, field = "open", err = "failed to finish",
+      fail = open_on_full_disk("write") },
+    { name = "a short tab order that does not fit on the disk is written by the next redraw",
+      window_id = 9918, owner = io, field = "open", err = "failed to finish",
+      fail = open_on_full_disk("close") },
+    { name = "a tab order that cannot be moved into place is written by the next redraw",
+      window_id = 9912, owner = os, field = "rename", err = "failed to place",
+      fail = function() return nil, "refused" end },
+    { name = "a window's first tab order that cannot be written is written by the next redraw",
+      window_id = 9915, never_published = true, owner = io, field = "open", err = "failed to write",
+      fail = function() return nil, "refused" end },
+  }, function(case)
+    local window_id = case.window_id
+    local path = tab_order_path(window_id)
+    local function redraw(title)
+      draw_bar({
+        gui_tab(window_id, window_id + 1, { window_id + 1 }, { tab_title = title }),
+        gui_tab(window_id, window_id + 2, { window_id + 2 }, { tab_index = 1 }),
+      })
+    end
+    if not case.never_published then redraw("before") end
+    local before = read_path(path)
+    assert((before == nil) == (case.never_published == true),
+      "precondition: only a window never published starts without a file")
+    local real = case.owner[case.field]
+    -- The second argument is a mode for io.open and the new name for os.rename.
+    with_override(case.owner, case.field, function(target, second)
+      if (second == "w" or second == path) and target:sub(1, #path) == path then
+        return case.fail(real, target, second)
+      end
+      return real(target, second)
+    end, function() redraw("after") end)
+    assert(read_path(path) == before, "a write that failed changed the file")
+    assert_errors_contain(case.err, 1)
+    redraw("after")
+    local published = read_tab_order(window_id)
+    assert(published and published.tabs[1].text:find("after", 1, true),
+      "the redraw after it did not write")
+  end)
+end
+
 test("a zoomed tab publishes every pane and draws the mark of a pane the zoom hides", function()
   write_activity(9852, "stop")
   -- The mux tab holds both panes; WezTerm hands format-tab-title only the zoomed one.
