@@ -14,6 +14,7 @@
 - **Amended:** 2026-11-24 — a quiet check also runs as a lead turn starts, and its note marks the turn's `thinking`
 - **Amended:** 2026-11-25 — a stop the user is called to see stays under an application's turn until they have looked
 - **Amended:** 2026-11-25 — a check may also be registered in `checks.json` in the state root, which changes no hook line
+- **Amended:** 2026-12-24 — a program that has already finished when Attention sees its deadline passed keeps its result
 
 ## Context
 
@@ -151,6 +152,16 @@ every option of `hooks event`, consumers and budget included, which nothing
 needs yet and which the file's `schema` leaves room for; a flag on the line
 that names the file, which would change every line once more; and keeping
 checks on the line only, which pays the approval on every change.
+
+Amendment, 2026-12-24: a deadline stops a program that is still running, or
+whose stdout is still open, when Attention sees that the deadline has passed. It
+no longer discards the result of one that has finished by then. Attention can be
+held up itself: on 2026-12-24, on an overloaded machine, a hold check logged its
+answer and its exit 0.7 s after the Stop, and Attention recorded it as
+`timed_out` after 7.45 s against a limit of 4.4 s, so the held turn end showed a
+check mark (jev's log and the stored audit). A program that overran its deadline
+but ended before Attention looked is taken too, because Attention does not know
+when it ended. `elapsed_ms` can then exceed what the program was allowed.
 ## Rationale
 
 A pre-write application check keeps message judgment with the application while Attention owns native facts and final state. Post-write consumers are too late. Keeping the preceding activity can keep an earlier checkmark. An internal question-matching heuristic duplicates application policy and gives Attention responsibility for message interpretation.

@@ -1295,7 +1295,8 @@ fn pid_state(pid: libc::pid_t) -> PidState {
     }
 }
 
-/// How long any one child this crate runs may take, output included.
+/// How long a child this module starts may take, output included, before it is
+/// stopped. One found already finished after that keeps its result.
 const CHILD_DEADLINE: Duration = Duration::from_secs(5);
 
 fn list_wezterm_inventory(socket_path: &str) -> Result<Vec<u8>> {
@@ -1369,7 +1370,8 @@ impl RunFailure {
 }
 
 /// Run `command` with no stdin and no stderr, and return its stdout if it
-/// exits successfully within `limit` having written at most `maximum` bytes.
+/// exits successfully before it is stopped at `limit`, having written at most
+/// `maximum` bytes.
 ///
 /// The child leads its own process group, and the whole group is killed when
 /// the deadline passes so a descendant holding stdout cannot keep it alive.

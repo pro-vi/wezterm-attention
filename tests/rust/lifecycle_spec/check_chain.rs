@@ -497,6 +497,37 @@ fn timed_out_hold_check_records_unheld_stop() {
     assert!(shown.contains("shown=stop"), "{shown}");
 }
 
+/// The check freezes the hook process that started it, answers and exits. Its
+/// helper thaws the hook only once the deadline has passed and the check is a
+/// zombie: finished, with a hook that has not looked since. A loaded machine can
+/// use up the budget before the freeze, and then a longer budget is tried.
+#[test]
+fn a_check_that_finished_while_the_hook_was_frozen_past_its_deadline_still_holds() {
+    for budget in [2_000, 20_000] {
+        let h = HoldHarness::new("claude");
+        let thawed = h.scratch("thawed");
+        let (past, mark) = (budget / 1000 + 1, thawed.display());
+        let check = h.script(&format!(
+            "/bin/cat >/dev/null\nhook=$PPID\n(\n/bin/sleep {past}\nwhile :; do\ncase $(/bin/ps -o stat= -p $$) in\nZ*) : > '{mark}'; break ;;\n'') break ;;\nesac\n/bin/sleep 0.1\ndone\nkill -CONT \"$hook\"\n) </dev/null >/dev/null 2>&1 &\nkill -STOP \"$hook\"\nprintf '%s' '{HOLD_LINE}'"
+        ));
+        let ms = budget.to_string();
+        h.run_hold(&stop_payload(), &check, &["--check-budget-ms", &ms]);
+        let (activity, snapshot) = h.records();
+        let end = &last_end(&snapshot)["turn_end"];
+        let entry = &end["hold_checks"][0];
+        if !thawed.exists() {
+            println!("the hook was not frozen in time: {entry}");
+            continue;
+        }
+        assert!(entry["elapsed_ms"].as_u64().unwrap() > budget, "{entry}");
+        assert_eq!(entry["stage"], "completed", "{entry}");
+        assert_eq!(end["held"], true);
+        assert_eq!(activity["hold_notes"]["jev"]["hold"], true);
+        return;
+    }
+    panic!("the hook was never frozen past its deadline");
+}
+
 #[test]
 fn next_unheld_stop_replaces_held_stop_and_delivers_exact_receipt() {
     let h = HoldHarness::new("claude");

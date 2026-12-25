@@ -11,6 +11,8 @@ pub(crate) struct ChildSpec<'a> {
     pub(crate) process_group: bool,
     pub(crate) input: Option<&'a [u8]>,
     pub(crate) stdout_limit: Option<usize>,
+    /// When the child is stopped, unless it has already exited and its output
+    /// is closed when this process looks, which can be later than this.
     pub(crate) deadline: Instant,
 }
 
@@ -215,7 +217,11 @@ pub(crate) fn run_child(mut spec: ChildSpec<'_>) -> ChildStop {
     let mut spurious_pollout = false;
     let mut stall_us = 0_u64;
     loop {
-        if Instant::now() >= spec.deadline {
+        // Seeing the deadline passed does not show that the child overran it:
+        // this process may have had no CPU since before then. So a child that
+        // has exited still has its output read, without waiting for more.
+        let expired = Instant::now() >= spec.deadline;
+        if expired && !matches!(child.try_wait(), Ok(Some(_))) {
             return ChildStop::TimedOut {
                 exit_code: terminate(&mut child, pg),
             };
@@ -290,6 +296,10 @@ pub(crate) fn run_child(mut spec: ChildSpec<'_>) -> ChildStop {
         }
         if progress {
             stall_us = 0;
+        } else if expired {
+            return ChildStop::TimedOut {
+                exit_code: terminate(&mut child, pg),
+            };
         } else {
             pollout_signaled = wait_for_pipes(
                 input.as_ref(),
