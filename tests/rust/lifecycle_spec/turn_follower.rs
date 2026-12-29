@@ -62,6 +62,7 @@ pub(super) fn expected_request(setup: &Setup, session: &str, turn: FollowedTurn)
         host_started_sec: agent.start.seconds,
         host_started_usec: agent.start.microseconds,
         host_boot_session_id: BOOT_SESSION.to_owned(),
+        host_pid_namespace: None,
         turn,
     }
 }

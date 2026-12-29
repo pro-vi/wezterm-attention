@@ -650,6 +650,23 @@ prompt records one; a hook that does not name its agent in
 of Codex 0.157 and later. A record another process contests refuses the
 replacement too.
 
+## An agent in a container cannot claim a pane outside it
+
+A container can share a pane's environment, mux socket and Attention's state
+and still have its own process ids and terminals: its `/dev/pts/0` has the name
+and the device number of the host's, and an agent running outside looks exited
+from inside. So on Linux an agent claims a pane only where it can see the mux
+server and the pane's terminal is the file the server means. An agent in a
+container without the server records nothing for the pane (`unsafe_tty` or
+`probe_unavailable`); a server and its agents that run in one container work.
+Neither the agent nor a shell in there ends or replaces a claim made outside.
+
+One case stays open. An owner is looked up only in the pid namespace it was
+recorded in. When that namespace has ended without a reboot,
+as when a container is started again over the same state, an agent left there
+without a session end is not proven gone: a session resumed elsewhere can read
+as conflicting until the old binding ends.
+
 ## An agent's claim belongs to its process, not to one run of it
 
 A self-owned claim names a process: its pid, its start time and the boot it

@@ -310,6 +310,33 @@ fn a_hook_from_a_process_off_the_pane_terminal_leaves_the_host_as_it_is() {
     assert_eq!(facet(&setup, "codex")["record"]["pid"], AGENT_PID);
 }
 
+/// A pid is looked up only in the namespace it was recorded in, so an agent
+/// seen from another one has neither exited nor been replaced.
+#[test]
+fn a_host_of_another_pid_namespace_is_not_checked() {
+    use ProcessRead::{Found, Gone};
+    let setup = Setup::claimed();
+    let set_namespace = |id| *setup.processes.pid_namespace.lock().unwrap() = Some(id);
+    set_namespace(1);
+    let res = apply_named(&setup, &start("codex", SESSION), 200);
+    assert_eq!(res.disposition, "applied", "{res:?}");
+    assert_eq!(facet(&setup, "codex")["availability"], "available");
+    let agent = setup.processes.facts(AGENT_PID);
+    let mut stranger = agent.clone();
+    stranger.start.seconds += 1;
+    for (label, read, reason) in [
+        ("no such pid", Gone, "host_exited"),
+        ("another process", Found(stranger), "host_replaced"),
+    ] {
+        setup.processes.set(AGENT_PID, read);
+        set_namespace(2);
+        let seen = facet(&setup, "codex");
+        assert_refused(&seen, "unavailable", "probe_unavailable", label);
+        set_namespace(1);
+        assert_refused(&facet(&setup, "codex"), "unavailable", reason, label);
+    }
+}
+
 #[test]
 fn inspect_refuses_a_recorded_host_that_no_longer_holds() {
     fn check(label: &str, avail: &str, reason: &str, arrange: impl FnOnce(&Setup)) {
@@ -618,6 +645,17 @@ pub(super) mod real_processes {
             .into_iter()
             .map(|(k, v)| (k.into(), v))
             .collect()
+        }
+
+        /// The terminal the mux lists for the pane.
+        #[cfg(target_os = "linux")]
+        pub(in super::super) fn tty_path(&self) -> &str {
+            &self.tty_path
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(in super::super) fn slave(&self) -> i32 {
+            self.slave
         }
 
         /// Start the pane's shell running `script` on the terminal, as its

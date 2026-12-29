@@ -790,7 +790,8 @@ return function(context)
     for _, field in ipairs(claim_owner_fields) do
       if value[field] ~= nil then present = present + 1 end
     end
-    if present == 0 then return true end
+    -- The pid namespace belongs to an owner, and only a Linux writer names it.
+    if present == 0 then return value.owner_pid_namespace == nil end
     if present ~= #claim_owner_fields then return false end
     -- Canonical decimals have no leading zeros, so length orders them first.
     local function at_most(token, maximum)
@@ -799,6 +800,8 @@ return function(context)
     return value.owner_pid ~= "0" and at_most(value.owner_pid, "2147483647")
       and at_most(value.owner_started_sec, "18446744073709551615")
       and at_most(value.owner_started_usec, "999999")
+      and (value.owner_pid_namespace == nil
+        or at_most(value.owner_pid_namespace, "18446744073709551615"))
   end
 
   local function parse_v2_record(value, expected_kind)

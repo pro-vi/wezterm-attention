@@ -388,7 +388,8 @@ pub enum ControllingTerminal {
     /// The process has no controlling terminal.
     Absent,
     /// The kernel's answer does not say which: the process is marked as
-    /// having a terminal and no device is named.
+    /// having a terminal and no device is named, or its session is outside
+    /// this process's pid namespace.
     Unknown,
 }
 
@@ -463,6 +464,18 @@ pub trait ProcessInspector: Send + Sync {
     /// The device number of the terminal at `path`, or `None` unless it is a
     /// character device this user owns.
     fn terminal_device(&self, path: &str) -> Option<u64>;
+    /// The namespace this process's pids are counted in, where the platform
+    /// has more than one: a pid says nothing in another.
+    fn pid_namespace(&self) -> Option<u64> {
+        None
+    }
+    /// Whether `path` names one terminal here and in the mux server that
+    /// listens at `socket_path`, or `None` when either side cannot be
+    /// read. A container can have terminals of its own under the server's
+    /// names, with the same device numbers.
+    fn server_shares_terminal(&self, _socket_path: &str, _path: &str) -> Option<bool> {
+        Some(true)
+    }
     /// The regular files `pid` holds open, or `None` when they cannot be
     /// listed.
     fn open_files(&self, _pid: i32) -> Option<Vec<OpenFile>> {
@@ -506,6 +519,27 @@ impl ProcessInspector for SystemProcessInspector {
         let metadata = fs::metadata(path).ok()?;
         (metadata.file_type().is_char_device() && metadata.uid() == effective_uid())
             .then(|| u64::from(metadata.rdev() as u32))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pid_namespace(&self) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Some(fs::metadata("/proc/self/ns/pid").ok()?.ino())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn server_shares_terminal(&self, socket_path: &str, path: &str) -> Option<bool> {
+        let here = tty_fingerprint(path).ok()?;
+        let server = server_pid(socket_path)?;
+        if server == 0 {
+            return Some(false);
+        }
+        // Its `root` leads through the mounts the server itself sees.
+        match fs::metadata(format!("/proc/{server}/root{path}")) {
+            Ok(there) => Some(tty_fingerprint_from_metadata(&there).ok()? == here),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        }
     }
 
     fn open_files(&self, pid: i32) -> Option<Vec<OpenFile>> {
@@ -635,6 +669,10 @@ fn with_kinfo_proc<T>(pid: i32, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
 /// its fields are counted from the last `)`. `/proc` also answers for a
 /// thread's id, which names no process. Anything but a whole record for `pid`
 /// answers nothing.
+///
+/// A session, group or parent outside the reader's pid namespace is printed as
+/// 0. A process on a terminal whose session is outside cannot be placed there:
+/// its group and the terminal's foreground group can both read 0 while being different groups.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_proc_files(stat: &[u8], status: &[u8], pid: i32, ticks_per_second: u64) -> ProcessRead {
     let parsed = || {
@@ -666,9 +704,10 @@ fn parse_proc_files(stat: &[u8], status: &[u8], pid: i32, ticks_per_second: u64)
             process_group: number(5)?,
             // The kernel prints the device number as a signed integer, and 0
             // for a process without a terminal.
-            terminal: match number(7)? {
-                0 => ControllingTerminal::Absent,
-                device => ControllingTerminal::Device(u64::from(device as u32)),
+            terminal: match (number(7)?, number(6)?) {
+                (0, _) => ControllingTerminal::Absent,
+                (_, 0) => ControllingTerminal::Unknown,
+                (device, _) => ControllingTerminal::Device(u64::from(device as u32)),
             },
             terminal_foreground_group: number(8)?,
             // The real, effective, saved and filesystem ids, in that order.
@@ -827,12 +866,20 @@ fn read_open_files(pid: i32) -> Option<Vec<OpenFile>> {
         .ok()?
         .flatten()
         .filter_map(|entry| {
-            // The link leads to the open file itself, whatever its path names now.
-            let metadata = fs::metadata(entry.path()).ok()?;
+            // The process can close this descriptor and give its number to
+            // another file at any moment, so both facts are read from one
+            // reference held here. The link leads to the open file itself,
+            // whatever its path names now, and O_PATH does not open it.
+            let held = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(entry.path())
+                .ok()?;
+            let metadata = held.metadata().ok()?;
             if !metadata.is_file() {
                 return None;
             }
-            let named = fs::read_link(entry.path()).ok()?;
+            let named = fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).ok()?;
             let same_file = |path: &Path| {
                 fs::symlink_metadata(path)
                     .is_ok_and(|at| (at.dev(), at.ino()) == (metadata.dev(), metadata.ino()))
@@ -1348,12 +1395,43 @@ fn names_missing_pane(error: &str, pane_id: &str) -> bool {
 /// count, and only `ECONNREFUSED` does. The connect does not block, so a
 /// listener with a full backlog cannot stall a read.
 pub(crate) fn listener_refuses(socket_path: &str) -> bool {
+    connect_now(socket_path).is_err_and(|error| error.raw_os_error() == Some(libc::ECONNREFUSED))
+}
+
+/// The process listening at `socket_path`, as this process's pid namespace
+/// numbers it: 0 for one outside it.
+#[cfg(target_os = "linux")]
+fn server_pid(socket_path: &str) -> Option<i32> {
+    let socket = connect_now(socket_path).ok()?;
+    let mut peer = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `peer` is writable for the `size` bytes the call is told of, and
+    // `socket` stays open past it.
+    let read = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut size,
+        )
+    };
+    (read == 0).then_some(peer.pid)
+}
+
+/// Connect to the Unix socket at `socket_path` without waiting for a listener
+/// whose queue is full.
+fn connect_now(socket_path: &str) -> std::io::Result<std::os::fd::OwnedFd> {
     let bytes = socket_path.as_bytes();
     // SAFETY: `sockaddr_un` holds only integers and a byte array, and all zero
     // bytes is a valid value for each.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if bytes.is_empty() || bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
-        return false;
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
@@ -1362,13 +1440,13 @@ pub(crate) fn listener_refuses(socket_path: &str) -> bool {
     // SAFETY: `socket` takes no pointers.
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if fd < 0 {
-        return false;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `socket` just returned `fd`, so it is open and nothing else owns
     // it. `OwnedFd` closes it on every return.
-    let _socket = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let socket = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
     // SAFETY: `fcntl` with these commands takes no pointers, and `fd` stays
-    // open while `_socket` lives.
+    // open while `socket` lives.
     let prepared = unsafe {
         libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
             && libc::fcntl(
@@ -1378,7 +1456,7 @@ pub(crate) fn listener_refuses(socket_path: &str) -> bool {
             ) == 0
     };
     if !prepared {
-        return false;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `address` is a fully initialized `sockaddr_un` that outlives the
     // call, and the length passed is its size.
@@ -1389,7 +1467,11 @@ pub(crate) fn listener_refuses(socket_path: &str) -> bool {
             std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
         )
     };
-    connected != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECONNREFUSED)
+    if connected == 0 {
+        Ok(socket)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Whether `socket_path` names a WezTerm GUI's own socket, `gui-sock-<pid>`,
@@ -2508,8 +2590,18 @@ mod tests {
     /// `stat` of a process whose command is named `name`, on terminal device
     /// `terminal`, started 12345 ticks after boot.
     fn proc_stat(pid: i32, name: &str, state: &str, terminal: &str) -> Vec<u8> {
+        proc_stat_in_session(pid, name, state, terminal, 55)
+    }
+
+    fn proc_stat_in_session(
+        pid: i32,
+        name: &str,
+        state: &str,
+        terminal: &str,
+        session: i32,
+    ) -> Vec<u8> {
         format!(
-            "{pid} ({name}) {state} 77 66 55 {terminal} 65 4194304 1 2 3 4 5 6 7 8 20 0 1 0 12345 9 9\n"
+            "{pid} ({name}) {state} 77 66 {session} {terminal} 65 4194304 1 2 3 4 5 6 7 8 20 0 1 0 12345 9 9\n"
         )
         .into_bytes()
     }
@@ -2559,6 +2651,23 @@ mod tests {
         );
         assert!(read("t", "0", "9").traced);
         assert!(read("Z", "0", "0").zombie && read("X", "0", "0").zombie);
+    }
+
+    /// In a nested pid namespace the session, the group and the terminal's
+    /// foreground group of a job started outside all read 0.
+    #[test]
+    fn a_proc_record_with_a_session_from_outside_names_no_terminal() {
+        use super::{ControllingTerminal, ProcessRead, parse_proc_files};
+        for (terminal, expected) in [
+            ("34817", ControllingTerminal::Unknown),
+            ("0", ControllingTerminal::Absent),
+        ] {
+            let stat = proc_stat_in_session(42, "agent", "S", terminal, 0);
+            let ProcessRead::Found(facts) = parse_proc_files(&stat, PROC_STATUS, 42, 100) else {
+                panic!("a whole record reads");
+            };
+            assert_eq!(facts.terminal, expected);
+        }
     }
 
     #[test]
@@ -2684,6 +2793,55 @@ mod tests {
         assert_eq!(names, [kept, removed]);
         drop(held);
         std::fs::remove_dir_all(&directory).expect("remove the directory");
+    }
+
+    /// A descriptor's number can pass to another file while the list is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_file_s_name_and_inode_are_those_of_one_file() {
+        use super::{ProcessInspector, SystemProcessInspector};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let directory = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory")
+            .join(format!("attention-open-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).expect("directory");
+        let files = ["one", "two"].map(|name| {
+            let path = directory.join(name);
+            let file = std::fs::File::create(&path).expect("file");
+            let inode = file.metadata().expect("metadata").ino();
+            (path, file, inode)
+        });
+        let shared = files[0].1.try_clone().expect("descriptor");
+        let stop = AtomicBool::new(false);
+        let mismatched = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    for (_, file, _) in &files {
+                        // SAFETY: both descriptors are open files owned here,
+                        // and `dup2` only replaces what `shared` refers to.
+                        unsafe { libc::dup2(file.as_raw_fd(), shared.as_raw_fd()) };
+                    }
+                }
+            });
+            let own = SystemProcessInspector.own_pid();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let mut mismatched = None;
+            while mismatched.is_none() && std::time::Instant::now() < deadline {
+                let open = SystemProcessInspector.open_files(own).expect("own files");
+                mismatched = open.into_iter().find(|file| {
+                    files
+                        .iter()
+                        .any(|(path, _, inode)| *path == file.path && *inode != file.inode)
+                });
+            }
+            stop.store(true, Ordering::Relaxed);
+            mismatched
+        });
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+        assert_eq!(mismatched, None);
     }
 
     #[test]

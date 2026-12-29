@@ -603,7 +603,7 @@ The host facet names the binding's agent process: the one whose own hook proved 
 | `unavailable` | `boot_changed` | The machine booted since the host was recorded |
 | `unavailable` | `terminal_changed` | The host's controlling terminal is another one or none, the recorded path names another device or none, its fingerprint changed, or the pane's mux server has exited |
 | `unavailable` | `host_contested` | A second process was proved for this binding while the recorded one ran, or could not be read; it lasts until the recorded one is gone and another proof replaces it |
-| `unavailable` | `probe_unavailable` | The process table, the boot, a terminal, the host record or the binding record could not be read |
+| `unavailable` | `probe_unavailable` | The process table, the boot, a terminal, the host record or the binding record could not be read, or the host was recorded in another Linux pid namespace, as a container has |
 | `invalid` | `record_invalid` | The host record does not validate, or declares a newer schema |
 | `unsupported` | `platform_unsupported` | The platform gives hooks no way to prove a host. Neither macOS nor Linux answers this |
 

@@ -3855,6 +3855,7 @@ fn start_turn_follower(
         host_started_sec: host.start.seconds,
         host_started_usec: host.start.microseconds,
         host_boot_session_id: host.boot_session_id.clone(),
+        host_pid_namespace: host.pid_namespace,
         turn,
     };
     ports
