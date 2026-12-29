@@ -97,15 +97,14 @@ Sourcing the file a second time installs nothing new, so `source ~/.bashrc` afte
 
 ## Zsh launch claims
 
-On macOS, zsh needs no claim step. Start any supported agent as you would anywhere: the agent's
+Zsh needs no claim step. Start any supported agent as you would anywhere: the agent's
 first session start claims the pane for the agent's own process, through the hook command in the
 [setup guide](setup.md) or, for Pi, through the extension. Sourcing the zsh
-integration is optional there. It republishes the pane's claim at every prompt, and there it clears
+integration is optional. It republishes the pane's claim at every prompt, and clears
 the activity an agent left behind once the agent's process has exited; without it, that activity
 stays until the next agent claims the pane.
 
-The explicit claim below is still the way to claim on Linux, where an agent does not claim its own
-pane in 1.0, and on macOS it gives the agent an inherited launch id, which `attention mark`
+The explicit claim below gives the agent an inherited launch id, which `attention mark`
 needs. Once a shell has claimed a pane, that pane refuses events from an agent
 started there without the claim's launch id; open a new pane to go back to agents claiming for
 themselves. Zsh exposes compound command lists too late to distinguish every executed agent
@@ -139,10 +138,10 @@ its identity. Claiming on one line and starting the agent on the next still work
 held only the claim keeps the ID for the next one.
 
 The danger is a wrapper that calls the helper and launches the agent regardless of its status. There
-the agent runs with no launch id, and nothing in the agent's own output says so. On macOS, in a pane
+the agent runs with no launch id, and nothing in the agent's own output says so. In a pane
 no shell has claimed, the agent then claims the pane for itself at its first session start, and its
 callbacks are recorded as they would be under the claim. With
-self-claim switched off, on Linux, or in a pane that already holds a shell claim, every callback
+self-claim switched off, or in a pane that already holds a shell claim, every callback
 from that run is discarded.
 
 `codex exec` and `claude -p` both commonly take a redirect, so put it on the agent and not on
@@ -210,7 +209,7 @@ attention bindings --json
 attention sweep --json
 ```
 
-`doctor` covers CLI-visible files, sockets, processes, permissions, versions and the environment it runs in. It explicitly does not observe GUI user variables. Run inside a pane, the `environment` probe checks that the pane's socket has a server identity that hooks can find; where an agent can claim its own pane (macOS, unless `WEZTERM_ATTENTION_ENABLE_SELF_CLAIM` switches it off), an identity nothing has published yet is `unobserved`, because the agent's first session start publishes it; outside a pane it says `unobserved`. Any probe that had nothing to check says `unobserved` rather than `healthy`, and `result.unobserved` lists those probes and nothing else; when every probe but `versions` was unobserved and there are no diagnostics, the whole report says `unobserved`. `doctor` prints the JSON envelope, with each probe and its status in `result.probes` and every finding in `diagnostics`.
+`doctor` covers CLI-visible files, sockets, processes, permissions, versions and the environment it runs in. It explicitly does not observe GUI user variables. Run inside a pane, the `environment` probe checks that the pane's socket has a server identity that hooks can find; where an agent can claim its own pane (unless `WEZTERM_ATTENTION_ENABLE_SELF_CLAIM` switches it off), an identity nothing has published yet is `unobserved`, because the agent's first session start publishes it; outside a pane it says `unobserved`. Any probe that had nothing to check says `unobserved` rather than `healthy`, and `result.unobserved` lists those probes and nothing else; when every probe but `versions` was unobserved and there are no diagnostics, the whole report says `unobserved`. `doctor` prints the JSON envelope, with each probe and its status in `result.probes` and every finding in `diagnostics`.
 
 The `hooks` probe reads the file each agent takes its hooks from: `settings.json` for Claude Code, `hooks.json` and `config.toml` for Codex, `config/hooks.json` for `agy`. It reads the default profile folder, the one `CLAUDE_CONFIG_DIR` or `CODEX_HOME` names where doctor runs, and each one a binding was recorded from. It does not see a profile that only an alias or a launcher names until a session of it is recorded; run doctor with the variable set for that one, as in `CODEX_HOME=/path/to/profile attention doctor`. When it did not check the folder the variable names, because it was not found, cannot be looked into or holds no sign that the agent ran there, the probe's `notes` say so. Pi is not checked: it loads Attention as an extension and has no hook file.
 

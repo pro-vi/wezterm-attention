@@ -58,7 +58,7 @@ Reload the WezTerm config afterwards. **Run `install-cli.sh` again after every `
 - **Antigravity CLI (`agy`):** merge [these hooks](docs/setup.md#antigravity-cli-agy-hooks) into `~/.gemini/config/hooks.json`.
 - **Pi:** run `pi install git:github.com/pro-vi/wezterm-attention`.
 
-On macOS that is all: an agent claims its own pane when its session starts. On Linux the shell claims the pane; set that up as [Mux setup](docs/mux-setup.md) describes.
+That is all: an agent claims its own pane when its session starts.
 
 Start an agent in a new pane, and its tab lights up. If it does not, run `attention doctor`, then read [Troubleshooting](docs/troubleshooting.md). [Setup](docs/setup.md) has each step in full, including loading the plugin from your own clone and staying on a release.
 
@@ -94,7 +94,7 @@ Built on it so far, outside this repository: a prompt-cache countdown, a pane pi
 | [Building on Attention](docs/building-on-attention.md) | Setting a tab from your own tools, the drawn tab order, what has been built |
 | [Consumer guide](docs/consumer-guide.md) | The JSON contract for programs that read Attention |
 | [Record contract](docs/record-contract.md) | The record files and who writes each |
-| [Mux setup](docs/mux-setup.md) | Mux servers, shell claims, Linux |
+| [Mux setup](docs/mux-setup.md) | Mux servers, shell claims |
 | [Troubleshooting](docs/troubleshooting.md) | A tab that shows nothing, or the wrong thing |
 | [Accepted limitations](docs/accepted-limitations.md) | Known compromises, and why each ships |
 | [Changelog](CHANGELOG.md) | What each release changed |

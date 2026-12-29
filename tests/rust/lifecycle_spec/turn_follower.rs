@@ -179,7 +179,6 @@ pub(super) fn recorded(followed: &Followed) -> &str {
     result.disposition.as_str()
 }
 
-#[cfg(target_os = "macos")]
 pub(super) mod real {
     use super::super::host_facet::real_processes::{Pane, followers};
     use super::*;

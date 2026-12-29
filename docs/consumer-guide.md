@@ -161,7 +161,7 @@ The v2 records are the only format the plugin reads. 0.6 read one small JSON fil
 
 A realm-wide `bindings` applies `--realm` and `--provider` before it asks any socket, and asks the remaining sockets in parallel. A row outside the filter that shares a provider session with a returned row is still assessed, so a conflict across realms still shows. `result.timing_ms` says where the call's wall time went, in whole milliseconds: `pane_list` inside `wezterm cli`: its listings (for a realm-wide call, the wall time of the parallel batch), and one question for each unlisted pane that a process still carries, asked one after another, `process_list` inside the process probe, `records` in finding and reading the records. It is on every `bindings` and `inspect` answer that carries a `result`; log it next to a slow call and the phase is named. An envelope printed for an error has an empty `result` object, so it has no timing.
 
-Live Claude/Codex/Agy registration, shell setup, activation of any application that consumes these facts, and provider-paid contact remain separate operator work. Rich admission (lifecycle observations and consumer delivery) needs a claimed launch: a shell's claim the agent inherited, or on macOS the agent's own claim, which its process proves again under the writer's locks at every event. A terminal match alone admits nothing.
+Live Claude/Codex/Agy registration, shell setup, activation of any application that consumes these facts, and provider-paid contact remain separate operator work. Rich admission (lifecycle observations and consumer delivery) needs a claimed launch: a shell's claim the agent inherited, or the agent's own claim, which its process proves again under the writer's locks at every event. A terminal match alone admits nothing.
 
 ## Discover bindings for an existing socket
 
@@ -605,9 +605,9 @@ The host facet names the binding's agent process: the one whose own hook proved 
 | `unavailable` | `host_contested` | A second process was proved for this binding while the recorded one ran, or could not be read; it lasts until the recorded one is gone and another proof replaces it |
 | `unavailable` | `probe_unavailable` | The process table, the boot, a terminal, the host record or the binding record could not be read |
 | `invalid` | `record_invalid` | The host record does not validate, or declares a newer schema |
-| `unsupported` | `platform_unsupported` | Not macOS, where hooks prove no host |
+| `unsupported` | `platform_unsupported` | The platform gives hooks no way to prove a host. Neither macOS nor Linux answers this |
 
-The pid, start and boot stay the same when the host replaces its program with `exec`, so `available` does not say which program runs; a consumer that needs to know checks the process itself, against this pid, start and boot. The facet adds no diagnostics to the answer: an unreadable or invalid host record is reported in the facet alone, so `complete` and the exit code are unchanged by it.
+The pid, start and boot stay the same when the host replaces its program with `exec`, so `available` does not say which program runs; a consumer that needs to know checks the process itself, against this pid, start and boot. `start` is what the kernel keeps: on macOS the time since the epoch, on Linux the time since boot, in clock ticks (field 22 of `/proc/<pid>/stat`) turned into seconds and microseconds. The facet adds no diagnostics to the answer: an unreadable or invalid host record is reported in the facet alone, so `complete` and the exit code are unchanged by it.
 
 Lifecycle uses the existing GUI observation/request/relation/floor names, and the same `latest_prompt` and `answer_observation_ids`. Headless availability is available, absent, unavailable, invalid or unsupported; there is no cached fallback. Missing snapshot IDs, correlations, optional native fields, floors and a `latest_prompt` with no prompt behind it are omitted. Arrays remain arrays when empty. Each file's two pool floors are preserved when present. Optional badge acknowledgement is separate from raw activity and native relations.
 

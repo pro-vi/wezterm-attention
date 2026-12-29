@@ -2,10 +2,11 @@
 
 - **Status:** Accepted
 - **Date:** 2026-09-29
+- **Amended:** 2026-12-29 — an agent claims its own pane on Linux too
 
 ## Context
 
-On macOS an agent that no shell claimed for claims its pane at its first
+An agent that no shell claimed for claims its pane at its first
 session start, and each later event proves itself against that claim: the
 hook's direct parent is the claim's owner (the same pid, start time and boot
 session), on the terminal and socket incarnation the claim recorded. Such
@@ -26,7 +27,7 @@ and the host proof confirmed again. The lifecycle write needs the event's
 binding to be the launch's current binding, and delivery also needs that
 binding's provider and session id to equal the event's. `attention mark` still
 needs an inherited launch id, a pane holding a shell claim still refuses events
-without its id, and Linux has no self-claim.
+without its id.
 
 Rejected:
 

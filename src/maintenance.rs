@@ -523,7 +523,8 @@ fn claude_sessions_probe(
             let ControllingTerminal::Device(device) = facts.terminal else {
                 return None;
             };
-            (!facts.zombie && file.written_by(facts.start)).then_some((file.session_id, device))
+            let started = inspector.started_since_epoch(facts.start)?;
+            (!facts.zombie && file.written_by(started)).then_some((file.session_id, device))
         })
         .collect();
     if running.is_empty() {

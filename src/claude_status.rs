@@ -15,12 +15,12 @@
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::providers::safe_text;
 use crate::records::read_bounded;
-use crate::wezterm::ProcessStart;
 
 /// The `source_event` of a turn end read from the status file; see
 /// [`crate::turn_follower::FOLLOWER_SOURCES`].
@@ -145,16 +145,13 @@ pub struct Session {
 }
 
 impl Session {
-    /// Whether a process that started at `start` can have written the file.
+    /// Whether a process that started at `started`, a time since the epoch, can
+    /// have written the file.
     /// As of Claude Code 2.1.301 the file's `startedAt` is one to eleven
     /// seconds after its process starts (29 files read), so a process that
     /// started after it, at a pid an exited process left, did not write it.
-    pub fn written_by(&self, start: ProcessStart) -> bool {
-        start
-            .seconds
-            .saturating_mul(1000)
-            .saturating_add(u64::from(start.microseconds) / 1000)
-            <= self.started_at
+    pub fn written_by(&self, started: Duration) -> bool {
+        started.as_millis() <= u128::from(self.started_at)
     }
 }
 

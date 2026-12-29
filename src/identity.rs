@@ -197,21 +197,25 @@ pub fn tty_fingerprint(path: &str) -> Result<String> {
     tty_fingerprint_from_metadata(&metadata)
 }
 
-/// `CLOCK_MONOTONIC_RAW` in nanoseconds, the clock every `_mono_ns` stamp
-/// reads.
-pub fn monotonic_raw_ns() -> Result<u128> {
+/// What `clock` reads in nanoseconds, or `None` when it cannot be read.
+pub(crate) fn clock_ns(clock: libc::clockid_t) -> Option<u128> {
     let mut value = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `value` is a live `timespec` for the call to write into.
-    let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut value) };
+    let result = unsafe { libc::clock_gettime(clock, &mut value) };
     if result != 0 || value.tv_sec < 0 || value.tv_nsec < 0 {
-        return Err(AttentionError::probe_unavailable(
-            "monotonic clock is unavailable",
-        ));
+        return None;
     }
-    Ok((value.tv_sec as u128) * 1_000_000_000_u128 + value.tv_nsec as u128)
+    Some((value.tv_sec as u128) * 1_000_000_000_u128 + value.tv_nsec as u128)
+}
+
+/// `CLOCK_MONOTONIC_RAW` in nanoseconds, the clock every `_mono_ns` stamp
+/// reads.
+pub fn monotonic_raw_ns() -> Result<u128> {
+    clock_ns(libc::CLOCK_MONOTONIC_RAW)
+        .ok_or_else(|| AttentionError::probe_unavailable("monotonic clock is unavailable"))
 }
 
 pub fn monotonic_ns20() -> Result<String> {

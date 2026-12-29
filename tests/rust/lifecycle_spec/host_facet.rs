@@ -516,7 +516,6 @@ fn a_binding_whose_agent_is_gone_yields_its_session_to_another_pane() {
 /// A real agent in a real pane: a shell made the session leader of a fresh
 /// pseudo-terminal, a mux socket and a `wezterm` that lists that terminal as
 /// pane 42, so the writer and `inspect` read the kernel's own process table.
-#[cfg(target_os = "macos")]
 pub(super) mod real_processes {
     use super::*;
     use std::os::unix::process::CommandExt;
