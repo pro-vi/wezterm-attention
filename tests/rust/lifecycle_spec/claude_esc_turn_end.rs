@@ -1058,7 +1058,6 @@ fn the_write_rechecks_prompt_and_host_under_its_locks() {
     assert!(records(&h.setup) == before);
 }
 
-#[cfg(target_os = "macos")]
 mod real_follower {
     use super::super::host_facet::real_processes::{Pane, followers, wait_for};
     use super::super::turn_follower::real::{binding_in, start_follower};

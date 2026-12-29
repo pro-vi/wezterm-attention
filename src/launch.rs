@@ -201,6 +201,8 @@ pub fn claim_launch(
 /// from somewhere else. When no tty can be compared -- the listing failed, or
 /// the row has none -- a claim inside tmux or screen is refused, since there
 /// the variables are known to be inherited, and any other claim proceeds.
+/// Before all that, a terminal the server is shown not to share is refused:
+/// inside a container the path alone can be the pane's.
 ///
 /// One listing at most, under the listing's own deadline.
 fn confirm_pane_tty(
@@ -213,6 +215,13 @@ fn confirm_pane_tty(
         // The claim fails on the missing identity itself, with its own reason.
         return Ok(());
     };
+    if ports.processes.server_shares_terminal(socket, tty_path) == Some(false) {
+        return Err(AttentionError::new(
+            DiagnosticCode::UnsafeTty,
+            "the mux server means another terminal by this one's path: this shell runs apart \
+             from the server, as in a container",
+        ));
+    }
     let pane_tty = match ports.panes.list(socket) {
         Ok(rows) => match rows.into_iter().find(|row| row.pane_id == *pane_id) {
             Some(row) => row.tty_name,
@@ -569,22 +578,25 @@ pub(crate) struct ClaimOwner {
     pub(crate) pid: i32,
     pub(crate) start: ProcessStart,
     pub(crate) boot_session_id: String,
+    /// The namespace `pid` is counted in; see [`ProcessInspector::pid_namespace`].
+    pub(crate) pid_namespace: Option<u64>,
 }
 
 impl ClaimOwner {
     /// The owner a claim or host record names in its owner fields; `None`
     /// when it names none, and an error when it names one only in part.
     pub(crate) fn of(record: &Value) -> std::result::Result<Option<Self>, ()> {
-        Ok(
-            crate::protocol::claim_owner(record)?.map(|(pid, seconds, microseconds, boot)| Self {
+        Ok(crate::protocol::claim_owner(record)?.map(
+            |(pid, seconds, microseconds, boot, pid_namespace)| Self {
                 pid,
                 start: ProcessStart {
                     seconds,
                     microseconds,
                 },
                 boot_session_id: boot.to_owned(),
-            }),
-        )
+                pid_namespace,
+            },
+        ))
     }
 
     /// Name this owner in `record`'s owner fields.
@@ -596,6 +608,9 @@ impl ClaimOwner {
             self.boot_session_id.clone(),
         ]) {
             record[field] = json!(value);
+        }
+        if let Some(namespace) = self.pid_namespace {
+            record[crate::protocol::CLAIM_OWNER_NAMESPACE] = json!(namespace.to_string());
         }
     }
 }
@@ -749,6 +764,7 @@ fn read_owner(
         pid: reading.parent_pid,
         start: reading.parent_start,
         boot_session_id,
+        pid_namespace: processes.pid_namespace(),
     };
     Ok((owner, reading))
 }
@@ -809,6 +825,17 @@ impl HostProof {
             return Err(AttentionError::new(
                 DiagnosticCode::UnsafeTty,
                 "the agent runs on a terminal that is not the pane's",
+            ));
+        }
+        if !ports
+            .processes
+            .server_shares_terminal(pane_socket(env)?, &tty_path)
+            .unwrap_or(false)
+        {
+            return Err(AttentionError::new(
+                DiagnosticCode::UnsafeTty,
+                "the pane's terminal could not be shown to be the one the mux server means: \
+                 this agent runs apart from the server, as in a container",
             ));
         }
         let tty_fingerprint = ports.tty.fingerprint(&tty_path)?;
@@ -909,6 +936,7 @@ impl HostProof {
                 pid: reading.parent_pid,
                 start: reading.parent_start,
                 boot_session_id,
+                pid_namespace: ports.processes.pid_namespace(),
             },
             tty_path,
             tty_fingerprint,
@@ -1032,11 +1060,13 @@ pub(crate) struct SelfOwnedLaunch {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OwnerState {
     Alive,
-    /// Proven to have exited: the machine rebooted since, or its pid names no
-    /// process, or names one that started at another time.
+    /// Proven to have exited: the machine rebooted since, or its pid, in the
+    /// namespace it is counted in, names no process or one that started at
+    /// another time.
     Gone,
-    /// Neither could be shown. A zombie counts here: it has exited but its
-    /// pid is still held, and nothing else it proves is needed.
+    /// Neither could be shown, as from another pid namespace. A zombie counts
+    /// here: it has exited but its pid is still held, and nothing else it
+    /// proves is needed.
     Unknown,
 }
 
@@ -1050,12 +1080,22 @@ pub(crate) fn owner_state(owner: &ClaimOwner, processes: &dyn ProcessInspector) 
     if boot != owner.boot_session_id {
         return OwnerState::Gone;
     }
-    match processes.process(owner.pid) {
+    match owner_process(owner, processes) {
         ProcessRead::Gone => OwnerState::Gone,
         ProcessRead::Unknown => OwnerState::Unknown,
         ProcessRead::Found(facts) if facts.zombie => OwnerState::Unknown,
         ProcessRead::Found(facts) if facts.start != owner.start => OwnerState::Gone,
         ProcessRead::Found(_) => OwnerState::Alive,
+    }
+}
+
+/// The process at `owner`'s pid. In another pid namespace the same number is
+/// another process, or none while the owner still runs, so there nothing is
+/// known of it.
+pub(crate) fn owner_process(owner: &ClaimOwner, processes: &dyn ProcessInspector) -> ProcessRead {
+    match owner.pid_namespace {
+        Some(namespace) if processes.pid_namespace() != Some(namespace) => ProcessRead::Unknown,
+        _ => processes.process(owner.pid),
     }
 }
 

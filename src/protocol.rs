@@ -1023,18 +1023,27 @@ pub const CLAIM_OWNER_FIELDS: [&str; 4] = [
     "owner_boot_session_id",
 ];
 
+/// The namespace `owner_pid` is counted in, which an owner also names where
+/// the platform has more than one.
+pub const CLAIM_OWNER_NAMESPACE: &str = "owner_pid_namespace";
+
 /// A claim's owner as its owner fields name it: the pid, the start time's
-/// seconds and microseconds, and the boot session id.
-pub(crate) type ClaimOwnerFields<'a> = (i32, u64, u32, &'a str);
+/// seconds and microseconds, the boot session id, and the pid namespace if any.
+pub(crate) type ClaimOwnerFields<'a> = (i32, u64, u32, &'a str, Option<u64>);
 
 /// The owner a claim's owner fields name: `None` when all are absent, and an
-/// error unless all are present with values a process can have, a positive
-/// pid and a start time whose microseconds are less than a second.
+/// error unless the four [`CLAIM_OWNER_FIELDS`] are present with values a
+/// process can have, a positive pid and a start time whose microseconds are
+/// less than a second. The pid namespace is optional, and an error on its own.
 pub(crate) fn claim_owner(value: &Value) -> std::result::Result<Option<ClaimOwnerFields<'_>>, ()> {
     let [pid, seconds, microseconds, boot] =
         CLAIM_OWNER_FIELDS.map(|field| value.get(field).map(Value::as_str));
+    let namespace = value
+        .get(CLAIM_OWNER_NAMESPACE)
+        .map(|field| field.as_str().and_then(|text| text.parse().ok()).ok_or(()))
+        .transpose()?;
     match (pid, seconds, microseconds, boot) {
-        (None, None, None, None) => Ok(None),
+        (None, None, None, None) if namespace.is_none() => Ok(None),
         (Some(Some(pid)), Some(Some(seconds)), Some(Some(microseconds)), Some(Some(boot))) => {
             let pid = pid.parse::<i32>().ok().filter(|pid| *pid > 0).ok_or(())?;
             let seconds = seconds.parse::<u64>().map_err(|_| ())?;
@@ -1043,7 +1052,7 @@ pub(crate) fn claim_owner(value: &Value) -> std::result::Result<Option<ClaimOwne
                 .ok()
                 .filter(|microseconds| *microseconds < 1_000_000)
                 .ok_or(())?;
-            Ok(Some((pid, seconds, microseconds, boot)))
+            Ok(Some((pid, seconds, microseconds, boot, namespace)))
         }
         _ => Err(()),
     }

@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **On Linux an agent claims its own pane, as on macOS.** Until now only a shell could claim a pane there, so an agent started from a plain zsh recorded nothing: every hook was refused with `claim_stale`, and because a hook exits 0 the tab just stayed empty. The command now reads the process table, the boot id and open files from `/proc`, and what rests on them works on Linux too: the `host` facet of `attention inspect`, `/new` in Codex, the turn followers for Claude Code (Esc, permission waits) and Codex (model errors), and doctor's `codex_rollout`, `claude_status` and `claude_sessions` probes. The follower for `agy` still needs macOS. An agent that was already running has to start its session again, with `/clear` for example, before it is recorded. An agent or a shell in a container that does not hold the mux server is refused, and cannot end or replace a claim made outside it; see [accepted limitations](docs/accepted-limitations.md#an-agent-in-a-container-cannot-claim-a-pane-outside-it). Claims and host records written on Linux carry a new optional field, `owner_pid_namespace`, which an older plugin refuses as invalid. A start time on Linux counts from boot, in claims, host records and the `host` facet. See [Scoped headless inspection](docs/consumer-guide.md#scoped-headless-inspection).
+
 ### Changed
+
+- **On Linux an event with an inherited launch id is checked against its agent's terminal when the hook names the agent**, as on macOS. An agent in tmux or screen inside a claimed pane, or one whose session runs in a background server, is now refused there (`unsafe_tty`, `session_detached`) instead of writing to the pane its environment names.
 
 - **Redrawing the tab bar takes less time in a window with many tabs.** WezTerm asks the plugin for one tab's title at a time, and at each of them the plugin went through the whole list of tabs to publish the [drawn tab order](docs/building-on-attention.md#the-drawn-tab-order). It now does so only at the last tab. In a test window with 134 tabs and a `title_formatter` of its own, the fastest of 120 redraws took 27 µs of processor time per title on average, instead of 71. Closing a tab also writes the published file once instead of once for each tab after it. The file's format has not changed.
 

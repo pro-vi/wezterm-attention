@@ -96,11 +96,14 @@ told apart by its owner fields:
   `hooks claim` would keep a self-owned claim, because it is newer or names the same launch, it
   refuses with `claim_stale` and prints no launch id.
 - A **self-owned claim** has all four: `owner_pid`, `owner_started_sec` and `owner_started_usec`
-  (the process start time, as exact decimal integers) and `owner_boot_session_id` (the boot it
-  started in, as a lowercase UUID). An agent's own hook writes it, for that agent's process, and
+  (the process start time, as exact decimal integers: since the epoch on macOS, since boot on
+  Linux, where a wall-clock start would move whenever the clock is set) and
+  `owner_boot_session_id` (the boot it started in, as a lowercase UUID). On Linux it also has
+  `owner_pid_namespace`, the inode of the pid namespace `owner_pid` is counted in. An agent's own hook writes it, for that agent's process, and
   nothing inherits its launch id.
 
-A claim with some but not all owner fields is invalid, never a shell claim. The record schema stays
+A claim with some but not all of the four is invalid, never a shell claim, and so is one that
+names a pid namespace and no owner. The record schema stays
 3: the fields are optional and additive, every earlier claim reads as before, and a reader that
 does not know them refuses a self-owned claim as invalid rather than misreading it. Every reader
 refuses a claim that names some but not all owner fields as `record_invalid`: the writer and the
@@ -117,16 +120,16 @@ A provider event finds its launch in this order, and stops at the first rule tha
 
 1. An inherited `WEZTERM_ATTENTION_LAUNCH_ID` decides which launch. It must match the pane's
    shell claim; a malformed one refuses the event (`record_invalid`), and so does a different
-   one or one that names a self-owned claim (`claim_stale`), whatever else is true. On macOS,
-   when `WEZTERM_ATTENTION_HOST_PID` is set, the writer then proves its host as in rule 3, with
+   one or one that names a self-owned claim (`claim_stale`), whatever else is true.
+   When `WEZTERM_ATTENTION_HOST_PID` is set, the writer then proves its host as in rule 3, with
    the same refusals, `session_detached` among them. The host's terminal must be the device at
    the claim's `tty_path`, with the claim's
    `tty_fingerprint` (`unsafe_tty`), and the socket must still carry the claim's incarnation
-   (`incarnation_changed`). The mux is not asked. Without `WEZTERM_ATTENTION_HOST_PID`, or on
-   Linux, the launch id alone decides. Nothing below is asked of an event that carries one.
+   (`incarnation_changed`). The mux is not asked. Without `WEZTERM_ATTENTION_HOST_PID`
+   the launch id alone decides. Nothing below is asked of an event that carries one.
    `attention mark` and prompt return hold an inherited launch id to the matching rule alone.
 2. Without one, the event is refused when self-claim is switched off
-   (`WEZTERM_ATTENTION_ENABLE_SELF_CLAIM` set to anything but `1`) or the platform is not macOS
+   (`WEZTERM_ATTENTION_ENABLE_SELF_CLAIM` set to anything but `1`)
    (`claim_stale`); when `WEZTERM_ATTENTION_HOST_PID` is missing or is not a positive decimal pid
    (`self_claim_parent_unverified`); when the pane holds a shell claim, for every event
    (`claim_stale`); and, for any event but a session start or an Agy resume start (a lead Agy
@@ -143,7 +146,9 @@ A provider event finds its launch in this order, and stops at the first rule tha
    pane started it, to every session's hooks. A session start — or an Agy resume start when the
    pane does not already hold this host's own claim — asks the mux: the host's terminal must be
    the device of the terminal the mux lists for `WEZTERM_PANE` on the current socket, and the
-   listing must succeed and name the pane exactly once (`unsafe_tty` otherwise). Any other event
+   listing must succeed and name the pane exactly once (`unsafe_tty` otherwise). On Linux the path
+   must also name one file for the hook and for the server listening at the socket, since a
+   container can have terminals of its own under the same names (`unsafe_tty`). Any other event
    (including an Agy resume start when the pane already holds this host's own claim) asks the mux
    nothing and proves itself against the pane's self-owned claim instead: the parent must be the
    claim's owner, the same pid started at the same time on the same boot (`claim_stale`
@@ -157,8 +162,9 @@ A provider event finds its launch in this order, and stops at the first rule tha
    existing self-owned claim — then claims, under the pane's claim lock and no other lock, after
    reading the same host again. No claim: a new self-owned claim with a new launch id. The same
    process's own claim: kept as it is, not rewritten. Another process's claim: replaced with a new
-   launch id only when that process is proven gone, meaning the boot session differs, no process
-   has its pid, or the process there started at another time; a live owner keeps the pane
+   launch id only when that process is proven gone, meaning the boot session differs, or, looked
+   up in the pid namespace the claim names, no process has its pid or the process there started
+   at another time; a live owner keeps the pane
    (`claim_stale`), and a zombie or an owner that cannot be read keeps it too (`probe_unavailable`).
    Creating or replacing needs the parent to be in the terminal's foreground process group; it need
    not lead that group, as a native agent started by a launcher process does not. Keeping does not
@@ -378,7 +384,7 @@ not know keeps the observation: an unknown `error_category` becomes `unknown`, a
 An activity-clear watermark hides activity at or below its monotonic observation. A strictly newer
 activity reappears.
 
-Prompt return is `hooks publish` from a bound pane. It republishes the pane identity and writes an activity-clear watermark for the current lead activity only. It never clears child presence and never writes `end.json`. A shell that inherited a launch id clears that launch. A shell without one, in a pane an agent claimed for itself, clears the claim's launch only once the claim's owner is proven gone by the test a replacing claim uses: another boot session, no process at the pid, or a process there with another start time. An owner that still runs, or whose state cannot be read, keeps its activity, and so does a shell claim. The watermark is written under the launch lock and then the claim lock, only while the claim is the one that was read.
+Prompt return is `hooks publish` from a bound pane. It republishes the pane identity and writes an activity-clear watermark for the current lead activity only. It never clears child presence and never writes `end.json`. A shell that inherited a launch id clears that launch. A shell without one, in a pane an agent claimed for itself, clears the claim's launch only once the claim's owner is proven gone by the test a replacing claim uses: another boot session, no process at the pid in the namespace the claim names, or a process there with another start time. An owner that still runs, or whose state cannot be read, keeps its activity, and so does a shell claim. The watermark is written under the launch lock and then the claim lock, only while the claim is the one that was read.
 
 ## Child presence
 
@@ -619,7 +625,7 @@ Lifecycle evidence stays outside `activity.json` because adding request IDs to a
 
 `prompts.json` beside them has kind `lead_prompts`, the record schema, the binding's `address`, `launch_id` and `binding_id`, an `answers` array of at most 64 entries (`tool_call_id`, `question_index`, `observation_id`, `observed_mono_ns`), all required, and an optional `latest` prompt reference (`observation_id`, `observed_mono_ns`, `written_at_unix_ns`). Only the lead's writer writes it, under the launch and claim locks of the lifecycle write it goes with, for every lead `prompt_submitted`, whether or not `lifecycle.json` stores it: the general pool keeps one prompt per turn id, and as of Claude Code 2.1.310 and Codex 0.162.0 a prompt typed while a turn runs carries that turn's id. `latest` moves only to a prompt ordered after it, by `observed_mono_ns` and then observation id. An answer comes from a lead Codex prompt that is a `<send_user_message_question_reply>` wrapper, after IDE context when there is any, as the [consumer guide](consumer-guide.md#requests-are-evidence-not-a-pending-state-service) describes. A question, by call id and index, keeps its first answer, and the oldest answers go beyond 64. The prompt's text never enters the record. A record that would not change is not written. An invalid record is moved aside and started again from the prompt being written; a newer-schema or unreadable one is left as it is, and a prompt only the record would store is then rejected. Either way the hook reports it and the lifecycle write goes ahead. The record is written after `lifecycle.json`; a failed write of it is a failed sidecar write, reported with `prompts_write` `unconfirmed`, and it leaves the lifecycle write confirmed, except for a prompt the record alone stores, whose `lifecycle` is then `unconfirmed`. The lifecycle files keep their shape; see [ADR 0008](adr/0008-latest-prompt-and-answers-beside-the-pools.md).
 
-`host.json` beside them has kind `host`, the record schema, the binding's `address`, `launch_id` and `binding_id`; the host process, named as a self-owned claim names its owner (`owner_pid`, `owner_started_sec`, `owner_started_usec` and `owner_boot_session_id`, all required, under the claim's rule for their values); the terminal it was proved on (`tty_path` and `tty_fingerprint`, as in a claim); the `source_event` and `written_at_unix_ns` of the hook whose proof wrote it; and an optional `contested_at_unix_ns`. Only the writer writes it, for a lead event it accepted whose hook proved its host, which a hook does only on macOS and only when it names its agent in `WEZTERM_ATTENTION_HOST_PID`. It is written under the launch and claim locks, in a commit of its own after the event's, and only while that proof still holds and the event's binding is the launch's current one. A proof of the recorded process on the recorded terminal changes nothing, so `source_event` names the hook that recorded the current host, not the latest one. The same process on another terminal rewrites the record. Another process replaces it only once the recorded one is proven gone: the machine booted since, or its pid names no process or one that started at another time. While the recorded one runs, or whether it runs cannot be read, the record is kept and `contested_at_unix_ns` set, and it stays set until another process's proof replaces the record, a rewrite for the same process on another terminal included. An invalid, newer-schema or unreadable `host.json` is handled as `prompts.json` is, and the hook reports it with `facet` `host`. No reader takes the record as proof that its process runs: `inspect` checks it again, as the [consumer guide](consumer-guide.md#scoped-headless-inspection) describes, and the provider-session conflict check below reads it only to find its process proven gone.
+`host.json` beside them has kind `host`, the record schema, the binding's `address`, `launch_id` and `binding_id`; the host process, named as a self-owned claim names its owner (`owner_pid`, `owner_started_sec`, `owner_started_usec` and `owner_boot_session_id`, all required, and `owner_pid_namespace` where the claim has it, under the claim's rule for their values); the terminal it was proved on (`tty_path` and `tty_fingerprint`, as in a claim); the `source_event` and `written_at_unix_ns` of the hook whose proof wrote it; and an optional `contested_at_unix_ns`. Only the writer writes it, for a lead event it accepted whose hook proved its host, which a hook does only when it names its agent in `WEZTERM_ATTENTION_HOST_PID`. It is written under the launch and claim locks, in a commit of its own after the event's, and only while that proof still holds and the event's binding is the launch's current one. A proof of the recorded process on the recorded terminal changes nothing, so `source_event` names the hook that recorded the current host, not the latest one. The same process on another terminal rewrites the record. Another process replaces it only once the recorded one is proven gone: the machine booted since, or its pid, in the pid namespace recorded, names no process or one that started at another time. While the recorded one runs, or whether it runs cannot be read, the record is kept and `contested_at_unix_ns` set, and it stays set until another process's proof replaces the record, a rewrite for the same process on another terminal included. An invalid, newer-schema or unreadable `host.json` is handled as `prompts.json` is, and the hook reports it with `facet` `host`. No reader takes the record as proof that its process runs: `inspect` checks it again, as the [consumer guide](consumer-guide.md#scoped-headless-inspection) describes, and the provider-session conflict check below reads it only to find its process proven gone.
 
 Unknown fields, nulls, object-shaped arrays, invalid nested child digests, wrong pool membership, duplicate identities, below-floor members, and incompatible provider/tool/question-mode tuples are rejected. Native elicitation correlation includes the MCP server namespace. A local receipt UUID cannot stand in for a native request identifier.
 

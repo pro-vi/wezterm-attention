@@ -4,7 +4,6 @@
 
 use super::*;
 use wezterm_attention::claude_status::{Foreign, Reading, Unreadable, read, sessions, status_path};
-use wezterm_attention::wezterm::ProcessStart;
 
 const SESSION: &str = "s";
 
@@ -311,9 +310,14 @@ fn a_file_names_a_session_only_for_its_own_interactive_process() {
     let (pid, session) = &found[0];
     assert_eq!((*pid, session.session_id.as_str()), (AGENT_PID, SESSION));
     // The fixture's `startedAt` is 1792022948000 ms.
-    let started = |seconds, microseconds| ProcessStart {
-        seconds,
-        microseconds,
+    let started = |seconds, microseconds| {
+        let start = ProcessStart {
+            seconds,
+            microseconds,
+        };
+        FakeProcesses::new("/dev/ttys777")
+            .started_since_epoch(start)
+            .expect("a time")
     };
     assert!(session.written_by(started(1_792_022_947, 999_999)));
     assert!(session.written_by(started(1_792_022_948, 999)));

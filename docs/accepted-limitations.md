@@ -646,22 +646,26 @@ Codex 0.162.0 runs in the same process, carries none and is refused. A pane
 whose binding has no host record keeps the earlier session after `/new`, and the
 tab stops following the pane: a Codex pane opened before host records were written, until its next
 prompt records one; a hook that does not name its agent in
-`WEZTERM_ATTENTION_HOST_PID`; a session run by the shared background server of
-Codex 0.157 and later; and every pane outside macOS. A record another process
-contests refuses the replacement too.
+`WEZTERM_ATTENTION_HOST_PID`; and a session run by the shared background server
+of Codex 0.157 and later. A record another process contests refuses the
+replacement too.
 
-## On Linux, only a shell claims a pane
+## An agent in a container cannot claim a pane outside it
 
-An agent claims its own pane only on macOS in 1.0. The proof reads a process's
-controlling terminal, parent and start time from the kernel through `sysctl`,
-and 1.0 has that reader for macOS only, so elsewhere the writer refuses
-before reading anything. On Linux an agent's events need a
-launch id inherited from a claiming shell, as before; an agent started without
-one records nothing. The hook command's `WEZTERM_ATTENTION_HOST_PID=$PPID exec`
-prefix is harmless there, and for the same reason an event with an inherited
-launch id is not checked against its agent's terminal: an agent in tmux inside
-the pane, or a session run by a background server, writes to the pane its
-environment names.
+A container can share a pane's environment, mux socket and Attention's state
+and still have its own process ids and terminals: its `/dev/pts/0` has the name
+and the device number of the host's, and an agent running outside looks exited
+from inside. So on Linux an agent claims a pane only where it can see the mux
+server and the pane's terminal is the file the server means. An agent in a
+container without the server records nothing for the pane (`unsafe_tty` or
+`probe_unavailable`); a server and its agents that run in one container work.
+Neither the agent nor a shell in there ends or replaces a claim made outside.
+
+One case stays open. An owner is looked up only in the pid namespace it was
+recorded in. When that namespace has ended without a reboot,
+as when a container is started again over the same state, an agent left there
+without a session end is not proven gone: a session resumed elsewhere can read
+as conflicting until the old binding ends.
 
 ## An agent's claim belongs to its process, not to one run of it
 
@@ -799,8 +803,8 @@ that went on after a `Stop` hook blocked its stop is still open. What it
 cannot do:
 
 - It starts only from a prompt hook that proved its host: one that names its
-  agent in `WEZTERM_ATTENTION_HOST_PID`, on macOS, since the file is named by
-  that process. Elsewhere the `thinking` the prompt wrote stays on the tab
+  agent in `WEZTERM_ATTENTION_HOST_PID`, since the file is named by that
+  process. Without one the `thinking` the prompt wrote stays on the tab
   until the next turn ends with `Stop`, or until Claude Code quits and the
   shell integration's prompt return clears it. Focusing the pane does not clear
   it, since acknowledgement covers only `stop` and `notify`, and a hook's
@@ -831,7 +835,7 @@ cannot do:
 
 ## A Claude permission wait can fall between polls
 
-On macOS the same follower can show `thinking` again while the tool runs.
+The same follower can show `thinking` again while the tool runs.
 In Claude Code 2.1.300 the status file read `waiting` with `waitingFor` set to
 `permission prompt`, then `busy` within 0.03 s of approval in one measurement.
 The follower looks once a second. It must see the wait while the lead's own
@@ -1034,7 +1038,7 @@ rollout from turn to turn, and records each lead turn that ends on a model
 error. What it cannot do:
 
 - It starts only from a hook that proved its host: one that names its agent in
-  `WEZTERM_ATTENTION_HOST_PID`, on macOS. Elsewhere the `thinking` the hook
+  `WEZTERM_ATTENTION_HOST_PID`. Without one the `thinking` the hook
   wrote stays on the tab until the next turn ends, or until Codex quits and
   prompt return clears it.
 - It starts only from a hook that names a rollout file that exists. A hook with
@@ -1109,11 +1113,11 @@ error. What it cannot do:
   no turn end reaches: it waits until the session or its binding ends, and no
   turn of the session that ends on a model error is recorded. Seen once, with
   Codex 0.163.0 on 2026-10-27, after a script rewrote a running session's
-  rollout with `os.replace`. On macOS `attention doctor`'s `codex_rollout`
+  rollout with `os.replace`. `attention doctor`'s `codex_rollout`
   probe reports such a session as `transcript_replaced`: it compares the file
   the session's process holds open under the rollout path with the file the
-  path names (checked on macOS 26.7.1, where the kernel keeps a removed file's
-  last path). What Codex wrote after the rename is only in the file it holds,
+  path names (checked on macOS 26.7.1 and Linux 6.8, whose kernels keep a
+  removed file's last path). What Codex wrote after the rename is only in the file it holds,
   and is gone when it exits. Resuming the session makes Codex write the file at
   the path again, continuing from what that file holds (read in the Codex
   source at tag `rust-v0.163.0`: `RolloutRecorderParams::Resume` in
@@ -1156,8 +1160,7 @@ a shell that stayed behind, which has no terminal even under an agent that does
 run in the pane; the first ancestor that has a terminal can be the agent that
 started a background server from another pane, on that pane's terminal. So
 such a hook's events go to whichever pane its inherited environment names, as
-the events of a session Codex runs in its shared server do. On Linux nothing is
-checked, for the reason in "On Linux, only a shell claims a pane".
+the events of a session Codex runs in its shared server do.
 
 ## A mark stamped before an unbound clear
 

@@ -28,8 +28,8 @@ use wezterm_attention::records::{
 };
 use wezterm_attention::wezterm::{
     Clock, GuiWindowLister, NoTurnFollowers, PaneLister, PaneProcessSet, PaneRow, Presence,
-    ProcessFacts, ProcessInspector, ProcessListing, ProcessProbe, ProcessRead, RuntimePorts,
-    SystemProcessInspector, TtyWriter,
+    ProcessFacts, ProcessInspector, ProcessListing, ProcessProbe, ProcessRead, ProcessStart,
+    RuntimePorts, SystemProcessInspector, TtyWriter,
 };
 
 #[path = "maintenance_spec/bindings_socket.rs"]
@@ -261,7 +261,8 @@ struct StubProcesses {
     host: Option<(i32, ProcessFacts)>,
     unknown_when_missing: bool,
     terminals: Vec<(&'static str, u64)>,
-    #[cfg(target_os = "macos")]
+    /// When the machine booted, for starts that count from boot as Linux's do.
+    booted_at: u64,
     open_files_of: Option<i32>,
 }
 impl StubProcesses {
@@ -287,7 +288,6 @@ impl StubProcesses {
         }
     }
     /// Delegates open-file reads to the real kernel for `files_of`, or returns `None` when absent.
-    #[cfg(target_os = "macos")]
     fn with_open_files(mut self, files_of: Option<i32>) -> Self {
         self.open_files_of = files_of;
         self
@@ -312,6 +312,12 @@ impl ProcessInspector for StubProcesses {
             ProcessRead::Gone
         }
     }
+    fn started_since_epoch(&self, start: ProcessStart) -> Option<Duration> {
+        Some(Duration::new(
+            self.booted_at + start.seconds,
+            start.microseconds * 1_000,
+        ))
+    }
     fn boot_session(&self) -> Option<String> {
         self.boot_session.clone()
     }
@@ -320,7 +326,6 @@ impl ProcessInspector for StubProcesses {
             .iter()
             .find_map(|(tty, dev)| (*tty == path).then_some(*dev))
     }
-    #[cfg(target_os = "macos")]
     fn open_files(&self, _pid: i32) -> Option<Vec<wezterm_attention::wezterm::OpenFile>> {
         SystemProcessInspector.open_files(self.open_files_of?)
     }

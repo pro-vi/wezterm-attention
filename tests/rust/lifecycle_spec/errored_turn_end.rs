@@ -1039,7 +1039,6 @@ fn a_follower_that_cannot_start_leaves_the_prompt_recorded() {
 
 /// Runs Codex 0.162.0 session-start and prompt hooks in a real PTY so a real
 /// follower watches the kernel process table.
-#[cfg(target_os = "macos")]
 mod real_follower {
     use super::super::host_facet::real_processes::{Pane, followers, wait_for};
     use super::super::turn_follower::real::{binding_in, start_follower};

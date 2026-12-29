@@ -969,7 +969,6 @@ fn two_racing_first_hooks_of_one_agent_end_with_one_claim_both_resolve_to() {
     assert_eq!(launches, [launch], "both resolved to the one claim");
 }
 
-#[cfg(target_os = "macos")]
 fn run_registered(setup: &Setup, shell: &[&str], command: &str) -> String {
     let mut cmd = Command::new(shell[0]);
     cmd.args(&shell[1..])
@@ -988,8 +987,7 @@ fn run_registered(setup: &Setup, shell: &[&str], command: &str) -> String {
         .to_owned()
 }
 
-// Self-claim is macOS-only; reaching terminal/mux errors proves $PPID matched.
-#[cfg(target_os = "macos")]
+// Reaching terminal/mux errors proves $PPID matched.
 #[test]
 fn the_registered_hook_command_hands_the_agent_s_own_pid_to_the_writer() {
     let setup = Setup::new();
@@ -1195,7 +1193,6 @@ fn a_launch_id_an_agent_s_own_claim_made_is_never_inherited() {
 }
 
 // Seeded agent claim carries a synthetic boot session, so the real process reader proves it gone.
-#[cfg(target_os = "macos")]
 #[test]
 fn hooks_publish_clears_the_activity_of_an_exited_agent_that_claimed_the_pane() {
     let setup = Setup::new();

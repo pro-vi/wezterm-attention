@@ -61,6 +61,7 @@ pub struct FollowRequest {
     pub host_started_sec: u64,
     pub host_started_usec: u32,
     pub host_boot_session_id: String,
+    pub host_pid_namespace: Option<u64>,
     pub turn: FollowedTurn,
 }
 
@@ -142,6 +143,7 @@ impl FollowRequest {
                 microseconds: self.host_started_usec,
             },
             boot_session_id: self.host_boot_session_id.clone(),
+            pid_namespace: self.host_pid_namespace,
         }
     }
 

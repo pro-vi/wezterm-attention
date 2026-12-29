@@ -424,6 +424,13 @@ fn doctor_names_a_running_claude_session_in_a_pane_with_no_current_binding() {
     ] {
         unobserved(facts_with(edit));
     }
+    // A start that counts from boot is compared as a time on the clock.
+    for (booted_at, expected) in [(1_600_000_000, "finding"), (1_800_000_000, "unobserved")] {
+        let mut processes = one_host(Some(facts_with(|f| f.start.seconds = 60)));
+        processes.booted_at = booted_at;
+        let (result, _) = setup.doctor_with_inspector(&processes);
+        assert_probe(&result, "claude_sessions", expected);
+    }
     write_status(
         &claude,
         &merge_json(unbound.clone(), json!({"kind": "print"})),
@@ -445,9 +452,7 @@ fn doctor_names_a_running_claude_session_in_a_pane_with_no_current_binding() {
 }
 
 /// A child process that holds files open for append until dropped.
-#[cfg(target_os = "macos")]
 struct Holder(std::process::Child);
-#[cfg(target_os = "macos")]
 impl Drop for Holder {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -459,14 +464,13 @@ impl Drop for Holder {
 /// so a rollout renamed over at its path leaves its turn follower reading a
 /// copy that no turn end reaches. Doctor compares the file the session holds
 /// under that path with the file the path names.
-#[cfg(target_os = "macos")]
 #[test]
 fn doctor_reports_a_codex_session_writing_a_rollout_replaced_at_its_path() {
     use std::io::BufRead;
     let setup = Setup::new();
     setup.claim();
     let session = "019a2b3c-4d5e-7f60-8a1b-2c3d4e5f6a7b";
-    // Under /tmp, which the kernel names by its target, /private/tmp.
+    // The kernel names it by its resolved path; on macOS /tmp is /private/tmp.
     let rollout = setup
         ._scratch
         .0
@@ -678,7 +682,7 @@ fn hook_notes(result: &Value) -> Vec<&str> {
 /// A tab stays dark when nothing registered the agent's hooks, so doctor says
 /// so for an agent that has run here, and links lines that satisfy it. A
 /// folder another tool made for an agent that never ran is not such an agent.
-/// The shell has claimed the pane: on Linux doctor reports one nobody claimed.
+/// The shell has claimed the pane, so its identity is published.
 #[test]
 fn doctor_names_an_agent_that_has_run_and_registers_no_attention_hook() {
     for (provider, made_by_a_run, made_by_another, file) in HOOK_FILES {
@@ -741,8 +745,7 @@ fn doctor_names_an_agent_that_has_run_and_registers_no_attention_hook() {
 
 /// A merge that lost some lines is named by the events it lost: those with no
 /// hook, another program's hook, or a line that names another event or another
-/// agent. The shell has claimed the pane: on Linux doctor reports one nobody
-/// claimed.
+/// agent. The shell has claimed the pane, so its identity is published.
 #[test]
 fn doctor_names_the_events_a_hook_file_does_not_register() {
     let setup = Setup::new();

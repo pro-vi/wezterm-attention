@@ -103,6 +103,9 @@ mod errored_turn_end;
 mod host_facet;
 #[path = "lifecycle_spec/inherited_host.rs"]
 mod inherited_host;
+#[cfg(target_os = "linux")]
+#[path = "lifecycle_spec/namespaces.rs"]
+mod namespaces;
 #[path = "lifecycle_spec/observe.rs"]
 mod observe;
 #[path = "lifecycle_spec/turn_follower.rs"]
@@ -253,6 +256,7 @@ type ReadHook = std::sync::Arc<dyn Fn(i32) -> Option<ProcessRead> + Send + Sync>
 /// terminal, the way Claude Code starts one.
 struct FakeProcesses {
     supported: Mutex<bool>,
+    pid_namespace: Mutex<Option<u64>>,
     own: Mutex<i32>,
     table: Mutex<BTreeMap<i32, ProcessRead>>,
     boot: Mutex<Option<String>>,
@@ -273,6 +277,7 @@ impl FakeProcesses {
         ]);
         Self {
             supported: Mutex::new(true),
+            pid_namespace: Mutex::new(None),
             own: Mutex::new(HOOK_PID),
             table: Mutex::new(table),
             boot: Mutex::new(Some(BOOT_SESSION.to_owned())),
@@ -297,6 +302,9 @@ impl FakeProcesses {
 }
 
 impl ProcessInspector for FakeProcesses {
+    fn pid_namespace(&self) -> Option<u64> {
+        *self.pid_namespace.lock().expect("pid namespace lock")
+    }
     fn self_claim_supported(&self) -> bool {
         *self.supported.lock().expect("supported lock")
     }

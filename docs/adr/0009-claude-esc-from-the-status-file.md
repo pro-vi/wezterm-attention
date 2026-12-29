@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-10-15
 - **Amended:** 2026-12-19 — the follower also detects a return to work after a lead permission wait
+- **Amended:** 2026-12-29 — hooks prove their host on Linux too, so the follower runs there
 
 ## Context
 
@@ -74,7 +75,7 @@ Negative:
 - No hook consumer runs for this end.
 - A plugin from 1.3.0 or earlier reads a lifecycle file holding this end as
   invalid until the plugin is updated and the configuration reloaded.
-- Linux, and hooks that name no agent, keep the stuck `thinking`.
+- Hooks that name no agent keep the stuck `thinking`.
 
 ## Revisit Triggers
 

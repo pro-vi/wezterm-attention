@@ -9,7 +9,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::identity::PaneAddress;
-use crate::launch::{ClaimOwner, HostProof, OwnerState, owner_state, recorded_terminal};
+use crate::launch::{
+    ClaimOwner, HostProof, OwnerState, owner_process, owner_state, recorded_terminal,
+};
 use crate::protocol::{Result, manifest};
 use crate::wezterm::{ControllingTerminal, ProcessInspector, ProcessRead, TtyWriter};
 
@@ -282,7 +284,7 @@ fn confirm_recorded(
     let ProcessRead::Found(reader) = processes.process(processes.own_pid()) else {
         return Err(HostRefusal::ProbeUnavailable);
     };
-    let host = match processes.process(owner.pid) {
+    let host = match owner_process(&owner, processes) {
         ProcessRead::Found(host) if host.zombie => return Err(HostRefusal::HostExited),
         ProcessRead::Found(host) => host,
         ProcessRead::Gone => return Err(HostRefusal::HostExited),

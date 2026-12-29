@@ -388,11 +388,19 @@ pub enum ControllingTerminal {
     /// The process has no controlling terminal.
     Absent,
     /// The kernel's answer does not say which: the process is marked as
-    /// having a terminal and no device is named.
+    /// having a terminal and no device is named, or its session is outside
+    /// this process's pid namespace.
     Unknown,
 }
 
-/// When a process started, as the kernel records it.
+/// When a process started, as the kernel records it: since the epoch on macOS,
+/// since boot on Linux. Within one boot it tells two processes that held one
+/// pid apart; [`ProcessInspector::started_since_epoch`] gives a time to
+/// compare with a clock.
+///
+/// Linux keeps no wall-clock start. One worked out from the boot time moves
+/// when the clock is set, and a process that still runs would then read as
+/// another one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessStart {
     pub seconds: u64,
@@ -429,8 +437,8 @@ pub enum ProcessRead {
 /// A regular file a process holds open, as the kernel names it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenFile {
-    /// The name the kernel keeps for it. As of macOS 26.7.1 that is the name
-    /// it last had once it was removed or renamed over.
+    /// The name the kernel keeps for it, which is the name it last had once it
+    /// was removed or renamed over (macOS 26.7.1, Linux 6.8).
     pub path: PathBuf,
     pub device: u64,
     pub inode: u64,
@@ -445,12 +453,29 @@ pub trait ProcessInspector: Send + Sync {
     fn self_claim_supported(&self) -> bool;
     fn own_pid(&self) -> i32;
     fn process(&self, pid: i32) -> ProcessRead;
+    /// `start`, as [`Self::process`] gave it, in time since the epoch, or
+    /// `None` when the clock cannot be read.
+    fn started_since_epoch(&self, start: ProcessStart) -> Option<Duration> {
+        Some(Duration::new(start.seconds, start.microseconds * 1_000))
+    }
     /// The kernel's id for the current boot as a lowercase UUID, or `None`
     /// when it cannot be read or is not a UUID.
     fn boot_session(&self) -> Option<String>;
     /// The device number of the terminal at `path`, or `None` unless it is a
     /// character device this user owns.
     fn terminal_device(&self, path: &str) -> Option<u64>;
+    /// The namespace this process's pids are counted in, where the platform
+    /// has more than one: a pid says nothing in another.
+    fn pid_namespace(&self) -> Option<u64> {
+        None
+    }
+    /// Whether `path` names one terminal here and in the mux server that
+    /// listens at `socket_path`, or `None` when either side cannot be
+    /// read. A container can have terminals of its own under the server's
+    /// names, with the same device numbers.
+    fn server_shares_terminal(&self, _socket_path: &str, _path: &str) -> Option<bool> {
+        Some(true)
+    }
     /// The regular files `pid` holds open, or `None` when they cannot be
     /// listed.
     fn open_files(&self, _pid: i32) -> Option<Vec<OpenFile>> {
@@ -463,7 +488,7 @@ pub struct SystemProcessInspector;
 
 impl ProcessInspector for SystemProcessInspector {
     fn self_claim_supported(&self) -> bool {
-        cfg!(target_os = "macos")
+        cfg!(any(target_os = "macos", target_os = "linux"))
     }
 
     fn own_pid(&self) -> i32 {
@@ -472,6 +497,17 @@ impl ProcessInspector for SystemProcessInspector {
 
     fn process(&self, pid: i32) -> ProcessRead {
         read_process(pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn started_since_epoch(&self, start: ProcessStart) -> Option<Duration> {
+        use crate::identity::clock_ns;
+        // The start counts from boot through any suspension, as CLOCK_BOOTTIME does.
+        let booted =
+            clock_ns(libc::CLOCK_REALTIME)?.checked_sub(clock_ns(libc::CLOCK_BOOTTIME)?)? / 1_000;
+        let started =
+            booted + u128::from(start.seconds) * 1_000_000 + u128::from(start.microseconds);
+        u64::try_from(started).ok().map(Duration::from_micros)
     }
 
     fn boot_session(&self) -> Option<String> {
@@ -483,6 +519,27 @@ impl ProcessInspector for SystemProcessInspector {
         let metadata = fs::metadata(path).ok()?;
         (metadata.file_type().is_char_device() && metadata.uid() == effective_uid())
             .then(|| u64::from(metadata.rdev() as u32))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pid_namespace(&self) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Some(fs::metadata("/proc/self/ns/pid").ok()?.ino())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn server_shares_terminal(&self, socket_path: &str, path: &str) -> Option<bool> {
+        let here = tty_fingerprint(path).ok()?;
+        let server = server_pid(socket_path)?;
+        if server == 0 {
+            return Some(false);
+        }
+        // Its `root` leads through the mounts the server itself sees.
+        match fs::metadata(format!("/proc/{server}/root{path}")) {
+            Ok(there) => Some(tty_fingerprint_from_metadata(&there).ok()? == here),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        }
     }
 
     fn open_files(&self, pid: i32) -> Option<Vec<OpenFile>> {
@@ -605,9 +662,98 @@ fn with_kinfo_proc<T>(pid: i32, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
     Some(read(bytes))
 }
 
-#[cfg(not(target_os = "macos"))]
-fn read_process(_pid: i32) -> ProcessRead {
-    ProcessRead::Unknown
+/// One process from the `stat` and `status` files Linux keeps for `pid` under
+/// `/proc`, laid out as proc_pid_stat(5) and proc_pid_status(5) describe.
+///
+/// `stat` puts the command name in parentheses and escapes nothing in it, so
+/// its fields are counted from the last `)`. `/proc` also answers for a
+/// thread's id, which names no process. Anything but a whole record for `pid`
+/// answers nothing.
+///
+/// A session, group or parent outside the reader's pid namespace is printed as
+/// 0. A process on a terminal whose session is outside cannot be placed there:
+/// its group and the terminal's foreground group can both read 0 while being different groups.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_files(stat: &[u8], status: &[u8], pid: i32, ticks_per_second: u64) -> ProcessRead {
+    let parsed = || {
+        let named = std::str::from_utf8(stat.split(|byte| *byte == b' ').next()?).ok()?;
+        let after_name = stat.iter().rposition(|byte| *byte == b')')? + 1;
+        let fields: Vec<&str> = std::str::from_utf8(&stat[after_name..])
+            .ok()?
+            .split_ascii_whitespace()
+            .collect();
+        // The state is field 3, the first after the name.
+        let field = |number: usize| fields.get(number - 3).copied();
+        let number = |at: usize| field(at)?.parse::<i32>().ok();
+        let status_line = |name: &str| {
+            status
+                .split(|byte| *byte == b'\n')
+                .find_map(|line| line.strip_prefix(name.as_bytes()))
+                .and_then(|values| std::str::from_utf8(values).ok())
+        };
+        if named.parse::<i32>().ok()? != pid {
+            return None;
+        }
+        if status_line("Tgid:")?.trim().parse::<i32>().ok()? != pid {
+            return Some(ProcessRead::Gone);
+        }
+        let ticks = field(22)?.parse::<u64>().ok()?;
+        let microseconds = (ticks % ticks_per_second) * 1_000_000 / ticks_per_second;
+        Some(ProcessRead::Found(ProcessFacts {
+            parent_pid: number(4)?,
+            process_group: number(5)?,
+            // The kernel prints the device number as a signed integer, and 0
+            // for a process without a terminal.
+            terminal: match (number(7)?, number(6)?) {
+                (0, _) => ControllingTerminal::Absent,
+                (_, 0) => ControllingTerminal::Unknown,
+                (device, _) => ControllingTerminal::Device(u64::from(device as u32)),
+            },
+            terminal_foreground_group: number(8)?,
+            // The real, effective, saved and filesystem ids, in that order.
+            uid: status_line("Uid:")?
+                .split_ascii_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()?,
+            start: ProcessStart {
+                seconds: ticks / ticks_per_second,
+                microseconds: u32::try_from(microseconds).ok()?,
+            },
+            traced: status_line("TracerPid:")?.trim() != "0",
+            zombie: matches!(field(3)?, "Z" | "X"),
+        }))
+    };
+    parsed().unwrap_or(ProcessRead::Unknown)
+}
+
+#[cfg(target_os = "linux")]
+fn read_process(pid: i32) -> ProcessRead {
+    if pid <= 0 {
+        return ProcessRead::Unknown;
+    }
+    // A `/proc` mounted with `hidepid`, or not mounted, names no process that
+    // may still run, so a missing directory alone does not show one gone.
+    let unread = || match pid_state(pid) {
+        PidState::Exited => ProcessRead::Gone,
+        PidState::Running | PidState::Unknown => ProcessRead::Unknown,
+    };
+    // SAFETY: `sysconf` takes no pointers and only reads a setting.
+    let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let Some(ticks_per_second) = u64::try_from(ticks_per_second).ok().filter(|t| *t > 0) else {
+        return ProcessRead::Unknown;
+    };
+    // An open directory stays the one process's: once that has gone, reads
+    // through it fail, whatever process took the pid. So both files describe
+    // one process.
+    let Ok(directory) = File::open(format!("/proc/{pid}")) else {
+        return unread();
+    };
+    let read = |name: &str| fs::read(format!("/proc/self/fd/{}/{name}", directory.as_raw_fd()));
+    match (read("stat"), read("status")) {
+        (Ok(stat), Ok(status)) => parse_proc_files(&stat, &status, pid, ticks_per_second),
+        _ => unread(),
+    }
 }
 
 /// `struct vnode_fdinfowithpath` from `<sys/proc_info.h>`, which `libc`
@@ -709,14 +855,53 @@ fn read_open_files(pid: i32) -> Option<Vec<OpenFile>> {
     Some(files)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn read_open_files(_pid: i32) -> Option<Vec<OpenFile>> {
-    None
+#[cfg(target_os = "linux")]
+fn read_open_files(pid: i32) -> Option<Vec<OpenFile>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    if pid <= 0 {
+        return None;
+    }
+    let files = fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            // The process can close this descriptor and give its number to
+            // another file at any moment, so both facts are read from one
+            // reference held here. The link leads to the open file itself,
+            // whatever its path names now, and O_PATH does not open it.
+            let held = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(entry.path())
+                .ok()?;
+            let metadata = held.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let named = fs::read_link(format!("/proc/self/fd/{}", held.as_raw_fd())).ok()?;
+            let same_file = |path: &Path| {
+                fs::symlink_metadata(path)
+                    .is_ok_and(|at| (at.dev(), at.ino()) == (metadata.dev(), metadata.ino()))
+            };
+            // The kernel marks a name that was removed or renamed over, and a
+            // file's own name can end the same way.
+            let path = match named.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+                Some(last) if !same_file(&named) => PathBuf::from(OsStr::from_bytes(last)),
+                _ => named,
+            };
+            Some(OpenFile {
+                path,
+                device: u64::from(metadata.dev() as u32),
+                inode: metadata.ino(),
+            })
+        })
+        .collect();
+    Some(files)
 }
 
-/// A boot session id as `kern.bootsessionuuid` gives it: a hyphenated UUID,
-/// in either case, with or without the C string's terminating NUL.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// A boot session id as the kernel gives it: a hyphenated UUID, in either
+/// case, with or without a C string's terminating NUL.
 fn parse_boot_session(bytes: &[u8]) -> Option<String> {
     let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
     let text = std::str::from_utf8(bytes).ok()?;
@@ -747,9 +932,10 @@ fn read_boot_session() -> Option<String> {
     parse_boot_session(&buffer[..size.min(buffer.len())])
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn read_boot_session() -> Option<String> {
-    None
+    let id = fs::read("/proc/sys/kernel/random/boot_id").ok()?;
+    parse_boot_session(id.strip_suffix(b"\n")?)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1209,12 +1395,43 @@ fn names_missing_pane(error: &str, pane_id: &str) -> bool {
 /// count, and only `ECONNREFUSED` does. The connect does not block, so a
 /// listener with a full backlog cannot stall a read.
 pub(crate) fn listener_refuses(socket_path: &str) -> bool {
+    connect_now(socket_path).is_err_and(|error| error.raw_os_error() == Some(libc::ECONNREFUSED))
+}
+
+/// The process listening at `socket_path`, as this process's pid namespace
+/// numbers it: 0 for one outside it.
+#[cfg(target_os = "linux")]
+fn server_pid(socket_path: &str) -> Option<i32> {
+    let socket = connect_now(socket_path).ok()?;
+    let mut peer = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `peer` is writable for the `size` bytes the call is told of, and
+    // `socket` stays open past it.
+    let read = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut size,
+        )
+    };
+    (read == 0).then_some(peer.pid)
+}
+
+/// Connect to the Unix socket at `socket_path` without waiting for a listener
+/// whose queue is full.
+fn connect_now(socket_path: &str) -> std::io::Result<std::os::fd::OwnedFd> {
     let bytes = socket_path.as_bytes();
     // SAFETY: `sockaddr_un` holds only integers and a byte array, and all zero
     // bytes is a valid value for each.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if bytes.is_empty() || bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
-        return false;
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
@@ -1223,13 +1440,13 @@ pub(crate) fn listener_refuses(socket_path: &str) -> bool {
     // SAFETY: `socket` takes no pointers.
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
     if fd < 0 {
-        return false;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `socket` just returned `fd`, so it is open and nothing else owns
     // it. `OwnedFd` closes it on every return.
-    let _socket = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let socket = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
     // SAFETY: `fcntl` with these commands takes no pointers, and `fd` stays
-    // open while `_socket` lives.
+    // open while `socket` lives.
     let prepared = unsafe {
         libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0
             && libc::fcntl(
@@ -1239,7 +1456,7 @@ pub(crate) fn listener_refuses(socket_path: &str) -> bool {
             ) == 0
     };
     if !prepared {
-        return false;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `address` is a fully initialized `sockaddr_un` that outlives the
     // call, and the length passed is its size.
@@ -1250,7 +1467,11 @@ pub(crate) fn listener_refuses(socket_path: &str) -> bool {
             std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
         )
     };
-    connected != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECONNREFUSED)
+    if connected == 0 {
+        Ok(socket)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// Whether `socket_path` names a WezTerm GUI's own socket, `gui-sock-<pid>`,
@@ -2226,12 +2447,26 @@ mod tests {
         facts
     }
 
+    #[cfg(target_os = "macos")]
+    use libc::{PT_KILL as TRACE_KILL, PT_TRACE_ME as TRACE_ME};
+    #[cfg(target_os = "linux")]
+    use libc::{PTRACE_KILL as TRACE_KILL, PTRACE_TRACEME as TRACE_ME};
+
+    #[cfg(target_os = "macos")]
+    unsafe fn ptrace(request: libc::c_int, pid: i32) -> i64 {
+        unsafe { libc::ptrace(request, pid, std::ptr::null_mut(), 0) }.into()
+    }
+    #[cfg(target_os = "linux")]
+    unsafe fn ptrace(request: libc::c_uint, pid: i32) -> i64 {
+        let none = std::ptr::null_mut::<libc::c_void>();
+        unsafe { libc::ptrace(request, pid, none, none) }
+    }
+
     /// Start `/bin/sleep` in a session of its own, with `terminal` as its
     /// standard input and, when given, its controlling terminal, and wait
     /// until the kernel shows it there. A `traced` sleeper asks this process
     /// to trace it before it execs, and stops at the exec; the stop is taken
     /// here, so what the kernel reports is read only once it is traced.
-    #[cfg(target_os = "macos")]
     fn sleeper_in_its_own_session(terminal: Option<i32>, traced: bool) -> std::process::Child {
         use super::{ControllingTerminal, ProcessInspector, ProcessRead, SystemProcessInspector};
         use std::os::fd::FromRawFd;
@@ -2248,8 +2483,8 @@ mod tests {
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() < 0
-                    || (controlling && libc::ioctl(0, libc::TIOCSCTTY.into(), 0) < 0)
-                    || (traced && libc::ptrace(libc::PT_TRACE_ME, 0, std::ptr::null_mut(), 0) < 0)
+                    || (controlling && libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0)
+                    || (traced && ptrace(TRACE_ME, 0) < 0)
                 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -2279,18 +2514,22 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    use agrees_with_proc_pidinfo as agrees_with_the_system;
+    #[cfg(target_os = "linux")]
+    use agrees_with_ps as agrees_with_the_system;
+
     #[test]
-    fn the_kernel_record_agrees_with_proc_pidinfo() {
+    fn the_process_reader_agrees_with_the_system() {
         use super::{ControllingTerminal, ProcessInspector, SystemProcessInspector};
         let inspector = SystemProcessInspector;
-        let own = agrees_with_proc_pidinfo(inspector.own_pid());
+        let own = agrees_with_the_system(inspector.own_pid());
         assert_eq!(own.parent_pid, unsafe { libc::getppid() });
         assert_eq!(own.uid, unsafe { libc::geteuid() });
         assert!(inspector.boot_session().is_some());
         assert!(inspector.self_claim_supported());
 
         let mut detached = sleeper_in_its_own_session(None, false);
-        let facts = agrees_with_proc_pidinfo(i32::try_from(detached.id()).expect("pid"));
+        let facts = agrees_with_the_system(i32::try_from(detached.id()).expect("pid"));
         assert_eq!(facts.terminal, ControllingTerminal::Absent);
         assert!(!facts.traced, "{facts:?}");
         detached.kill().expect("stop the detached sleeper");
@@ -2298,20 +2537,17 @@ mod tests {
 
         let mut traced = sleeper_in_its_own_session(None, true);
         let pid = i32::try_from(traced.id()).expect("pid");
-        let facts = agrees_with_proc_pidinfo(pid);
+        let facts = agrees_with_the_system(pid);
         assert!(facts.traced, "{facts:?}");
         // Stopped under this process as its tracer, it is ended by the
         // tracer: a plain kill stays pending until it runs again.
-        assert_eq!(
-            unsafe { libc::ptrace(libc::PT_KILL, pid, std::ptr::null_mut(), 0) },
-            0
-        );
+        assert_eq!(unsafe { ptrace(TRACE_KILL, pid) }, 0);
         traced.wait().expect("reap the traced sleeper");
 
         let (master, slave) = super::pty::open_pty();
         let mut attached = sleeper_in_its_own_session(Some(slave), false);
         let pid = i32::try_from(attached.id()).expect("pid");
-        let facts = agrees_with_proc_pidinfo(pid);
+        let facts = agrees_with_the_system(pid);
         assert!(
             matches!(facts.terminal, ControllingTerminal::Device(_)),
             "{facts:?}"
@@ -2325,7 +2561,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn an_unreaped_child_reads_as_a_zombie_and_a_reaped_one_as_gone() {
         use super::{ProcessInspector, ProcessRead, SystemProcessInspector};
@@ -2350,6 +2585,263 @@ mod tests {
         assert_eq!(inspector.process(pid), ProcessRead::Gone);
         assert_eq!(inspector.process(0), ProcessRead::Unknown);
         assert_eq!(inspector.process(-1), ProcessRead::Unknown);
+    }
+
+    /// `stat` of a process whose command is named `name`, on terminal device
+    /// `terminal`, started 12345 ticks after boot.
+    fn proc_stat(pid: i32, name: &str, state: &str, terminal: &str) -> Vec<u8> {
+        proc_stat_in_session(pid, name, state, terminal, 55)
+    }
+
+    fn proc_stat_in_session(
+        pid: i32,
+        name: &str,
+        state: &str,
+        terminal: &str,
+        session: i32,
+    ) -> Vec<u8> {
+        format!(
+            "{pid} ({name}) {state} 77 66 {session} {terminal} 65 4194304 1 2 3 4 5 6 7 8 20 0 1 0 12345 9 9\n"
+        )
+        .into_bytes()
+    }
+
+    const PROC_STATUS: &[u8] =
+        b"Name:\tagent\nTgid:\t42\nPid:\t42\nTracerPid:\t0\nUid:\t500\t501\t502\t503\n";
+
+    #[test]
+    fn a_proc_record_is_counted_from_the_end_of_the_command_name() {
+        use super::{ControllingTerminal, ProcessRead, ProcessStart, parse_proc_files};
+        for name in ["agent", "a b", "a) R 1 1 1 1 (b", "a\nb"] {
+            let stat = proc_stat(42, name, "S", "34817");
+            let ProcessRead::Found(facts) = parse_proc_files(&stat, PROC_STATUS, 42, 100) else {
+                panic!("{name:?}: a whole record reads");
+            };
+            assert_eq!(facts.parent_pid, 77, "{name:?}");
+            assert_eq!(facts.process_group, 66);
+            assert_eq!(facts.terminal, ControllingTerminal::Device(0x8801));
+            assert_eq!(facts.terminal_foreground_group, 65);
+            assert_eq!(facts.uid, 501, "the effective id");
+            let start = ProcessStart {
+                seconds: 123,
+                microseconds: 450_000,
+            };
+            assert_eq!(facts.start, start);
+            assert!(!facts.traced && !facts.zombie);
+        }
+    }
+
+    #[test]
+    fn a_proc_record_says_its_terminal_tracer_and_exit() {
+        use super::{ControllingTerminal, ProcessRead, parse_proc_files};
+        let status = String::from_utf8(PROC_STATUS.to_vec()).unwrap();
+        let read = |state: &str, terminal: &str, tracer: &str| {
+            let status = status.replace("TracerPid:\t0", &format!("TracerPid:\t{tracer}"));
+            let stat = proc_stat(42, "agent", state, terminal);
+            match parse_proc_files(&stat, status.as_bytes(), 42, 100) {
+                ProcessRead::Found(facts) => facts,
+                other @ (ProcessRead::Gone | ProcessRead::Unknown) => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(read("S", "0", "0").terminal, ControllingTerminal::Absent);
+        // A minor number above 0x7ffff makes the kernel's signed print negative.
+        assert_eq!(
+            read("S", "-2147448832", "0").terminal,
+            ControllingTerminal::Device(0x8000_8800)
+        );
+        assert!(read("t", "0", "9").traced);
+        assert!(read("Z", "0", "0").zombie && read("X", "0", "0").zombie);
+    }
+
+    /// In a nested pid namespace the session, the group and the terminal's
+    /// foreground group of a job started outside all read 0.
+    #[test]
+    fn a_proc_record_with_a_session_from_outside_names_no_terminal() {
+        use super::{ControllingTerminal, ProcessRead, parse_proc_files};
+        for (terminal, expected) in [
+            ("34817", ControllingTerminal::Unknown),
+            ("0", ControllingTerminal::Absent),
+        ] {
+            let stat = proc_stat_in_session(42, "agent", "S", terminal, 0);
+            let ProcessRead::Found(facts) = parse_proc_files(&stat, PROC_STATUS, 42, 100) else {
+                panic!("a whole record reads");
+            };
+            assert_eq!(facts.terminal, expected);
+        }
+    }
+
+    #[test]
+    fn a_proc_record_answers_only_whole_and_for_the_process_asked() {
+        use super::{ProcessRead, parse_proc_files};
+        let whole = proc_stat(42, "agent", "S", "34817");
+        let read = |stat: &[u8], status: &[u8], pid| parse_proc_files(stat, status, pid, 100);
+        assert_eq!(read(&whole, PROC_STATUS, 43), ProcessRead::Unknown);
+        assert_eq!(read(b"", b"", 42), ProcessRead::Unknown);
+        let before_start = whole.windows(5).position(|w| w == b"12345").unwrap();
+        assert_eq!(
+            read(&whole[..before_start], PROC_STATUS, 42),
+            ProcessRead::Unknown
+        );
+        let status = std::str::from_utf8(PROC_STATUS).unwrap();
+        for missing in ["Tgid:", "Uid:", "TracerPid:"] {
+            let cut = status.replace(missing, "Other:");
+            assert_eq!(
+                read(&whole, cut.as_bytes(), 42),
+                ProcessRead::Unknown,
+                "{missing}"
+            );
+        }
+        // The id of a thread of process 41.
+        let thread = status.replace("Tgid:\t42", "Tgid:\t41");
+        assert_eq!(read(&whole, thread.as_bytes(), 42), ProcessRead::Gone);
+    }
+
+    /// Compare what the `/proc` reader says about `pid` with what `ps` says,
+    /// and return the reader's facts.
+    #[cfg(target_os = "linux")]
+    fn agrees_with_ps(pid: i32) -> super::ProcessFacts {
+        use super::{ControllingTerminal, ProcessInspector, ProcessRead, SystemProcessInspector};
+        let ProcessRead::Found(facts) = SystemProcessInspector.process(pid) else {
+            panic!("pid {pid} reads");
+        };
+        let out = std::process::Command::new("/bin/ps")
+            .args([
+                "-o",
+                "ppid=,pgid=,tpgid=,euid=,tty=",
+                "-p",
+                &pid.to_string(),
+            ])
+            .output()
+            .expect("run ps");
+        let shown = String::from_utf8(out.stdout).expect("ps prints text");
+        let shown: Vec<&str> = shown.split_whitespace().collect();
+        let terminal = match facts.terminal {
+            ControllingTerminal::Absent => "?".to_owned(),
+            ControllingTerminal::Device(device) => {
+                let path = format!("/dev/{}", shown[4]);
+                assert_eq!(SystemProcessInspector.terminal_device(&path), Some(device));
+                shown[4].to_owned()
+            }
+            ControllingTerminal::Unknown => panic!("pid {pid}: its terminal is known"),
+        };
+        assert_eq!(
+            shown,
+            [
+                facts.parent_pid.to_string(),
+                facts.process_group.to_string(),
+                facts.terminal_foreground_group.to_string(),
+                facts.uid.to_string(),
+                terminal,
+            ]
+        );
+        assert!(!facts.zombie);
+        facts
+    }
+
+    /// Doctor compares a process's start with a time its agent wrote down.
+    #[test]
+    fn a_process_start_is_told_in_time_since_the_epoch() {
+        use super::{ProcessInspector, ProcessRead, SystemProcessInspector};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let now = || SystemTime::now().duration_since(UNIX_EPOCH).expect("clock");
+        // The kernel's start is a whole tick, at most 10 ms before the fork.
+        let before = now() - Duration::from_millis(20);
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("start a child");
+        let after = now() + Duration::from_millis(20);
+        let read = SystemProcessInspector.process(i32::try_from(child.id()).expect("pid"));
+        child.kill().expect("stop the child");
+        child.wait().expect("reap the child");
+        let ProcessRead::Found(facts) = read else {
+            panic!("the child reads: {read:?}");
+        };
+        let start = SystemProcessInspector
+            .started_since_epoch(facts.start)
+            .expect("the clock reads");
+        assert!(
+            before <= start && start <= after,
+            "{before:?} {start:?} {after:?}"
+        );
+    }
+
+    /// The kernel marks an open file whose name is gone by adding to the name,
+    /// and a file can really be named that way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_file_keeps_the_name_it_last_had() {
+        use super::{ProcessInspector, SystemProcessInspector};
+        let directory = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory")
+            .join(format!("attention-open-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).expect("directory");
+        let removed = directory.join("rollout");
+        let kept = directory.join("notes (deleted)");
+        let held = [&removed, &kept].map(|path| std::fs::File::create(path).expect("file"));
+        std::fs::remove_file(&removed).expect("remove");
+        let own = SystemProcessInspector.own_pid();
+        let mut names: Vec<_> = SystemProcessInspector
+            .open_files(own)
+            .expect("own files list")
+            .into_iter()
+            .map(|file| file.path)
+            .filter(|path| path.starts_with(&directory))
+            .collect();
+        names.sort();
+        assert_eq!(names, [kept, removed]);
+        drop(held);
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+    }
+
+    /// A descriptor's number can pass to another file while the list is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_file_s_name_and_inode_are_those_of_one_file() {
+        use super::{ProcessInspector, SystemProcessInspector};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let directory = std::env::temp_dir()
+            .canonicalize()
+            .expect("temporary directory")
+            .join(format!("attention-open-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).expect("directory");
+        let files = ["one", "two"].map(|name| {
+            let path = directory.join(name);
+            let file = std::fs::File::create(&path).expect("file");
+            let inode = file.metadata().expect("metadata").ino();
+            (path, file, inode)
+        });
+        let shared = files[0].1.try_clone().expect("descriptor");
+        let stop = AtomicBool::new(false);
+        let mismatched = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    for (_, file, _) in &files {
+                        // SAFETY: both descriptors are open files owned here,
+                        // and `dup2` only replaces what `shared` refers to.
+                        unsafe { libc::dup2(file.as_raw_fd(), shared.as_raw_fd()) };
+                    }
+                }
+            });
+            let own = SystemProcessInspector.own_pid();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let mut mismatched = None;
+            while mismatched.is_none() && std::time::Instant::now() < deadline {
+                let open = SystemProcessInspector.open_files(own).expect("own files");
+                mismatched = open.into_iter().find(|file| {
+                    files
+                        .iter()
+                        .any(|(path, _, inode)| *path == file.path && *inode != file.inode)
+                });
+            }
+            stop.store(true, Ordering::Relaxed);
+            mismatched
+        });
+        std::fs::remove_dir_all(&directory).expect("remove the directory");
+        assert_eq!(mismatched, None);
     }
 
     #[test]
