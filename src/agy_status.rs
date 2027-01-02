@@ -2012,4 +2012,96 @@ mod tests {
         );
         assert_eq!(read(), Reading::Canceled);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_active_lead_step_alone_reports_working() {
+        let dir = Scratch::new("lead-step");
+        let summary = dir.join("summary.db");
+        let conv = dir.join("conv.db");
+        init_summary(&summary, false, "lead", "CASCADE_RUN_STATUS_IDLE", 0);
+        run_sql(
+            &conv,
+            "CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER, step_payload BLOB);
+             INSERT INTO steps VALUES(7, 2, NULL);",
+        );
+        let lead = |first| read_status(&summary, Some(&conv), "lead", first);
+        for nfi in ["0", "1"] {
+            set_summary(&summary, false, "lead", "'CASCADE_RUN_STATUS_IDLE'", nfi);
+            assert_eq!(lead(7), Reading::Working, "IDLE+{nfi}");
+        }
+        set_summary(&summary, false, "lead", "'CASCADE_RUN_STATUS_IDLE'", "0");
+        assert_eq!(lead(8), Reading::Idle);
+        assert_eq!(read_status(&summary, None, "lead", 7), Reading::Idle);
+        assert_eq!(
+            super::read_child_status(&summary, Some(&conv), "lead"),
+            Reading::Idle
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_summary_without_a_current_step_still_matters() {
+        let dir = Scratch::new("summary-alone");
+        let summary = dir.join("summary.db");
+        init_summary(&summary, false, "lead", "CASCADE_RUN_STATUS_IDLE", 1);
+        assert_eq!(read_status(&summary, None, "lead", 0), Reading::Working);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_idle_lead_must_not_change_which_child_still_counts() {
+        let dir = Scratch::new("child-summary");
+        let summary = dir.join("summary.db");
+        init_summary(&summary, false, "child", "CASCADE_RUN_STATUS_IDLE", 1);
+        assert_eq!(
+            super::read_child_status(&summary, None, "child"),
+            Reading::Working
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_old_cancellation_does_not_prove_the_lead_was_interrupted() {
+        let dir = Scratch::new("canceled-command");
+        let summary = dir.join("summary.db");
+        let conv = dir.join("conv.db");
+        init_summary(&summary, false, "lead", "CASCADE_RUN_STATUS_IDLE", 1);
+        run_sql(
+            &conv,
+            "CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER);
+             INSERT INTO steps VALUES(7, 6), (8, 3);",
+        );
+        assert_eq!(
+            read_status(&summary, Some(&conv), "lead", 7),
+            Reading::Working
+        );
+        set_summary(&summary, false, "lead", "'CASCADE_RUN_STATUS_IDLE'", "0");
+        assert_eq!(
+            read_status(&summary, Some(&conv), "lead", 7),
+            Reading::Canceled
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn permission_wait_wins_over_running_and_idle() {
+        let dir = Scratch::new("wait-and-run");
+        let summary = dir.join("summary.db");
+        let conv = dir.join("conv.db");
+        init_summary(&summary, false, "lead", "CASCADE_RUN_STATUS_IDLE", 1);
+        run_sql(
+            &conv,
+            &format!(
+                "CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER, step_payload BLOB);
+                 INSERT INTO steps VALUES(7, 2, NULL), (8, 9, X'{WAITING_PAYLOAD}');"
+            ),
+        );
+        let expected = Reading::Waiting { step: 8 };
+        assert_eq!(read_status(&summary, Some(&conv), "lead", 7), expected);
+        assert_eq!(
+            super::read_child_status(&summary, Some(&conv), "lead"),
+            expected
+        );
+    }
 }

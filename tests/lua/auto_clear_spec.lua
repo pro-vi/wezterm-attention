@@ -8408,6 +8408,171 @@ test("request_tab_bar_redraw prefers window:redraw_tab_bar() over ActivateTabRel
   assert(#drain_errors() == 0, "disabled window must stay quiet on later changes")
 end)
 
+test("a paused agy lead hides only its working mark while no subagent is reliably running", function()
+  local pane_id = 8901
+  local wire = seeded_wire(pane_id)
+  local root = seeded_records_root(pane_id)
+  local child_path = root .. "/children.json"
+  local review_path = user_review_path(pane_id)
+
+  local function set_provider(provider)
+    if not path_exists(seeded_pane_root(pane_id) .. "/claim.json") then seed_pane(pane_id) end
+    local binding = seeded_record(pane_id, "binding")
+    binding.provider = provider
+    write_json_path(root .. "/binding.json", binding)
+  end
+
+  local function set_children(mode, provider)
+    os.remove(child_path)
+    if mode == "missing" then return end
+    if mode == "invalid" then
+      write_file(child_path, "{}")
+      return
+    end
+    local set = seeded_record(pane_id, "child_presence_set")
+    set.provider = provider or "agy"
+    set.revision = next_event_id()
+    set.parent_clear = nil
+    set.lifetime_end = nil
+    set.live = {}
+    if mode == "running" or mode == "waiting" then
+      set.live[1] = {
+        agent_id = "agy-child-1",
+        last_event = mode == "waiting" and "permission" or "tool",
+        status = mode,
+        last_mono_ns = "00000000300000000001",
+      }
+    end
+    write_child_set(child_path, set)
+  end
+
+  local fresh = load_test_plugin({ settled_title_fallback = false, request_redraw = false })
+  local win = window_double({
+    window_id = 8900,
+    tabs = { mux_tab(1, { { id = pane_id, attention = wire } }) },
+  })
+  local now_step = 20000
+  local function poll_and_check(name, opts)
+    local provider = opts.provider or "agy"
+    set_provider(provider)
+    os.remove(review_path)
+    if opts.review then write_activity(pane_id, "review") end
+    local extra = { source = provider }
+    if opts.quiet then extra.hold_notes = QUIET_WEZPUP end
+    if opts.unseen then
+      extra.unseen_stop = {
+        source = provider,
+        event_id = "00000000-0000-4000-8000-000000000099",
+        observed_mono_ns = "00000000002000000000",
+        written_at_unix_ns = SAMPLES.activity.written_at_unix_ns,
+      }
+    end
+    write_activity(pane_id, opts.kind or "thinking", nil, opts.label, extra)
+    if opts.children ~= "keep" then set_children(opts.children or "empty", provider) end
+    local orig_open = io.open
+    local function do_poll()
+      now_step = now_step + 1000
+      poll_win(win, { now_ms = now_step }, fresh)
+    end
+    if opts.unreadable_children then
+      with_override(io, "open", function(path, mode)
+        if path == child_path then return nil, "Permission denied" end
+        return orig_open(path, mode)
+      end, do_poll)
+    else
+      do_poll()
+    end
+    local view = pane_view(pane_id, fresh)
+    local visible = visible_for({ pane_id }, fresh)
+    assert(view.type == opts.expected,
+      string.format("%s: expected view.type=%s, got %s", name, tostring(opts.expected), tostring(view.type)))
+    assert(visible.type == opts.expected,
+      string.format("%s: expected visible.type=%s, got %s", name, tostring(opts.expected), tostring(visible.type)))
+    local want_raw = opts.unseen and "stop" or (opts.kind or "thinking")
+    assert(view.activity_type == want_raw,
+      string.format("%s: expected activity_type=%s, got %s", name, want_raw, tostring(view.activity_type)))
+    if opts.expected == nil then
+      assert(view.frame == nil and view.label == nil and visible.indicator == "" and visible.color == nil,
+        string.format("%s: hidden pause leaked mark/frame/label: frame=%s label=%s ind=%q color=%s",
+          name, tostring(view.frame), tostring(view.label), tostring(visible.indicator), tostring(visible.color)))
+    end
+    if opts.expect_uncertain ~= nil then
+      assert(view.subagents_uncertain == opts.expect_uncertain,
+        string.format("%s: expected subagents_uncertain=%s, got %s",
+          name, tostring(opts.expect_uncertain), tostring(view.subagents_uncertain)))
+    end
+    if opts.expect_presence then
+      assert(view.pane_presence == opts.expect_presence,
+        string.format("%s: expected pane_presence=%s, got %s",
+          name, opts.expect_presence, tostring(view.pane_presence)))
+    end
+    if opts.expect_thinking_quiet ~= nil then
+      assert(view.thinking_quiet == opts.expect_thinking_quiet,
+        string.format("%s: expected thinking_quiet=%s, got %s",
+          name, tostring(opts.expect_thinking_quiet), tostring(view.thinking_quiet)))
+    end
+    if opts.expect_subagents ~= nil then
+      assert(view.subagents == opts.expect_subagents,
+        string.format("%s: expected subagents=%d, got %s", name, opts.expect_subagents, tostring(view.subagents)))
+    end
+    drain_errors()
+  end
+
+  poll_and_check("ordinary work", { label = nil, children = "empty", expected = "thinking" })
+  poll_and_check("paused with empty child set", {
+    label = "paused", children = "empty", expected = nil, expect_uncertain = false, expect_subagents = 0,
+  })
+  poll_and_check("paused with unreadable cached zero", {
+    label = "paused", children = "keep", unreadable_children = true, expected = "thinking",
+    expect_presence = "unavailable",
+  })
+  poll_and_check("paused with missing child file", {
+    label = "paused", children = "missing", expected = nil, expect_uncertain = false, expect_subagents = 0,
+  })
+  poll_and_check("paused with one running subagent", {
+    label = "paused", children = "running", expected = "thinking", expect_subagents = 1,
+  })
+  poll_and_check("paused with waiting subagent", {
+    label = "paused", children = "waiting", expected = "notify", expect_subagents = 1,
+  })
+  poll_and_check("paused after last subagent ends", {
+    label = "paused", children = "empty", expected = nil, expect_subagents = 0,
+  })
+  poll_and_check("paused with corrupt child file", {
+    label = "paused", children = "invalid", expected = "thinking", expect_uncertain = true,
+  })
+  -- Fresh plugin instance so there is no cached child set.
+  fresh = load_test_plugin({ settled_title_fallback = false, request_redraw = false })
+  poll_and_check("paused with unreadable uncached child file", {
+    label = "paused", children = "empty", unreadable_children = true, expected = "thinking",
+    expect_uncertain = true, expect_presence = "unavailable",
+  })
+  poll_and_check("paused with user review", {
+    label = "paused", children = "empty", review = true, expected = "review",
+  })
+  poll_and_check("paused quiet turn with no children", {
+    label = "paused", children = "empty", quiet = true, expected = nil, expect_thinking_quiet = false,
+  })
+  poll_and_check("paused quiet turn with running child", {
+    label = "paused", children = "running", quiet = true, expected = "thinking", expect_thinking_quiet = true,
+  })
+  poll_and_check("paused quiet turn with unseen completion", {
+    label = "paused", children = "empty", quiet = true, unseen = true, expected = "stop",
+  })
+  poll_and_check("paused label on another provider stays working", {
+    label = "paused", children = "empty", provider = "claude", expected = "thinking",
+  })
+  poll_and_check("new invocation clears pause", {
+    label = nil, children = "empty", expected = "thinking",
+  })
+  poll_and_check("pending question wins", {
+    kind = "notify", label = nil, children = "empty", expected = "notify",
+  })
+  poll_and_check("real turn end shows stop", {
+    kind = "stop", label = nil, children = "empty", expected = "stop",
+  })
+end)
+
 os.execute("rm -rf " .. shell_quote(test_dir))
 
 io.write(string.format("%d passed, %d failed\n", passed, failed))

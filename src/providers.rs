@@ -26,6 +26,21 @@ type DiagResult<T> = std::result::Result<T, Diagnostic>;
 
 const ZERO_NS: &str = "00000000000000000000";
 
+/// Activity label marking an `agy` lead `thinking` record as paused while only
+/// background work continues (`Stop` with `fullyIdle: false` and
+/// `terminationReason: "NO_TOOL_CALL"`).
+pub const AGY_PAUSED_LABEL: &str = "paused";
+
+/// Metadata of a nonterminal lead Agy `Stop` (`fullyIdle: false`), which
+/// writes no turn-end observation but still checks ownership of the current
+/// open invocation before recording a pause or touching activity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgyNonterminalStop {
+    pub execution_id: Option<String>,
+    pub execution_num: Option<u64>,
+    pub pause: bool,
+}
+
 fn bad(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(DiagnosticCode::RecordInvalid, message)
 }
@@ -181,6 +196,8 @@ pub struct ProviderEvent {
     /// wakeup, Agy lead `PostToolUse` for `manage_subagents` `kill`/`kill_all`,
     /// or Agy `Stop(fullyIdle: false)`).
     pub continues_turn: bool,
+    /// Present on a lead Agy `Stop` with `fullyIdle: false`.
+    pub agy_nonterminal_stop: Option<AgyNonterminalStop>,
     /// Whether this event may reuse-or-claim a self-owned pane claim and create
     /// or replace the binding lazily without a preceding `SessionStart` (Agy
     /// lead `PreInvocation` carrying a valid `transcriptPath`, since as of
@@ -957,11 +974,22 @@ fn parse_agy(event_name: &str, payload: Payload<'_>) -> DiagResult<ProviderEvent
                     Action::ChildStopped
                 }));
             }
+            let execution_num = payload.opt_u64("executionNum", "Stop executionNum is invalid")?;
             // As of agy 1.5.16, `fullyIdle: false` fires when the lead pauses
-            // while background subagents or tasks are still running; keep the
-            // turn open as thinking with no turn-end observation.
+            // while background subagents or commands are still running; keep
+            // the turn open with no turn-end observation and record a pause
+            // only for a normal `NO_TOOL_CALL`.
             if fully_idle == Some(false) {
+                let pause = payload.str_field("terminationReason") == Some("NO_TOOL_CALL");
                 event.continues_turn = true;
+                event.agy_nonterminal_stop = Some(AgyNonterminalStop {
+                    execution_id: execution_id?,
+                    execution_num,
+                    pause,
+                });
+                if pause {
+                    event.label = Some(AGY_PAUSED_LABEL.to_owned());
+                }
                 return Ok(event.with_activity("thinking"));
             }
             let continuation_active = payload
@@ -970,7 +998,6 @@ fn parse_agy(event_name: &str, payload: Payload<'_>) -> DiagResult<ProviderEvent
                     "Stop continuationActive flag is invalid",
                 )?
                 .unwrap_or(false);
-            let execution_num = payload.opt_u64("executionNum", "Stop executionNum is invalid")?;
             let body = match payload.str_field("terminationReason") {
                 // As of agy 1.6.0 TERMINAL_CUSTOM_HOOK names who ended the turn,
                 // not whether it worked: a hook that blocks the turn and a

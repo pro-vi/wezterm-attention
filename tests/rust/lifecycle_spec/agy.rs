@@ -3151,3 +3151,796 @@ fn agy_anonymous_stop_reads_transcript_reply_and_keeps_guards() {
     fs::remove_file(fx.binding_dir.join("lifecycle.json")).unwrap();
     stop_probe.reject(&fx, &stop_turn1);
 }
+
+#[test]
+fn agy_background_pause_stays_nonterminal_and_clears_on_lead_wakeup() {
+    let observe = |fx: &AgyFixture, cursor: Option<&str>| -> Value {
+        let (address, _) = pane_address(&fx.setup.env).unwrap();
+        let launch_id = &fx.setup.env["WEZTERM_ATTENTION_LAUNCH_ID"];
+        let scope = json!({
+            "address": address,
+            "launch_id": launch_id,
+            "binding_id": binding_id("agy", LEAD, launch_id),
+        });
+        let mut args = vec!["observe", "--scope", "-"];
+        if let Some(c) = cursor {
+            args.extend(["--since", c]);
+        }
+        args.extend(["--for", "turn_end"]);
+        let out = run_hook(&fx.setup, &args, &scope);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let start_cursor = |fx: &AgyFixture| -> String {
+        observe(fx, None)["result"]["cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let observe_turn_ends = |fx: &AgyFixture, cursor: &str| -> Vec<Value> {
+        observe(fx, Some(cursor))["result"]["events"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+
+    // 1. Equal (0 -> 0) and higher (0 -> 1) executionNum: Stop(fullyIdle: false)
+    //    records a lead pause with zero turn ends, zero deliveries, and no
+    //    observe --for turn_end event; continuation PreInvocation clears pause;
+    //    terminal Stop(fullyIdle: true) delivers exactly one turn end with the
+    //    final reply and leaves activity at stop.
+    for final_num in [0u64, 1u64] {
+        let fx = AgyFixture::claimed();
+        fx.write_steps(&[("USER_INPUT", "run build")]);
+        fx.strict(&fx.lead("SessionStart", "run build", json!({})));
+        let cursor = start_cursor(&fx);
+        let stop_probe = fx.probe(&format!("pause-end-{final_num}"), "--include-reply", true);
+
+        fx.strict(&fx.pre("run build", 0, 1, json!({"executionId": "exec-a"})));
+        assert_eq!(fx.activity().unwrap()["type"], "thinking");
+        assert!(fx.activity().unwrap().get("label").is_none());
+
+        let pause_stop = fx.lead(
+            "Stop",
+            "run build",
+            json!({
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false,
+                "continuationActive": false,
+                "executionId": "exec-a",
+                "executionNum": 0,
+                "finalModelOutput": "early answer"
+            }),
+        );
+        let pause_delivery = stop_probe.deliver(&fx, &pause_stop);
+        assert!(
+            pause_delivery.get("observation_kind").is_none()
+                && pause_delivery.get("turn_end").is_none(),
+            "nonterminal pause must not emit a turn-end delivery: {pause_delivery}"
+        );
+        assert_eq!(pause_delivery["reply"], unsupported());
+        assert_json_subset(
+            &fx.activity().unwrap(),
+            &json!({"type": "thinking", "source": "agy", "label": "paused"}),
+        );
+        assert_eq!(
+            observations_of_kind(&fx.binding_dir, "prompt_submitted").len(),
+            1
+        );
+        assert!(observations_of_kind(&fx.binding_dir, "response_finished").is_empty());
+        assert!(observe_turn_ends(&fx, &cursor).is_empty());
+
+        // Background command finishes and wakes the lead via PreInvocation(1).
+        fx.strict(&fx.pre("run build", 1, 3, json!({"executionId": "exec-a"})));
+        let resumed = fx.activity().unwrap();
+        assert_eq!(resumed["type"], "thinking");
+        assert!(
+            resumed.get("label").is_none(),
+            "wakeup clears pause: {resumed}"
+        );
+        assert_eq!(
+            observations_of_kind(&fx.binding_dir, "prompt_submitted").len(),
+            1
+        );
+
+        let final_stop = fx.stop(
+            "run build",
+            final_num,
+            json!({"executionId": "exec-a", "finalModelOutput": "final answer"}),
+        );
+        let delivery = stop_probe.deliver(&fx, &final_stop);
+        assert_eq!(delivery["observation_kind"], "response_finished");
+        assert_eq!(delivery["reply"], available("final answer"));
+        let ends = observations_of_kind(&fx.binding_dir, "response_finished");
+        assert_eq!(ends.len(), 1, "final_num={final_num}: {ends:?}");
+        assert_eq!(delivery["observation_id"], ends[0]["observation_id"]);
+        assert_eq!(observe_turn_ends(&fx, &cursor).len(), 1);
+        fx.assert_type("stop");
+    }
+
+    // 2. Missing executionNum and anonymous turn (no executionId): pause works,
+    //    ordinary PostToolUse keeps pause, lead PreToolUse clears pause, and a
+    //    confirmed SYSTEM_MESSAGE wakeup clears pause without adding a prompt.
+    let fx = AgyFixture::claimed();
+    fx.write_steps(&[("USER_INPUT", "anon build")]);
+    fx.strict(&fx.lead("SessionStart", "anon build", json!({})));
+    let cursor = start_cursor(&fx);
+    fx.strict(&fx.pre("anon build", 0, 1, json!({})));
+    let anon_pause = fx.lead(
+        "Stop",
+        "anon build",
+        json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": false}),
+    );
+    fx.strict(&anon_pause);
+    assert_eq!(fx.activity().unwrap()["label"], "paused");
+    fx.strict(&fx.lead(
+        "PostToolUse",
+        "anon build",
+        post_tool("run_command", "bg-1"),
+    ));
+    assert_eq!(
+        fx.activity().unwrap()["label"],
+        "paused",
+        "generic PostToolUse must keep pause"
+    );
+    fx.strict(&fx.lead("PreToolUse", "anon build", tool_call("run_command", "fg-2")));
+    assert!(
+        fx.activity().unwrap().get("label").is_none(),
+        "lead PreToolUse must clear pause"
+    );
+    fx.strict(&anon_pause);
+    assert_eq!(fx.activity().unwrap()["label"], "paused");
+    fx.write_steps(&[
+        ("USER_INPUT", "anon build"),
+        ("PLANNER_RESPONSE", "started"),
+        ("SYSTEM_MESSAGE", "command finished"),
+    ]);
+    fx.strict(&fx.pre("anon build", 0, 3, json!({})));
+    assert!(fx.activity().unwrap().get("label").is_none());
+    assert_eq!(
+        observations_of_kind(&fx.binding_dir, "prompt_submitted").len(),
+        1
+    );
+    fx.write_steps(&[
+        ("USER_INPUT", "anon build"),
+        ("PLANNER_RESPONSE", "all done"),
+    ]);
+    let probe = fx.probe("anon-final", "--include-reply", true);
+    let delivery = probe.deliver(&fx, &fx.stop("anon build", 0, json!({})));
+    assert_eq!(delivery["reply"], available("all done"));
+    assert_eq!(observe_turn_ends(&fx, &cursor).len(), 1);
+    fx.assert_type("stop");
+
+    // 3. Non-NO_TOOL_CALL reasons on fullyIdle: false (ERROR, USER_CANCELED)
+    //    must neither end the turn nor record a pause; a later terminal ERROR
+    //    Stop records one attempt_outcome and notify(ERROR).
+    let fx = AgyFixture::claimed();
+    fx.write_steps(&[("USER_INPUT", "may fail")]);
+    fx.strict(&fx.lead("SessionStart", "may fail", json!({})));
+    let cursor = start_cursor(&fx);
+    fx.strict(&fx.pre("may fail", 0, 1, json!({"executionId": "exec-err"})));
+    for reason in ["ERROR", "USER_CANCELED"] {
+        let non_pause = fx.lead(
+            "Stop",
+            "may fail",
+            json!({
+                "terminationReason": reason,
+                "fullyIdle": false,
+                "executionId": "exec-err",
+                "executionNum": 0
+            }),
+        );
+        fx.strict(&non_pause);
+        let act = fx.activity().unwrap();
+        assert_eq!(act["type"], "thinking", "{reason}: {act}");
+        assert!(act.get("label").is_none(), "{reason} must not pause: {act}");
+        assert!(observe_turn_ends(&fx, &cursor).is_empty(), "{reason}");
+    }
+    fx.strict(&fx.lead(
+        "Stop",
+        "may fail",
+        json!({
+            "terminationReason": "ERROR",
+            "fullyIdle": true,
+            "executionId": "exec-err",
+            "executionNum": 0
+        }),
+    ));
+    assert_json_subset(
+        &fx.activity().unwrap(),
+        &json!({"type": "notify", "label": "ERROR"}),
+    );
+    assert_eq!(
+        observations_of_kind(&fx.binding_dir, "attempt_outcome").len(),
+        1
+    );
+    assert_eq!(observe_turn_ends(&fx, &cursor).len(), 1);
+
+    // 4. Children across pause (existing child kept, child arriving after pause,
+    //    last child removed) verified through the real WezTerm Lua plugin reader,
+    //    alongside quiet turns, user review, and unseen completions.
+    let fx = AgyFixture::claimed();
+    fx.write_steps(&[("USER_INPUT", "human turn")]);
+    fx.strict(&fx.lead("SessionStart", "human turn", json!({})));
+    fx.strict(&fx.pre("human turn", 0, 1, json!({"executionId": "exec-h"})));
+    fx.strict(&fx.stop("human turn", 0, json!({"executionId": "exec-h"})));
+    let unseen_id = fx.activity().unwrap()["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let checker = fx.quiet_checker("pause-quiet", "");
+    let check_arg = format!("wezpup={}", checker.display());
+    let quiet_flags = ["--quiet-check", &check_arg, "--strict"];
+    fx.write_steps(&[("USER_INPUT", "quiet work")]);
+    fx.hook(
+        &fx.pre("quiet work", 0, 1, json!({"executionId": "exec-q"})),
+        &quiet_flags,
+    );
+    let c1_dir = fx.link_child(LEAD, "child-1", "worker");
+    let c2_dir = fx.link_child(LEAD, "child-2", "worker");
+    fx.strict(&json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "child-1",
+        "artifactDirectoryPath": c1_dir,
+        "lastUserInput": "",
+        "cwd": "/tmp/project"
+    }));
+    let quiet_pause = fx.lead(
+        "Stop",
+        "quiet work",
+        json!({
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false,
+            "executionId": "exec-q",
+            "executionNum": 0
+        }),
+    );
+    fx.hook(&quiet_pause, &quiet_flags);
+    assert_json_subset(
+        &fx.activity().unwrap(),
+        &json!({
+            "type": "thinking",
+            "label": "paused",
+            "hold_notes": {"wezpup": {"quiet": true}},
+            "unseen_stop": {"event_id": unseen_id}
+        }),
+    );
+    assert_eq!(fx.live_ids(), ["child-1"]);
+
+    // While the earlier human completion is still unread, the Lua reader keeps showing stop.
+    let lua = |q: &str| super::mark_clear::plugin_reader_answer(&fx.setup, q);
+    assert!(
+        lua("quiet_render").starts_with("raw=stop shown=stop "),
+        "{}",
+        lua("quiet_render")
+    );
+
+    // Acknowledge the unseen stop: with child-1 still alive, tab shows quiet working.
+    fx.ack(&unseen_id);
+    assert!(
+        lua("quiet_render").starts_with("raw=thinking shown=thinking thinking_quiet=true "),
+        "{}",
+        lua("quiet_render")
+    );
+
+    // A second child arrives after pause; both stay counted beside the paused lead.
+    fx.strict(&json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "child-2",
+        "artifactDirectoryPath": c2_dir,
+        "lastUserInput": "",
+        "cwd": "/tmp/project"
+    }));
+    assert_eq!(fx.live_ids(), ["child-1", "child-2"]);
+    assert_eq!(fx.activity().unwrap()["label"], "paused");
+
+    // Both children finish; count reaches 0 and Lua hides only the working mark.
+    for (cid, cdir) in [("child-1", &c1_dir), ("child-2", &c2_dir)] {
+        fx.strict(&json!({
+            "hookEventName": "Stop",
+            "conversationId": cid,
+            "artifactDirectoryPath": cdir,
+            "lastUserInput": "",
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": true,
+            "cwd": "/tmp/project"
+        }));
+    }
+    assert!(fx.live_children().is_empty());
+    assert!(
+        lua("quiet_render").starts_with("raw=thinking shown=nil thinking_quiet=false "),
+        "{}",
+        lua("quiet_render")
+    );
+
+    // User review flag still shows on a paused tab with zero children.
+    let (addr, _) = pane_address(&fx.setup.env).unwrap();
+    let root = state_root(&fx.setup.env).unwrap();
+    wezterm_attention::lifecycle::set_user_review(
+        &root,
+        &addr,
+        &fx.setup.env["WEZTERM_ATTENTION_LAUNCH_ID"],
+    )
+    .unwrap();
+    assert!(
+        lua("quiet_render").starts_with("raw=thinking shown=review "),
+        "{}",
+        lua("quiet_render")
+    );
+    wezterm_attention::lifecycle::clear_user_review(&root, &addr).unwrap();
+    assert!(
+        lua("quiet_render").starts_with("raw=thinking shown=nil "),
+        "{}",
+        lua("quiet_render")
+    );
+
+    // Lead wakes up via PreInvocation(1): working mark returns and quiet note stays.
+    fx.hook(
+        &fx.pre("quiet work", 1, 3, json!({"executionId": "exec-q"})),
+        &quiet_flags,
+    );
+    assert!(fx.activity().unwrap().get("label").is_none());
+    assert!(
+        lua("quiet_render").starts_with("raw=thinking shown=thinking thinking_quiet=true "),
+        "{}",
+        lua("quiet_render")
+    );
+}
+
+#[test]
+fn agy_delayed_or_uncertain_false_stop_never_displaces_ended_turn_or_question() {
+    // 1. Delayed Stop(fullyIdle: false) after terminal Stop (identified and anonymous,
+    //    with equal, higher, and missing executionNum) must not overwrite stop.
+    let fx = AgyFixture::claimed();
+    fx.write_steps(&[("USER_INPUT", "turn one")]);
+    fx.strict(&fx.lead("SessionStart", "turn one", json!({})));
+    fx.strict(&fx.pre("turn one", 0, 1, json!({"executionId": "exec-1"})));
+    fx.strict(&fx.stop("turn one", 0, json!({"executionId": "exec-1"})));
+    fx.assert_type("stop");
+    let stop_event_id = fx.activity().unwrap()["event_id"].clone();
+
+    for extra in [
+        json!({"executionId": "exec-1", "executionNum": 0}),
+        json!({"executionId": "exec-1", "executionNum": 1}),
+        json!({"executionId": "exec-1"}),
+        json!({}),
+    ] {
+        let mut fields = extra;
+        fields["terminationReason"] = json!("NO_TOOL_CALL");
+        fields["fullyIdle"] = json!(false);
+        let delayed = fx.lead("Stop", "turn one", fields);
+        let out = fx.raw_hook(&delayed, &["--strict"]);
+        assert!(
+            !out.status.success(),
+            "delayed pause after stop must be ignored"
+        );
+        let act = fx.activity().unwrap();
+        assert_eq!(act["type"], "stop");
+        assert_eq!(act["event_id"], stop_event_id);
+    }
+
+    // 2. Delayed Stop(fullyIdle: false) from exec-1 after a newer prompt (exec-2)
+    //    and its pending ask_question must not displace notify or record a pause.
+    fx.write_steps(&[("USER_INPUT", "turn two")]);
+    fx.strict(&fx.pre("turn two", 0, 1, json!({"executionId": "exec-2"})));
+    fx.strict(&fx.lead(
+        "PreToolUse",
+        "turn two",
+        json!({"executionId": "exec-2", "toolCall": {"name": "ask_question", "id": "ask-2"}}),
+    ));
+    let notify_id = fx.activity().unwrap()["event_id"].clone();
+    fx.assert_type("notify");
+    for extra in [
+        json!({"executionId": "exec-1", "executionNum": 0}),
+        json!({"executionId": "exec-1", "executionNum": 1}),
+        json!({}),
+    ] {
+        let mut fields = extra;
+        fields["terminationReason"] = json!("NO_TOOL_CALL");
+        fields["fullyIdle"] = json!(false);
+        let delayed = fx.lead("Stop", "turn two", fields);
+        assert!(!fx.raw_hook(&delayed, &["--strict"]).status.success());
+        let act = fx.activity().unwrap();
+        assert_eq!(act["type"], "notify");
+        assert_eq!(act["event_id"], notify_id);
+    }
+    // Answering ask-2 returns to plain thinking (stale pause did not stick).
+    fx.strict(&fx.lead(
+        "PostToolUse",
+        "turn two",
+        post_tool("ask_question", "ask-2"),
+    ));
+    let after_answer = fx.activity().unwrap();
+    assert_eq!(after_answer["type"], "thinking");
+    assert!(after_answer.get("label").is_none(), "{after_answer}");
+
+    // 3. Stop-hook continuation after Stop(execNum: 0): equal (0) and missing
+    //    executionNum are rejected, while higher (1) pauses the continuation.
+    fx.strict(&fx.stop("turn two", 0, json!({"executionId": "exec-2"})));
+    fx.strict(&fx.pre("turn two", 1, 2, json!({"executionId": "exec-2"})));
+    for extra in [
+        json!({"executionId": "exec-2", "executionNum": 0}),
+        json!({"executionId": "exec-2"}),
+    ] {
+        let mut fields = extra;
+        fields["terminationReason"] = json!("NO_TOOL_CALL");
+        fields["fullyIdle"] = json!(false);
+        assert!(
+            !fx.raw_hook(&fx.lead("Stop", "turn two", fields), &["--strict"])
+                .status
+                .success()
+        );
+        assert!(fx.activity().unwrap().get("label").is_none());
+    }
+    fx.strict(&fx.lead(
+        "Stop",
+        "turn two",
+        json!({
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false,
+            "executionId": "exec-2",
+            "executionNum": 1
+        }),
+    ));
+    assert_eq!(fx.activity().unwrap()["label"], "paused");
+
+    // 4. Current-turn pending question (lead ask_question):
+    //    (a) Pause -> lead PreToolUse(ask_question) clears pause -> PostToolUse restores plain thinking.
+    fx.strict(&fx.lead(
+        "PreToolUse",
+        "turn two",
+        json!({"executionId": "exec-2", "toolCall": {"name": "ask_question", "id": "ask-clear"}}),
+    ));
+    fx.assert_type("notify");
+    fx.strict(&fx.lead(
+        "PostToolUse",
+        "turn two",
+        post_tool("ask_question", "ask-clear"),
+    ));
+    assert_eq!(fx.activity().unwrap()["type"], "thinking");
+    assert!(fx.activity().unwrap().get("label").is_none());
+
+    //    (b) Lead ask_question stands -> current-turn Stop(fullyIdle: false) keeps
+    //        notify untouched (same event_id!) and remembers pause across PostToolUse.
+    fx.strict(&fx.lead(
+        "PreToolUse",
+        "turn two",
+        json!({"executionId": "exec-2", "toolCall": {"name": "ask_question", "id": "ask-keep"}}),
+    ));
+    let keep_notify_id = fx.activity().unwrap()["event_id"].clone();
+    fx.strict(&fx.lead(
+        "Stop",
+        "turn two",
+        json!({
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false,
+            "executionId": "exec-2",
+            "executionNum": 1
+        }),
+    ));
+    let still_notify = fx.activity().unwrap();
+    assert_eq!(still_notify["type"], "notify");
+    assert_eq!(still_notify["event_id"], keep_notify_id);
+    fx.strict(&fx.lead(
+        "PostToolUse",
+        "turn two",
+        post_tool("ask_question", "ask-keep"),
+    ));
+    assert_json_subset(
+        &fx.activity().unwrap(),
+        &json!({"type": "thinking", "label": "paused"}),
+    );
+
+    //    (c) Child ask_question stands -> Stop(fullyIdle: false) never displaces notify.
+    let child_dir = fx.link_child(LEAD, "q-child", "worker");
+    fx.strict(&json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "q-child",
+        "artifactDirectoryPath": child_dir,
+        "lastUserInput": "",
+        "toolCall": {"name": "ask_question", "id": "child-q-1"},
+        "cwd": "/tmp/project"
+    }));
+    let child_notify_id = fx.activity().unwrap()["event_id"].clone();
+    fx.strict(&fx.lead(
+        "Stop",
+        "turn two",
+        json!({
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false,
+            "executionId": "exec-2",
+            "executionNum": 1
+        }),
+    ));
+    let after_child_pause = fx.activity().unwrap();
+    assert_eq!(after_child_pause["type"], "notify");
+    assert_eq!(after_child_pause["event_id"], child_notify_id);
+
+    // 5. Delayed Stop(fullyIdle: false) after terminal ERROR notify or USER_CANCELED clear
+    //    must leave the ended state untouched; anonymous delayed Stop after anonymous Stop
+    //    and lost lifecycle.json / execution_history_lost fail closed.
+    let fx = AgyFixture::claimed();
+    fx.write_steps(&[("USER_INPUT", "err turn")]);
+    fx.strict(&fx.lead("SessionStart", "err turn", json!({})));
+    fx.strict(&fx.pre("err turn", 0, 1, json!({"executionId": "exec-e"})));
+    fx.strict(&fx.lead(
+        "Stop",
+        "err turn",
+        json!({"terminationReason": "ERROR", "fullyIdle": true, "executionId": "exec-e", "executionNum": 0}),
+    ));
+    let err_notify_id = fx.activity().unwrap()["event_id"].clone();
+    assert!(
+        !fx.raw_hook(
+            &fx.lead(
+                "Stop",
+                "err turn",
+                json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": false, "executionId": "exec-e", "executionNum": 0}),
+            ),
+            &["--strict"],
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fx.activity().unwrap()["type"], "notify");
+    assert_eq!(fx.activity().unwrap()["event_id"], err_notify_id);
+
+    fx.write_steps(&[("USER_INPUT", "cancel turn")]);
+    fx.strict(&fx.pre("cancel turn", 0, 1, json!({})));
+    fx.strict(&fx.lead(
+        "Stop",
+        "cancel turn",
+        json!({"terminationReason": "USER_CANCELED", "fullyIdle": true}),
+    ));
+    assert!(fx.activity().is_none());
+    assert!(
+        !fx.raw_hook(
+            &fx.lead(
+                "Stop",
+                "cancel turn",
+                json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": false})
+            ),
+            &["--strict"],
+        )
+        .status
+        .success()
+    );
+    assert!(fx.activity().is_none());
+
+    // Anonymous turn: delayed pause after anonymous Stop is rejected; lost lifecycle fails closed.
+    fx.write_steps(&[("USER_INPUT", "anon turn")]);
+    fx.strict(&fx.pre("anon turn", 0, 1, json!({})));
+    fx.strict(&fx.stop("anon turn", 0, json!({})));
+    assert!(
+        !fx.raw_hook(
+            &fx.lead(
+                "Stop",
+                "anon turn",
+                json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": false})
+            ),
+            &["--strict"],
+        )
+        .status
+        .success()
+    );
+    fx.assert_type("stop");
+
+    fx.write_steps(&[("USER_INPUT", "lost history")]);
+    fx.strict(&fx.pre("lost history", 0, 1, json!({})));
+    fs::remove_file(fx.binding_dir.join("lifecycle.json")).unwrap();
+    assert!(
+        !fx.raw_hook(
+            &fx.lead(
+                "Stop",
+                "lost history",
+                json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": false})
+            ),
+            &["--strict"],
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fx.activity().unwrap()["type"], "thinking");
+    assert!(fx.activity().unwrap().get("label").is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_pause_survives_permission_wait_in_both_orders_and_keeps_esc_follower() {
+    // 1. Order A (pause -> lead permission prompt -> approve -> Esc):
+    //    Pause survives the permission notify->resume cycle, and the follower
+    //    stays alive to catch Esc afterwards.
+    let f = AgyFollowerFixture::with_step(2, ANSWERED_PAYLOAD);
+    let pause_payload = f.fx.lead(
+        "Stop",
+        "hi",
+        json!({
+            "artifactDirectoryPath": f.fx.artifact.to_string_lossy(),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false,
+            "executionNum": 0
+        }),
+    );
+    let run = f.follow_ticking(move |stage, _polls, obs| match *stage {
+        0 => {
+            assert_eq!(obs.apply_hook(&pause_payload, 400), "applied");
+            assert_eq!(obs.activity().unwrap()["label"], "paused");
+            set_step(obs.conv, 1, 9, Some(WAITING_PAYLOAD));
+            *stage = 1;
+        }
+        1 if obs.is_type("notify") => {
+            // Approve the permission prompt; command keeps running.
+            set_step(obs.conv, 1, 2, Some(ANSWERED_PAYLOAD));
+            *stage = 2;
+        }
+        2 if obs.is_type("thinking") => {
+            assert_eq!(
+                obs.activity().unwrap()["label"],
+                "paused",
+                "resuming lead permission must preserve pause"
+            );
+            // User presses Esc: step becomes canceled and summary goes idle.
+            set_step(obs.conv, 1, 6, Some(ANSWERED_PAYLOAD));
+            set_summary(obs.summaries, None, true);
+            *stage = 3;
+        }
+        _ => {}
+    });
+    assert_eq!(run.stage, 3);
+    f.assert_ended_idle("pause -> permission -> Esc", &run);
+    assert_eq!(
+        observations_of_kind(&f.fx.binding_dir, "user_interrupt").len(),
+        1
+    );
+
+    // 2. Order B (lead permission prompt -> pause arrives while waiting -> approve -> wakeup):
+    //    Pause must not displace notify, must restore paused thinking after approval,
+    //    and continuation PreInvocation must clear the pause.
+    let f = AgyFollowerFixture::with_step(9, WAITING_PAYLOAD);
+    let pause_payload = f.fx.lead(
+        "Stop",
+        "hi",
+        json!({
+            "artifactDirectoryPath": f.fx.artifact.to_string_lossy(),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false,
+            "executionNum": 0
+        }),
+    );
+    let wake_payload = f.fx.pre(
+        "hi",
+        1,
+        2,
+        json!({"artifactDirectoryPath": f.fx.artifact.to_string_lossy()}),
+    );
+    let run = f.follow_ticking(move |stage, _polls, obs| match *stage {
+        0 if obs.is_type("notify") => {
+            let notify_id = obs.event_id().unwrap();
+            assert_eq!(obs.apply_hook(&pause_payload, 1000), "applied");
+            assert_eq!(obs.activity_type().as_deref(), Some("notify"));
+            assert_eq!(
+                obs.event_id().as_deref(),
+                Some(notify_id.as_str()),
+                "pause during permission wait must keep notify event_id intact"
+            );
+            set_step(obs.conv, 1, 2, Some(ANSWERED_PAYLOAD));
+            *stage = 1;
+        }
+        1 if obs.is_type("thinking") => {
+            assert_eq!(
+                obs.activity().unwrap()["label"],
+                "paused",
+                "pause arriving during permission wait must apply on resume"
+            );
+            assert_eq!(obs.apply_hook(&wake_payload, 1200), "applied");
+            assert!(
+                obs.activity().unwrap().get("label").is_none(),
+                "continuation PreInvocation must clear pause"
+            );
+            obs.agent_gone();
+            *stage = 2;
+        }
+        _ => {}
+    });
+    assert_eq!(run.stage, 2);
+    assert!(matches!(run.followed, Followed::HostGone));
+
+    // 3. Child permission wait in both orders:
+    //    (a) Pause with running child -> child permission -> approve -> paused thinking kept
+    //        -> child stops -> paused thinking with 0 children.
+    let f = AgyFollowerFixture::with_step(2, ANSWERED_PAYLOAD);
+    let child_db = f.add_child("child-p", 2, ANSWERED_PAYLOAD, 350);
+    let child_dir = f.fx.link_child(LEAD, "child-p", "Worker");
+    let pause_payload = f.fx.lead(
+        "Stop",
+        "hi",
+        json!({
+            "artifactDirectoryPath": f.fx.artifact.to_string_lossy(),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false,
+            "executionNum": 0
+        }),
+    );
+    let child_stop = json!({
+        "hookEventName": "Stop",
+        "conversationId": "child-p",
+        "artifactDirectoryPath": child_dir,
+        "lastUserInput": "",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "cwd": "/tmp/project"
+    });
+    let run = f.follow_ticking(move |stage, _polls, obs| match *stage {
+        0 => {
+            assert_eq!(obs.apply_hook(&pause_payload, 400), "applied");
+            assert_eq!(obs.activity().unwrap()["label"], "paused");
+            set_step(&child_db, 1, 9, Some(WAITING_PAYLOAD));
+            *stage = 1;
+        }
+        1 if obs.waiting_child_notify() => {
+            set_step(&child_db, 1, 2, Some(ANSWERED_PAYLOAD));
+            *stage = 2;
+        }
+        2 if obs.child_resumed() => {
+            assert_eq!(
+                obs.activity().unwrap()["label"],
+                "paused",
+                "resuming child permission must keep lead pause"
+            );
+            assert_eq!(obs.apply_hook(&child_stop, 1200), "applied");
+            assert!(obs.first_child().is_none());
+            assert_eq!(obs.activity().unwrap()["label"], "paused");
+            obs.agent_gone();
+            *stage = 3;
+        }
+        _ => {}
+    });
+    assert_eq!(run.stage, 3);
+    assert!(matches!(run.followed, Followed::HostGone));
+
+    //    (b) Child waits on permission -> lead pauses (notify untouched) -> lead wakes up
+    //        while child still waits (notify still held, pause cleared!) -> child approved
+    //        -> restores plain thinking (not paused).
+    let f = AgyFollowerFixture::with_step(2, ANSWERED_PAYLOAD);
+    let child_db = f.add_child("child-w", 9, WAITING_PAYLOAD, 350);
+    let pause_payload = f.fx.lead(
+        "Stop",
+        "hi",
+        json!({
+            "artifactDirectoryPath": f.fx.artifact.to_string_lossy(),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": false,
+            "executionNum": 0
+        }),
+    );
+    let wake_payload = f.fx.pre(
+        "hi",
+        1,
+        2,
+        json!({"artifactDirectoryPath": f.fx.artifact.to_string_lossy()}),
+    );
+    let run = f.follow_ticking(move |stage, _polls, obs| match *stage {
+        0 if obs.waiting_child_notify() => {
+            let notify_id = obs.event_id().unwrap();
+            assert_eq!(obs.apply_hook(&pause_payload, 1000), "applied");
+            assert_eq!(obs.event_id().as_deref(), Some(notify_id.as_str()));
+            // Lead wakes up while child still waits: notify stays held, pause clears.
+            assert_eq!(obs.apply_hook(&wake_payload, 1100), "ignored");
+            assert_eq!(obs.event_id().as_deref(), Some(notify_id.as_str()));
+            set_step(&child_db, 1, 2, Some(ANSWERED_PAYLOAD));
+            *stage = 1;
+        }
+        1 if obs.child_resumed() => {
+            assert!(
+                obs.activity().unwrap().get("label").is_none(),
+                "lead wakeup while child waited must clear pause: {:?}",
+                obs.activity()
+            );
+            obs.agent_gone();
+            *stage = 2;
+        }
+        _ => {}
+    });
+    assert_eq!(run.stage, 2);
+    assert!(matches!(run.followed, Followed::HostGone));
+}

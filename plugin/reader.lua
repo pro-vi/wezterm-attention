@@ -781,6 +781,7 @@ return function(context)
       for _, item in ipairs(children.diagnostics) do collect_diagnostic(diagnostics, item) end
     end
 
+    local unavailable = diagnostics_have_unavailable_io(diagnostics)
     local activity_type = activity and activity.type or nil
     -- A child waiting on a permission prompt cannot go on without the user, so
     -- its prompt shows over the lead's turn end, held or not, while it waits.
@@ -797,6 +798,19 @@ return function(context)
     for _, note in pairs(activity and activity.hold_notes or {}) do
       if note.quiet then quiet_note = true end
     end
+    -- An Agy lead can pause without ending its turn while a background command
+    -- or sub-agent still runs. Hide only the working mark when no sub-agent is
+    -- reliably running; keep waiting children as notify and active or uncertain
+    -- counts as working.
+    if activity_type == "thinking" and activity.source == "agy" and binding
+        and binding.provider == "agy" and activity.label == "paused"
+        and not turn_end_held then
+      if children.waiting > 0 then
+        shown_type = "notify"
+      elseif children.count == 0 and not children.uncertain and not unavailable then
+        shown_type = nil
+      end
+    end
     local turn_end_quiet = shown_type == "stop" and quiet_note
     if turn_end_quiet and review then
       shown_type, turn_end_quiet = "review", false
@@ -806,7 +820,6 @@ return function(context)
     -- started, while the pane shows its thinking. A held turn end shows
     -- thinking too, but is a stop.
     local thinking_quiet = effective_type == "thinking" and activity_type == "thinking" and quiet_note
-    local unavailable = diagnostics_have_unavailable_io(diagnostics)
     -- The lead's lifecycle snapshot, the one its children write beside it
     -- when the provider runs sub-agents, and the lead's prompt record.
     local snapshot, snapshot_problem, snapshot_status

@@ -229,6 +229,13 @@ pub struct LeadPrompts {
     /// re-admit an older Stop whose ordinal write had failed before the loss.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub execution_history_lost: bool,
+    /// Monotonic order of an accepted Agy lead pause (`Stop` with
+    /// `fullyIdle: false` and `terminationReason: "NO_TOOL_CALL"`), kept across
+    /// temporary `notify` overlays so resuming a permission prompt restores the
+    /// pause and real lead activity or a turn end clears it. Omitted when not
+    /// paused and for other providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_mono_ns: Option<String>,
     pub answers: Vec<PromptAnswer>,
 }
 
@@ -323,6 +330,7 @@ impl LeadPrompts {
             latest: None,
             last_execution_num: None,
             execution_history_lost: false,
+            paused_mono_ns: None,
             answers: vec![],
         }
     }
@@ -339,8 +347,37 @@ impl LeadPrompts {
             self.latest = Some(prompt.clone());
             self.last_execution_num = None;
             self.execution_history_lost = false;
+            self.paused_mono_ns = None;
         }
         later
+    }
+
+    /// Records the monotonic order of an accepted Agy lead pause unless an
+    /// equal or newer pause is already recorded. Says whether it changed.
+    pub fn record_agy_pause(&mut self, observed_mono_ns: &str) -> bool {
+        if self
+            .paused_mono_ns
+            .as_deref()
+            .is_some_and(|prev| prev >= observed_mono_ns)
+        {
+            return false;
+        }
+        self.paused_mono_ns = Some(observed_mono_ns.to_owned());
+        true
+    }
+
+    /// Clears a recorded Agy lead pause when real lead activity or a turn end
+    /// is observed strictly after the pause. Says whether it changed.
+    pub fn clear_agy_pause(&mut self, observed_mono_ns: &str) -> bool {
+        if self
+            .paused_mono_ns
+            .as_deref()
+            .is_some_and(|prev| observed_mono_ns > prev)
+        {
+            self.paused_mono_ns = None;
+            return true;
+        }
+        false
     }
 
     /// Marks that `lifecycle.json` was lost or rebuilt during `latest`'s

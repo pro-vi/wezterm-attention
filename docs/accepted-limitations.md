@@ -996,6 +996,32 @@ What it cannot do:
   as plain working, so the tab stays `thinking`; the Esc reading does not
   depend on that column.
 
+## An `agy` background pause hides the working mark only from new pause records and counted sub-agents
+
+When an `agy` lead finishes answering while a background command still runs,
+its `Stop` callback arrives with `fullyIdle: false`. Attention records a pause
+(`thinking` labelled `paused`, plus `paused_mono_ns` in `prompts.json`) without
+ending the turn, and the plugin hides only the working mark when the binding's
+sub-agent count is reliably zero.
+
+What it cannot do:
+
+- **A tab that paused before this version was installed keeps showing
+  `thinking`.** Earlier builds left plain `thinking` on disk for `fullyIdle:
+  false`, so an already-paused tab hides its working mark only after a new
+  `Stop` (`fullyIdle: false`), a new invocation, or a turn end writes a fresh
+  record.
+- **A sub-agent that no hook counted does not keep the working mark visible.**
+  The zero-child check reads `children.json`. Missing child records count as
+  zero, so an uncounted sub-agent running beside a paused lead leaves the tab
+  without its working mark. Corrupt, unreadable, or cached child counts fail
+  safe and keep showing `thinking`.
+- **An older plugin beside the new command reports `paused_mono_ns` on
+  `prompts.json`.** While a lead is paused, `prompts.json` carries the optional
+  `paused_mono_ns` field, which a plugin from 1.23.0 or earlier rejects as one
+  `record_invalid` diagnostic inside `lifecycle.diagnostics` without affecting
+  `activity.json` or `lifecycle.json`. Update the plugin and command together.
+
 ## A sub-agent whose permission was granted reads as waiting until its next tool call
 
 A sub-agent is marked waiting when it asks for permission, running again at
