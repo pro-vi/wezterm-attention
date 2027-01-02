@@ -1025,6 +1025,17 @@ What it cannot do:
   no pause.** Once a turn records a non-normal ending (`AttemptOutcome` or
   `UserInterrupt`), `Stop` (`fullyIdle: false`) is refused until the next
   prompt, leaving the tab showing `thinking`.
+- **Some questions that overlap leave the wrong mark until the lead's next
+  event.** A `notify` can stay although nothing waits any more: when a
+  sub-agent's permission and another one's `ask_question` were open together
+  and both are settled, when a later question was answered and an earlier one,
+  already seen, was still open at the `Stop`, when the follower ended while its
+  prompt was open, or when `children.json` is damaged. Looking at the tab hides
+  it. In two orders the tab can show no mark although it should show one: when
+  the user looked while such a permission and question were both open and the
+  sub-agents then work on, and when a sub-agent's `ask_question` opened before
+  the lead's own permission prompt and was settled first, so that the follower
+  wrote no `notify` of its own for the prompt.
 
 ## A sub-agent whose permission was granted reads as waiting until its next tool call
 
