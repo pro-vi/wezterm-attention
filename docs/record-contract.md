@@ -260,11 +260,16 @@ lifecycle observation. A child's `StopFailure` stays observation-only. An Agy le
 current open invocation (checked by the same `executionId` and `executionNum` rules as a terminal
 `Stop`, against intact history with no newer prompt, observation or turn end), a normal
 `NO_TOOL_CALL` records a pause: `thinking` with `label` `"paused"` (preserving quiet notes and any
-`unseen_stop`). While an unseen `notify` stands for a waiting sub-agent or the lead's own
-`ask_question`, the pause leaves `activity.json` untouched; real lead activity (`PreInvocation`,
-lead `PreToolUse`), `PostToolUse` of `ask_question` or `manage_subagents`, a follower permission
-cycle, a terminal `Stop` or a follower interrupt replaces or clears it, while an ordinary
-`PostToolUse` and child events leave it in place. A non-`NO_TOOL_CALL` `Stop` with `fullyIdle:
+`unseen_stop`). While an uncleared `notify` stands, the pause leaves `activity.json` untouched except when a
+sub-agent's `ask_question` wrote it (matching the blocking `ToolPreflight` in
+`children-lifecycle.json`), no counted sub-agent still waits and the lead's latest observation is
+not its own blocking question, or when a counted sub-agent still waits and that `notify` was
+already acknowledged or expired (so the plugin keeps showing `notify` from the waiting sub-agent
+count); if the child set or child lifecycle cannot be read, the `notify` stays. Real lead activity
+(`PreInvocation`, lead `PreToolUse`), a lead `PostToolUse` of `ask_question` or
+`manage_subagents`, a sub-agent's `ask_question`, a follower permission prompt, a terminal `Stop`
+or a follower interrupt replaces or clears the pause, while an ordinary `PostToolUse` and
+non-question child events leave it in place. A non-`NO_TOOL_CALL` `Stop` with `fullyIdle:
 false` stays nonterminal without recording a pause, and a delayed or uncertain one leaves
 `activity.json` unchanged. The plugin hides only the working mark (`view.type` becomes `nil`, or
 `review` when flagged) when an Agy binding holds a paused `thinking` and its sub-agent count is

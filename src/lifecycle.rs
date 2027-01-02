@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::check_chain::{self, Bypass, CheckInput, CheckOutcome, Phase, Purpose, Stage};
-use crate::children::{ChildPresenceSet, ChildTransition, EndMark};
+use crate::children::{ChildPresenceSet, ChildStatus, ChildTransition, EndMark};
 use crate::hook_content::HookContent;
 use crate::identity::{PaneAddress, canonical_uuid, pane_address};
 use crate::launch::{
@@ -2553,20 +2553,29 @@ impl<'a, 'b> ActivityCtx<'a, 'b> {
                 return Ok(AgyNonterminalDecision::Superseded);
             }
         }
-        if standing["type"] == "notify"
-            && visible
-            && (notify_held_by_child(self.resolved, self.binding_id, standing, None)
-                || usable_snapshot.lead_observations().any(|o| {
+        if standing["type"] == "notify" {
+            let child_waiting = known_child_wait(self.resolved, self.binding_id, |set, end| {
+                set.counted(end)
+                    .iter()
+                    .any(|child| child.status == ChildStatus::Waiting)
+            });
+            let lead_latest_is_question =
+                latest(usable_snapshot.lead_observations()).is_some_and(|o| {
                     matches!(
                         o.body,
                         ObservationBody::ToolPreflight {
                             question_mode: Some(QuestionMode::Blocking),
                             ..
                         }
-                    ) && o.observed_mono_ns == mono_order(standing)
-                }))
-        {
-            return Ok(AgyNonterminalDecision::KeepNotify);
+                    )
+                });
+            let replace_settled_child_question = child_waiting == Some(false)
+                && !lead_latest_is_question
+                && agy_child_question_at(root, id, mono_order(standing));
+            let replace_seen_waiting_child = child_waiting == Some(true) && !visible;
+            if !(replace_settled_child_question || replace_seen_waiting_child) {
+                return Ok(AgyNonterminalDecision::KeepNotify);
+            }
         }
         Ok(AgyNonterminalDecision::Apply)
     }
@@ -4716,6 +4725,29 @@ pub(crate) fn record_prompt_turn_interrupt(
             ))
         },
     )
+}
+
+/// Whether an Agy sub-agent's blocking `ask_question` preflight wrote the
+/// standing `notify` stamped at `order`. Unreadable or absent child history
+/// fails closed (`false`) so callers keep the standing `notify`.
+fn agy_child_question_at(root: &Path, identity: &RecordIdentity, order: &str) -> bool {
+    let Ok(Some(value)) = read_record_at(root, "child_lifecycle_snapshot", identity) else {
+        return false;
+    };
+    let Ok(snapshot) = serde_json::from_value::<LifecycleSnapshot>(value) else {
+        return false;
+    };
+    snapshot.provider == Provider::Agy
+        && snapshot.pools.requests.observations.iter().any(|item| {
+            item.observed_mono_ns == order
+                && matches!(
+                    item.body,
+                    ObservationBody::ToolPreflight {
+                        question_mode: Some(QuestionMode::Blocking),
+                        ..
+                    }
+                )
+        })
 }
 
 /// An untyped or uncounted child can share a notify without a waiting

@@ -4254,3 +4254,236 @@ fn agy_pause_with_permission_wait_and_esc_follower() {
     assert!(matches!(run.followed, Followed::HostGone));
     assert_prompts_strict_1230(&f.fx.binding_dir);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agy_pause_before_while_and_after_lead_permission_prompt() {
+    let lua = |fx: &AgyFixture| super::mark_clear::plugin_reader_answer(&fx.setup, "quiet_render");
+    let make_pause = |fx: &AgyFixture| {
+        fx.lead(
+            "Stop",
+            "hi",
+            json!({
+                "artifactDirectoryPath": fx.artifact.to_string_lossy(),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false,
+                "executionNum": 0
+            }),
+        )
+    };
+
+    // 1. False Stop BEFORE the lead permission prompt opens:
+    //    pause writes thinking(paused), follower replaces it with notify once
+    //    the prompt opens, approval restores plain thinking, Esc clears the turn.
+    let f = AgyFollowerFixture::with_step(2, ANSWERED_PAYLOAD);
+    let pause_payload = make_pause(&f.fx);
+    let run = f.follow_ticking(move |stage, _polls, obs| match *stage {
+        0 => {
+            assert_eq!(obs.apply_hook(&pause_payload, 400), "applied");
+            assert_eq!(obs.activity().unwrap()["label"], "paused");
+            set_step(obs.conv, 1, 9, Some(WAITING_PAYLOAD));
+            *stage = 1;
+        }
+        1 if obs.is_type("notify") => {
+            set_step(obs.conv, 1, 2, Some(ANSWERED_PAYLOAD));
+            *stage = 2;
+        }
+        2 if obs.is_type("thinking") => {
+            assert!(obs.activity().unwrap().get("label").is_none());
+            set_step(obs.conv, 1, 6, Some(ANSWERED_PAYLOAD));
+            set_summary(obs.summaries, None, true);
+            *stage = 3;
+        }
+        _ => {}
+    });
+    assert_eq!(run.stage, 3);
+    f.assert_ended_idle("pause before lead permission -> approve -> Esc", &run);
+
+    // 2. False Stop WHILE the lead permission prompt is open (written by the real
+    //    follower): must keep the standing notify and its exact event_id across
+    //    subsequent follower polls so the tab keeps showing notify while open.
+    let f = AgyFollowerFixture::with_step(9, WAITING_PAYLOAD);
+    let pause_payload = make_pause(&f.fx);
+    let saved_id = Arc::new(std::sync::Mutex::new(None::<String>));
+    let saved_id_c = Arc::clone(&saved_id);
+    let run = f.follow_ticking(move |stage, stage_polls, obs| match *stage {
+        0 if obs.is_type("notify") => {
+            let notify_id = obs.event_id().unwrap();
+            *saved_id_c.lock().unwrap() = Some(notify_id.clone());
+            assert_eq!(obs.apply_hook(&pause_payload, 1000), "skipped");
+            assert_eq!(obs.activity_type().as_deref(), Some("notify"));
+            assert_eq!(obs.event_id().as_deref(), Some(notify_id.as_str()));
+            *stage = 1;
+        }
+        1 if stage_polls >= 3 => {
+            let expected = saved_id_c.lock().unwrap().clone();
+            assert_eq!(obs.activity_type().as_deref(), Some("notify"));
+            assert_eq!(obs.event_id(), expected);
+            obs.agent_gone();
+            *stage = 2;
+        }
+        _ => {}
+    });
+    assert_eq!(run.stage, 2);
+    assert!(matches!(run.followed, Followed::HostGone));
+    assert_eq!(
+        f.fx.activity().unwrap()["event_id"].as_str(),
+        saved_id.lock().unwrap().as_deref()
+    );
+    assert!(
+        lua(&f.fx).starts_with("raw=notify shown=notify "),
+        "lead permission prompt must stay visible after false Stop: {}",
+        lua(&f.fx)
+    );
+
+    // 3. False Stop WHILE open, then approved, then false Stop AFTER it closes:
+    //    keeping the follower's notify intact lets approval restore plain thinking,
+    //    and a later false Stop hides the working mark cleanly.
+    let f = AgyFollowerFixture::with_step(9, WAITING_PAYLOAD);
+    let pause_payload = make_pause(&f.fx);
+    let run = f.follow_ticking(move |stage, _polls, obs| match *stage {
+        0 if obs.is_type("notify") => {
+            let notify_id = obs.event_id().unwrap();
+            assert_eq!(obs.apply_hook(&pause_payload, 1000), "skipped");
+            assert_eq!(obs.event_id().as_deref(), Some(notify_id.as_str()));
+            set_step(obs.conv, 1, 2, Some(ANSWERED_PAYLOAD));
+            *stage = 1;
+        }
+        1 if obs.is_type("thinking") => {
+            assert!(obs.activity().unwrap().get("label").is_none());
+            assert_eq!(obs.apply_hook(&pause_payload, 1500), "applied");
+            assert_json_subset(
+                &obs.activity().unwrap(),
+                &json!({"type": "thinking", "label": "paused"}),
+            );
+            obs.agent_gone();
+            *stage = 2;
+        }
+        _ => {}
+    });
+    assert_eq!(run.stage, 2);
+    assert!(matches!(run.followed, Followed::HostGone));
+    assert!(
+        lua(&f.fx).starts_with("raw=thinking shown=nil "),
+        "pause after approved lead permission must hide working mark: {}",
+        lua(&f.fx)
+    );
+    assert_prompts_strict_1230(&f.fx.binding_dir);
+}
+
+#[test]
+fn agy_pause_keeps_lead_question_after_subagent_question_settles() {
+    let lua = |fx: &AgyFixture| super::mark_clear::plugin_reader_answer(&fx.setup, "quiet_render");
+
+    // 1. Sub-agent asks (writes notify at child timestamp), lead asks too (deduplicated onto
+    //    that same notify while recording the lead's blocking preflight in lifecycle.json),
+    //    sub-agent is answered and ends, then lead sends Stop(fullyIdle: false):
+    //    lead's question is still open, so notify must stay untouched.
+    let fx = AgyFixture::claimed();
+    fx.write_steps(&[("USER_INPUT", "both ask")]);
+    fx.strict(&fx.lead("SessionStart", "both ask", json!({})));
+    fx.strict(&fx.pre("both ask", 0, 1, json!({})));
+    let c_dir = fx.link_child(LEAD, "child-both", "worker");
+    fx.strict(&json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "child-both",
+        "artifactDirectoryPath": c_dir,
+        "lastUserInput": "",
+        "cwd": "/tmp/project"
+    }));
+    fx.strict(&json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "child-both",
+        "artifactDirectoryPath": c_dir,
+        "lastUserInput": "",
+        "toolCall": {"name": "ask_question", "id": "cq-both"},
+        "cwd": "/tmp/project"
+    }));
+    let shared_notify_id = fx.activity().unwrap()["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fx.strict(&fx.lead(
+        "PreToolUse",
+        "both ask",
+        json!({"toolCall": {"name": "ask_question", "id": "lq-both"}}),
+    ));
+    assert_eq!(fx.activity().unwrap()["event_id"], shared_notify_id);
+
+    fx.strict(&json!({
+        "hookEventName": "PostToolUse",
+        "conversationId": "child-both",
+        "artifactDirectoryPath": c_dir,
+        "lastUserInput": "",
+        "toolCall": {"name": "ask_question", "id": "cq-both"},
+        "error": "",
+        "cwd": "/tmp/project"
+    }));
+    fx.strict(&json!({
+        "hookEventName": "Stop",
+        "conversationId": "child-both",
+        "artifactDirectoryPath": c_dir,
+        "lastUserInput": "",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
+        "cwd": "/tmp/project"
+    }));
+    assert!(fx.live_children().is_empty());
+
+    fx.strict(&agy_pause_payload(
+        &fx,
+        "both ask",
+        json!({"executionNum": 0}),
+    ));
+    let after = fx.activity().unwrap();
+    assert_eq!(after["type"], "notify");
+    assert_eq!(after["event_id"], shared_notify_id);
+    assert!(
+        lua(&fx).starts_with("raw=notify shown=notify "),
+        "open lead question sharing child notify stamp must stay visible: {}",
+        lua(&fx)
+    );
+
+    // 2. Fail closed: when children.json or children-lifecycle.json cannot be read,
+    //    Stop(fullyIdle: false) keeps the standing notify rather than hiding it.
+    for corrupt_file in ["children.json", "children-lifecycle.json"] {
+        let fx = AgyFixture::claimed();
+        fx.write_steps(&[("USER_INPUT", "corrupt keep")]);
+        fx.strict(&fx.lead("SessionStart", "corrupt keep", json!({})));
+        fx.strict(&fx.pre("corrupt keep", 0, 1, json!({})));
+        let c_dir = fx.link_child(LEAD, "child-c", "worker");
+        fx.strict(&json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "child-c",
+            "artifactDirectoryPath": c_dir,
+            "lastUserInput": "",
+            "toolCall": {"name": "ask_question", "id": "cq-c"},
+            "cwd": "/tmp/project"
+        }));
+        let notify_id = fx.activity().unwrap()["event_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        fx.strict(&json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "child-c",
+            "artifactDirectoryPath": c_dir,
+            "lastUserInput": "",
+            "toolCall": {"name": "ask_question", "id": "cq-c"},
+            "error": "",
+            "cwd": "/tmp/project"
+        }));
+        fs::write(fx.binding_dir.join(corrupt_file), "{not-valid-json").unwrap();
+        fx.strict(&agy_pause_payload(
+            &fx,
+            "corrupt keep",
+            json!({"executionNum": 0}),
+        ));
+        assert_eq!(
+            fx.activity().unwrap()["type"],
+            "notify",
+            "corrupt {corrupt_file} must keep standing notify"
+        );
+        assert_eq!(fx.activity().unwrap()["event_id"], notify_id);
+    }
+}
