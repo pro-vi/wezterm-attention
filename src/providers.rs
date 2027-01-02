@@ -29,7 +29,7 @@ const ZERO_NS: &str = "00000000000000000000";
 /// Activity label marking an `agy` lead `thinking` record as paused while only
 /// background work continues (`Stop` with `fullyIdle: false` and
 /// `terminationReason: "NO_TOOL_CALL"`).
-pub const AGY_PAUSED_LABEL: &str = "paused";
+const AGY_PAUSED_LABEL: &str = "paused";
 
 /// Metadata of a nonterminal lead Agy `Stop` (`fullyIdle: false`), which
 /// writes no turn-end observation but still checks ownership of the current
@@ -38,7 +38,6 @@ pub const AGY_PAUSED_LABEL: &str = "paused";
 pub struct AgyNonterminalStop {
     pub execution_id: Option<String>,
     pub execution_num: Option<u64>,
-    pub pause: bool,
 }
 
 fn bad(message: impl Into<String>) -> Diagnostic {
@@ -985,7 +984,6 @@ fn parse_agy(event_name: &str, payload: Payload<'_>) -> DiagResult<ProviderEvent
                 event.agy_nonterminal_stop = Some(AgyNonterminalStop {
                     execution_id: execution_id?,
                     execution_num,
-                    pause,
                 });
                 if pause {
                     event.label = Some(AGY_PAUSED_LABEL.to_owned());

@@ -1000,9 +1000,8 @@ What it cannot do:
 
 When an `agy` lead finishes answering while a background command still runs,
 its `Stop` callback arrives with `fullyIdle: false`. Attention records a pause
-(`thinking` labelled `paused`, plus `paused_mono_ns` in `prompts.json`) without
-ending the turn, and the plugin hides only the working mark when the binding's
-sub-agent count is reliably zero.
+(`thinking` labelled `paused`) without ending the turn, and the plugin hides
+only the working mark when the binding's sub-agent count is reliably zero.
 
 What it cannot do:
 
@@ -1016,11 +1015,16 @@ What it cannot do:
   zero, so an uncounted sub-agent running beside a paused lead leaves the tab
   without its working mark. Corrupt, unreadable, or cached child counts fail
   safe and keep showing `thinking`.
-- **An older plugin beside the new command reports `paused_mono_ns` on
-  `prompts.json`.** While a lead is paused, `prompts.json` carries the optional
-  `paused_mono_ns` field, which a plugin from 1.23.0 or earlier rejects as one
-  `record_invalid` diagnostic inside `lifecycle.diagnostics` without affecting
-  `activity.json` or `lifecycle.json`. Update the plugin and command together.
+- **A false `Stop` that arrives late or twice after a wake-up hides the
+  working mark until the lead acts again.** A continuation `PreInvocation` over
+  plain `thinking` keeps the earlier activity timestamp, and a repeated `Stop`
+  (`fullyIdle: false`) or an anonymous one from an earlier turn that starts
+  after a newer prompt carries no delivery id, so it writes a pause until the
+  lead's next `PreInvocation` or `PreToolUse`.
+- **A turn that goes on after an error or cancel without a new prompt records
+  no pause.** Once a turn records a non-normal ending (`AttemptOutcome` or
+  `UserInterrupt`), `Stop` (`fullyIdle: false`) is refused until the next
+  prompt, leaving the tab showing `thinking`.
 
 ## A sub-agent whose permission was granted reads as waiting until its next tool call
 

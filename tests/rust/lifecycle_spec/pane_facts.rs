@@ -707,7 +707,6 @@ fn lead_prompts(
         }),
         last_execution_num: None,
         execution_history_lost: false,
-        paused_mono_ns: None,
         answers,
     };
     let protocol = wezterm_attention::protocol::manifest().unwrap();

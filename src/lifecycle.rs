@@ -28,14 +28,14 @@ use crate::lifecycle::outcome::{
 };
 use crate::observations::{
     Actor, LeadPrompts, LifecycleObservation, LifecycleSnapshot, LifecycleView, NoticeSubtype,
-    ObservationBody, ObservationPools, PromptReference, TurnEnd, TurnEndStatus,
+    ObservationBody, ObservationPools, PromptReference, QuestionMode, TurnEnd, TurnEndStatus,
 };
 use crate::presence::{RecordedServer, SocketChange, recorded_server, recorded_socket};
 use crate::protocol::{
     AttentionError, Diagnostic, DiagnosticCode, Disposition, Provider, Result, elapsed_beyond,
     free_of_control, manifest, sha256_hex,
 };
-use crate::providers::{AGY_PAUSED_LABEL, AgyNonterminalStop, ProviderAction, ProviderEvent};
+use crate::providers::{AgyNonterminalStop, ProviderAction, ProviderEvent};
 use crate::records::{
     BindingState, CommitPlan, FileRecords, LOCK_TIMEOUT, LifecycleRead, PLUGIN_LOCK_TIMEOUT,
     PreparedRecordWrite, RecordIdentity, RecordRead, Replacement, atomic_replace, claim_lock,
@@ -1425,19 +1425,11 @@ struct ActivityOutcome {
     written: Option<Value>,
 }
 
-/// How an accepted Agy lead event updates `prompts.json`'s `paused_mono_ns`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AgyPauseChange {
-    Set,
-    Clear,
-}
-
 /// Evidence from a single commit, after any external checks. None of it
 /// crosses a lock release or replaces the final check before delivery.
 struct ActivitySelection<'binding, 'event> {
     binding: &'binding Value,
     end: Option<TurnEndHistory<'event>>,
-    pause_change: Option<AgyPauseChange>,
 }
 
 struct TurnEndHistory<'a> {
@@ -1672,15 +1664,6 @@ fn append_observation(
     }
     let (mut moved_aside, mut prompts_problem, mut prompts_replacement) = (None, None, None);
     let (mut prompt_record_alone, mut prompts_before_lifecycle) = (false, false);
-    let pause_change = selected.as_ref().and_then(|s| s.pause_change).or_else(|| {
-        (event.provider == Some(Provider::Agy)
-            && native_accepted
-            && event
-                .observation
-                .as_ref()
-                .is_some_and(|d| d.ends_turn(Provider::Agy)))
-        .then_some(AgyPauseChange::Clear)
-    });
     let prepared = (|| -> Result<Option<PreparedRecordWrite>> {
         if let Some(diagnostic) = &event.observation_diagnostic {
             return Err(AttentionError {
@@ -1690,32 +1673,17 @@ fn append_observation(
         }
         let Some(draft) = &event.observation else {
             if event.provider == Some(Provider::Agy)
-                && (native_accepted || pause_change == Some(AgyPauseChange::Clear))
-                && (event.continues_turn || pause_change.is_some())
+                && event.continues_turn
+                && native_accepted
                 && let Ok(binding_id) = event_binding_id(event, &resolved.launch_id)
             {
                 let identity = resolved.binding(&binding_id);
-                let prompt_read = read_prompts(&resolved.root, &identity);
-                let mut recovery = (event.continues_turn && native_accepted)
-                    .then(|| lifecycle_snapshot(&resolved.root, &identity))
-                    .flatten()
-                    .and_then(|snapshot| AgyTurnState::pending_for(&snapshot, &prompt_read));
-                let apply_pause = match pause_change {
-                    Some(AgyPauseChange::Set) => readable(&prompt_read)
-                        .and_then(|p| p.paused_mono_ns.as_deref())
-                        .is_none_or(|prev| prev < observation),
-                    Some(AgyPauseChange::Clear) => readable(&prompt_read)
-                        .and_then(|p| p.paused_mono_ns.as_deref())
-                        .is_some_and(|prev| observation > prev),
-                    None => false,
-                };
-                if apply_pause && let Some(change) = pause_change {
-                    recovery.get_or_insert_default().pause_change =
-                        Some((change, observation.to_owned()));
-                }
-                if let Some(recovery) = recovery {
-                    (prompts_replacement, prompts_problem) =
-                        recovery.prepare(resolved, &binding_id, prompt_read, false)?;
+                if let Some(snapshot) = lifecycle_snapshot(&resolved.root, &identity) {
+                    let prompt_read = read_prompts(&resolved.root, &identity);
+                    if let Some(recovery) = AgyTurnState::pending_for(&snapshot, &prompt_read) {
+                        (prompts_replacement, prompts_problem) =
+                            recovery.prepare(resolved, &binding_id, prompt_read, false)?;
+                    }
                 }
             }
             return Ok(None);
@@ -1849,11 +1817,6 @@ fn append_observation(
         } else {
             (None, false)
         };
-        let needs_pause_clear = pause_change == Some(AgyPauseChange::Clear)
-            && prompts_replacement.is_none()
-            && readable(&prompt_read)
-                .and_then(|p| p.paused_mono_ns.as_deref())
-                .is_some_and(|prev| observation > prev);
         let continued_at = ends_turn
             .then(|| agy_continued_at(&resolved.root, &identity, provider))
             .flatten();
@@ -1878,13 +1841,8 @@ fn append_observation(
                     _ => evidence.persistence.lifecycle = Persistence::Rejected,
                 }
             }
-            let mut recovery = pre_reduce_recovery;
-            if needs_pause_clear && native_accepted {
-                recovery.get_or_insert_default().pause_change =
-                    Some((AgyPauseChange::Clear, observation.to_owned()));
-            }
-            if recovery.is_some() || agy_snapshot_lost {
-                (prompts_replacement, prompts_problem) = recovery
+            if pre_reduce_recovery.is_some() || agy_snapshot_lost {
+                (prompts_replacement, prompts_problem) = pre_reduce_recovery
                     .unwrap_or_default()
                     .prepare(resolved, &binding_id, prompt_read, agy_snapshot_lost)
                     .unwrap_or_else(|error| (None, Some(error.diagnostic)));
@@ -1903,7 +1861,6 @@ fn append_observation(
         .ok_or_else(|| AttentionError::invalid_record("inserted lifecycle observation missing"))?;
         let prepared = PreparedRecordWrite::new_lifecycle_validated(path, &snapshot, inserted);
         let fresh_current_turn_end = native_accepted && matches_current_turn;
-        let has_guard_repair = pre_reduce_recovery.is_some();
         let mut recovery = pre_reduce_recovery;
         let fresh_ordinal = if fresh_current_turn_end
             && let (
@@ -1921,10 +1878,6 @@ fn append_observation(
         } else {
             false
         };
-        if needs_pause_clear {
-            recovery.get_or_insert_default().pause_change =
-                Some((AgyPauseChange::Clear, observation.to_owned()));
-        }
         if recovery.is_some() || agy_snapshot_lost {
             // A fresh Stop must land before its ordinal; repairing an earlier
             // Stop saves the guard before this write can evict it.
@@ -1934,9 +1887,7 @@ fn append_observation(
                 prompt_read,
                 agy_snapshot_lost,
             )?;
-            prompts_before_lifecycle = !fresh_ordinal
-                && (has_guard_repair || agy_snapshot_lost)
-                && prompts_replacement.is_some();
+            prompts_before_lifecycle = !fresh_ordinal && prompts_replacement.is_some();
         }
         if let Some(evidence) = &resolved.evidence {
             evidence
@@ -2329,11 +2280,7 @@ impl<'a, 'b> ActivityCtx<'a, 'b> {
                         },
                     ));
                 };
-                let mut selected = ActivitySelection {
-                    binding,
-                    end: None,
-                    pause_change: None,
-                };
+                let mut selected = ActivitySelection { binding, end: None };
                 let (plan, refused) = decide(&mut selected)?;
                 if refused && let Some(evidence) = &self.resolved.evidence {
                     evidence.borrow_mut().native_refused = true;
@@ -2536,6 +2483,7 @@ impl<'a, 'b> ActivityCtx<'a, 'b> {
         nonterminal: &AgyNonterminalStop,
         existing: Option<&Value>,
         clear: Option<&Value>,
+        visible: bool,
         binding: &Value,
         loaded_end: &mut Option<Option<Value>>,
     ) -> Result<AgyNonterminalDecision> {
@@ -2605,11 +2553,20 @@ impl<'a, 'b> ActivityCtx<'a, 'b> {
                 return Ok(AgyNonterminalDecision::Superseded);
             }
         }
-        if standing["type"] == "notify" {
-            let already_paused = readable(&prompts)
-                .and_then(|p| p.paused_mono_ns.as_deref())
-                .is_some_and(|prev| prev >= self.observation);
-            return Ok(AgyNonterminalDecision::KeepNotify { already_paused });
+        if standing["type"] == "notify"
+            && visible
+            && (notify_held_by_child(self.resolved, self.binding_id, standing, None)
+                || usable_snapshot.lead_observations().any(|o| {
+                    matches!(
+                        o.body,
+                        ObservationBody::ToolPreflight {
+                            question_mode: Some(QuestionMode::Blocking),
+                            ..
+                        }
+                    ) && o.observed_mono_ns == mono_order(standing)
+                }))
+        {
+            return Ok(AgyNonterminalDecision::KeepNotify);
         }
         Ok(AgyNonterminalDecision::Apply)
     }
@@ -2637,14 +2594,6 @@ impl<'a, 'b> ActivityCtx<'a, 'b> {
         }
         self.recheck_hold_notes(selected.end.as_ref());
         let mut base = activity_base(self.resolved, self.event, self.binding_id)?;
-        if self.event.provider == Some(Provider::Agy)
-            && self.event.agent_id.is_none()
-            && self.event.source_event == "PostToolUse"
-            && base["type"] == "thinking"
-            && readable(&read_prompts(root, id)).is_some_and(|p| p.paused_mono_ns.is_some())
-        {
-            base["label"] = json!(AGY_PAUSED_LABEL);
-        }
         self.merge_quiet_notes(existing.as_ref(), clear.as_ref(), visible, &mut base);
         let child_cleanup = child_cleanup_transition(self.event, self.observation);
         let held = self.event.agent_id.is_none()
@@ -2654,7 +2603,6 @@ impl<'a, 'b> ActivityCtx<'a, 'b> {
             && existing.as_ref().is_some_and(|a| {
                 notify_held_by_child(self.resolved, self.binding_id, a, child_cleanup)
             });
-        let existing_order = existing.as_ref().map(|a| mono_order(a).to_owned());
         let unseen = existing
             .as_ref()
             .and_then(|a| unseen_stop_under(root, id, a, &base["source"], visible, clear.as_ref()));
@@ -2668,6 +2616,7 @@ impl<'a, 'b> ActivityCtx<'a, 'b> {
                 nonterminal,
                 existing.as_ref(),
                 clear.as_ref(),
+                visible,
                 selected.binding,
                 &mut loaded_end,
             )? {
@@ -2679,38 +2628,20 @@ impl<'a, 'b> ActivityCtx<'a, 'b> {
                     standing: existing,
                     written: None,
                 },
-                AgyNonterminalDecision::KeepNotify { already_paused } => {
-                    let result = if nonterminal.pause && !already_paused {
-                        selected.pause_change = Some(AgyPauseChange::Set);
-                        LifecycleResult::new(Disposition::Applied)
-                    } else {
-                        LifecycleResult::from_record(Disposition::Skipped, existing.as_ref())
-                    };
-                    ActivityOutcome {
-                        result,
-                        standing: existing,
-                        written: None,
-                    }
-                }
-                AgyNonterminalDecision::Apply => {
-                    let outcome = plan_activity(
-                        existing,
-                        clear.as_ref(),
-                        visible,
-                        held,
-                        &base,
-                        self.observation,
-                        self.written_at,
-                    );
-                    if accepted(&outcome.result) {
-                        selected.pause_change = Some(if nonterminal.pause {
-                            AgyPauseChange::Set
-                        } else {
-                            AgyPauseChange::Clear
-                        });
-                    }
-                    outcome
-                }
+                AgyNonterminalDecision::KeepNotify => ActivityOutcome {
+                    result: LifecycleResult::from_record(Disposition::Skipped, existing.as_ref()),
+                    standing: existing,
+                    written: None,
+                },
+                AgyNonterminalDecision::Apply => plan_activity(
+                    existing,
+                    clear.as_ref(),
+                    visible,
+                    held,
+                    &base,
+                    self.observation,
+                    self.written_at,
+                ),
             }
         } else if let Some(history) = &selected.end
             && (history.superseded_by(existing.as_ref())
@@ -2736,7 +2667,7 @@ impl<'a, 'b> ActivityCtx<'a, 'b> {
                 && existing
                     .as_ref()
                     .is_some_and(|a| self.replaces_claude_permission(a, selected.end.as_ref()));
-            let outcome = plan_activity(
+            plan_activity(
                 existing,
                 clear.as_ref(),
                 visible && !replaces_permission,
@@ -2744,23 +2675,7 @@ impl<'a, 'b> ActivityCtx<'a, 'b> {
                 &base,
                 self.observation,
                 self.written_at,
-            );
-            if self.event.provider == Some(Provider::Agy) && self.event.agent_id.is_none() {
-                let held_by_child = held
-                    && !covered_by_clear(self.observation, clear.as_ref())
-                    && existing_order
-                        .as_deref()
-                        .is_none_or(|o| self.observation > o);
-                if (matches!(
-                    self.event.source_event.as_str(),
-                    "PreInvocation" | "PreToolUse"
-                ) && (accepted(&outcome.result) || held_by_child))
-                    || (selected.end.is_some() && accepted(&outcome.result))
-                {
-                    selected.pause_change = Some(AgyPauseChange::Clear);
-                }
-            }
-            outcome
+            )
         };
         let (activity, written) =
             self.update_unseen_stop(result.disposition, unseen, activity, written);
@@ -3648,9 +3563,6 @@ fn apply_clear_event(
                 }
             }
             let (mut result, replacement) = resolved.clear_activity(&binding_id, observation)?;
-            if event.provider == Some(Provider::Agy) && accepted(&result) {
-                selected.pause_change = Some(AgyPauseChange::Clear);
-            }
             let mut replacements: Vec<_> = replacement.into_iter().collect();
             let mut refused = false;
             if let Some(in_flight) = event.in_flight_task_ids.as_deref()
@@ -4403,7 +4315,7 @@ struct EffectiveAgyPrompt {
 
 enum AgyNonterminalDecision {
     Superseded,
-    KeepNotify { already_paused: bool },
+    KeepNotify,
     Apply,
 }
 
@@ -4412,7 +4324,6 @@ struct AgyGuardRecovery {
     prompt_to_heal: Option<PromptReference>,
     execution_end: Option<(String, u64)>,
     pooled_prompt: Option<PromptReference>,
-    pause_change: Option<(AgyPauseChange, String)>,
 }
 
 impl AgyGuardRecovery {
@@ -4456,12 +4367,6 @@ impl AgyGuardRecovery {
             }
             if let Some((id, num)) = &self.execution_end {
                 changed |= prompts.record_agy_execution_end(id, *num, pooled);
-            }
-            if let Some((change, at)) = &self.pause_change {
-                changed |= match change {
-                    AgyPauseChange::Set => prompts.record_agy_pause(at),
-                    AgyPauseChange::Clear => prompts.clear_agy_pause(at),
-                };
             }
             if mark_history_lost {
                 changed |= prompts.mark_execution_history_lost();
@@ -4576,7 +4481,6 @@ impl<'a> AgyTurnState<'a> {
             pooled_prompt: self
                 .pooled_prompt
                 .map(|item| PromptReference::of_for(Provider::Agy, item)),
-            pause_change: None,
         })
     }
 
@@ -5050,8 +4954,7 @@ pub(crate) fn record_agy_user_wait(
             let since = turn
                 .invocation_observed_mono_ns
                 .unwrap_or(turn.observed_mono_ns);
-            let prompt_read = read_prompts(root, identity);
-            if !latest_in(&prompt_read).is_some_and(|p| turn.matches(p))
+            if !latest_prompt(root, identity).is_some_and(|p| turn.matches(&p))
                 || read_snapshot(root, identity)?.is_some_and(|s| agy_ended_after(&s, since))
             {
                 return Ok(Mutation::skipped());
@@ -5124,24 +5027,14 @@ pub(crate) fn record_agy_user_wait(
                     if notify_held_by_child(resolved, &binding_id, notify, None) {
                         return Ok(Mutation::skipped());
                     }
-                    let paused = readable(&prompt_read).and_then(|p| p.paused_mono_ns.as_deref());
-                    let Some(after) = just_after(
-                        notify["observed_mono_ns"]
-                            .as_str()
-                            .into_iter()
-                            .chain(paused),
-                    ) else {
+                    let Some(after) = just_after(notify["observed_mono_ns"].as_str().into_iter())
+                    else {
                         return Ok(Mutation::skipped());
                     };
                     after
                 }
             };
-            let mut base = activity_base(resolved, &event, &binding_id)?;
-            if matches!(wait, AgyUserWait::Resumed { .. })
-                && readable(&prompt_read).is_some_and(|p| p.paused_mono_ns.is_some())
-            {
-                base["label"] = json!(AGY_PAUSED_LABEL);
-            }
+            let base = activity_base(resolved, &event, &binding_id)?;
             let mut plan = resolved.plan_slot_activity(
                 identity,
                 existing,
@@ -5670,7 +5563,6 @@ mod lifecycle_write_tests {
                     let selection = ActivitySelection {
                         binding: &record,
                         end: TurnEndHistory::read(&launch, &id, input, &at),
-                        pause_change: None,
                     };
                     Ok(append_observation(
                         &launch,
